@@ -1,9 +1,12 @@
 // Contracts shared by the generic chat core and the site plugin / handoff channel built on it.
-import type { QueryResult, QueryResultRow } from "pg";
 
-// Subset of pg.Pool / pg.Client used by the chat core and channel stores.
+// Subset of pg.Pool / pg.Client used by the chat core and channel stores. Declared structurally so
+// consumers do not need @types/pg. Message ids are bigint in SQL and plain numbers in JS (exact up to 2^53).
 export type ChatDb = {
-  query<R extends QueryResultRow = QueryResultRow>(text: string, values?: unknown[]): Promise<QueryResult<R>>;
+  query<R extends Record<string, unknown> = Record<string, any>>(
+    text: string,
+    values?: unknown[],
+  ): Promise<{ rows: R[]; rowCount: number | null }>;
 };
 
 // Subset of the node-redis client used by core/rate-limit.ts.
