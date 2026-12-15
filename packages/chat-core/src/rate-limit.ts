@@ -31,19 +31,22 @@ type FallbackEntry = { count: number; expiresAt: number };
 
 const fallbackCounters = new Map<string, FallbackEntry>();
 
-function pruneFallback(now: number) {
+function pruneExpiredFallback(now: number): number {
+  let soonestExpiry = Infinity;
   for (const [key, entry] of fallbackCounters) {
-    if (entry.expiresAt <= now) fallbackCounters.delete(key);
+    if (entry.expiresAt <= now) {
+      fallbackCounters.delete(key);
+    } else if (entry.expiresAt < soonestExpiry) {
+      soonestExpiry = entry.expiresAt;
+    }
   }
-  while (fallbackCounters.size >= MAX_FALLBACK_KEYS) {
-    const oldest = fallbackCounters.keys().next().value;
-    if (oldest === undefined) break;
-    fallbackCounters.delete(oldest);
-  }
+  return soonestExpiry;
 }
 
 // In-process equivalent of RESERVE used only while Redis is unavailable or errors.
 function reserveFallback(counters: Counter[], now: number): ChatRateRejection | null {
+  let neededNewKeys = 0;
+  const seenNew = new Set<string>();
   for (let i = 0; i < counters.length; i++) {
     const { key, limit } = counters[i];
     const entry = fallbackCounters.get(key);
@@ -57,8 +60,21 @@ function reserveFallback(counters: Counter[], now: number): ChatRateRejection | 
         retryAfter: Math.max(1, Math.ceil(ttl / 1000)),
       };
     }
+    if (!active && !seenNew.has(key)) {
+      seenNew.add(key);
+      neededNewKeys++;
+    }
   }
-  if (fallbackCounters.size >= MAX_FALLBACK_KEYS) pruneFallback(now);
+  if (neededNewKeys > 0 && fallbackCounters.size + neededNewKeys > MAX_FALLBACK_KEYS) {
+    const soonestExpiry = pruneExpiredFallback(now);
+    if (fallbackCounters.size + neededNewKeys > MAX_FALLBACK_KEYS) {
+      const ttl = Number.isFinite(soonestExpiry) ? soonestExpiry - now : MINUTE_MS;
+      return {
+        window: "minute",
+        retryAfter: Math.max(1, Math.ceil(ttl / 1000)),
+      };
+    }
+  }
   for (let i = 0; i < counters.length; i++) {
     const { key, expires } = counters[i];
     const entry = fallbackCounters.get(key);

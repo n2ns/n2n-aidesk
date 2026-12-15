@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import pg from "pg";
-import { agentReplied, returnIdle, startPresence, stopPresence, streamOpened, watch } from "../dist/presence.js";
+import { agentReplied, returnIdle, startPresence, stopPresence, streamClosed, streamOpened, watch } from "../dist/presence.js";
 import { admitChatRequest, nextDayBoundary, type ChatRateOptions, type ChatRateRejection } from "../dist/rate-limit.js";
 import { useFixture } from "./runtime-fixture.ts";
 import type { ChatRedis, ChatRuntime, HandoffPlugin, RateLimitOptions, RateLimitRejection, TurnPlugin } from "../dist/types.js";
@@ -20,8 +20,10 @@ function makePresenceRuntime(opts: {
   sessions: Map<string, { mode: "ai" | "human"; away_notice: string | null; handoff_thread: string | null }>;
   post: (thread: string, text: string) => Promise<void>;
   idleIds?: () => string[];
+  settings?: () => Promise<{ ipDaily: number; sessionDaily: number; messageMinute: number; handoffMinute: number; idleMinutes: number }>;
+  beforeAwayUpdate?: (sql: string, values: unknown[]) => Promise<void> | void;
 }): ChatRuntime {
-  const { sessions, post, idleIds } = opts;
+  const { sessions, post, idleIds, settings, beforeAwayUpdate } = opts;
   return {
     db: {
       async query(sql: string, values: unknown[] = []) {
@@ -55,6 +57,7 @@ function makePresenceRuntime(opts: {
           return matches ? { rows: [{ thread: s.handoff_thread }], rowCount: 1 } : { rows: [], rowCount: 0 };
         }
         if (sql.includes("UPDATE chat_sessions SET away_notice =")) {
+          if (beforeAwayUpdate) await beforeAwayUpdate(sql, values);
           const id = String(values[0]);
           const s = sessions.get(id);
           if (!s || s.mode !== "human") return { rows: [], rowCount: 0 };
@@ -78,7 +81,7 @@ function makePresenceRuntime(opts: {
       json: async () => ({ content: "{}", promptTokens: 0, completionTokens: 0 }),
     },
     turn: {
-      settings: async () => ({ ipDaily: 20, sessionDaily: 20, messageMinute: 10, handoffMinute: 5, idleMinutes: 30 }),
+      settings: settings ?? (async () => ({ ipDaily: 20, sessionDaily: 20, messageMinute: 10, handoffMinute: 5, idleMinutes: 30 })),
     } as unknown as TurnPlugin,
     handoff: {
       staff: {
@@ -380,5 +383,310 @@ test("offline notice retry persists away_notice only after post succeeds in Post
     await pool.end();
     await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
     await admin.end();
+  }
+});
+
+test("defect 1: agentReplied returning no row does not drop a pending failed left retry", async (t) => {
+  const sessionId = "sess-defect-1";
+  const sessions = new Map<string, { mode: "ai" | "human"; away_notice: string | null; handoff_thread: string | null }>([
+    [sessionId, { mode: "human", away_notice: null, handoff_thread: "thread-d1" }],
+  ]);
+  const posted: Array<{ thread: string; text: string }> = [];
+  let failPost = true;
+
+  useFixture(makePresenceRuntime({
+    sessions,
+    post: async (thread, text) => {
+      if (failPost) {
+        failPost = false;
+        throw new Error("Transient post outage");
+      }
+      posted.push({ thread, text });
+    },
+  }));
+
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  try {
+    await startPresence({ error: () => {} });
+    t.mock.timers.tick(60_000);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(posted.length, 0);
+    assert.equal(sessions.get(sessionId)?.away_notice, null);
+
+    // Staff replies before the next sweep: away_notice is still NULL, so 'hinted' matches no row.
+    await agentReplied(sessionId);
+    assert.equal(posted.length, 0);
+
+    // The pending 'left' retry must still run on the next sweep.
+    await returnIdle();
+    assert.deepEqual(posted, [{ thread: "thread-d1", text: "Customer left." }]);
+    assert.equal(sessions.get(sessionId)?.away_notice, "left");
+  } finally {
+    await stopPresence();
+    t.mock.timers.reset();
+  }
+});
+
+test("defect 2: rate-limit fallback updates existing keys at capacity without evicting active keys and rejects new keys when full", async () => {
+  const limits = { ipDaily: 100, sessionDaily: 100, messageMinute: 2, handoffMinute: 5 };
+  const brokenRedis: ChatRedis = {
+    isReady: false,
+    withCommandOptions: () => ({ eval: async () => { throw new Error("down"); } }),
+  };
+  const opts: ChatRateOptions = { prefix: `test-cap-${randomUUID()}:`, timezoneOffsetMs: 0 };
+  const tBase = 1_760_000_000_000;
+  const warn = () => {};
+
+  // Fill fallback map to MAX_FALLBACK_KEYS (10,000) active minute keys.
+  for (let i = 0; i < 10_000; i++) {
+    const ip = `10.${(i >> 16) & 255}.${(i >> 8) & 255}.${i & 255}`;
+    const res = await admitChatRequest(
+      { ip, session: `s-${i}`, action: "message", countDaily: false },
+      limits,
+      opts,
+      warn,
+      brokenRedis,
+      tBase,
+    );
+    assert.equal(res, null, `expected key ${i} to be admitted while filling capacity`);
+  }
+
+  // Bring the oldest active key (ip-0) to its minute limit (2/2).
+  assert.equal(
+    await admitChatRequest({ ip: "10.0.0.0", session: "s-0", action: "message", countDaily: false }, limits, opts, warn, brokenRedis, tBase + 100),
+    null,
+  );
+  assert.ok(
+    (await admitChatRequest({ ip: "10.0.0.0", session: "s-0", action: "message", countDaily: false }, limits, opts, warn, brokenRedis, tBase + 200)) !== null,
+    "ip-0 should be rate limited at 2/2",
+  );
+
+  // Updating another existing key (ip-1) at full capacity must succeed WITHOUT evicting ip-0.
+  assert.equal(
+    await admitChatRequest({ ip: "10.0.0.1", session: "s-1", action: "message", countDaily: false }, limits, opts, warn, brokenRedis, tBase + 300),
+    null,
+  );
+  assert.ok(
+    (await admitChatRequest({ ip: "10.0.0.0", session: "s-0", action: "message", countDaily: false }, limits, opts, warn, brokenRedis, tBase + 400)) !== null,
+    "updating an existing key at capacity must not evict or reset the oldest active key",
+  );
+
+  // A brand-new key while all 10,000 keys are still active must be rejected rather than evicting an active key.
+  const rejectedNew = await admitChatRequest(
+    { ip: "198.51.100.250", session: "s-new", action: "message", countDaily: false },
+    limits,
+    opts,
+    warn,
+    brokenRedis,
+    tBase + 500,
+  );
+  assert.ok(rejectedNew !== null, "new key must be rejected when fallback map is full of active counters");
+  assert.ok(
+    (await admitChatRequest({ ip: "10.0.0.0", session: "s-0", action: "message", countDaily: false }, limits, opts, warn, brokenRedis, tBase + 600)) !== null,
+    "rejecting a new key at capacity must not evict active counters",
+  );
+
+  // Once the 10,000 keys expire, expired entries are pruned first and the new key is admitted.
+  assert.equal(
+    await admitChatRequest({ ip: "198.51.100.250", session: "s-new", action: "message", countDaily: false }, limits, opts, warn, brokenRedis, tBase + 61_000),
+    null,
+  );
+});
+
+test("defect 3: left post succeeding with failed DB update retries only the DB write, sends back on reconnect, and never duplicates left", async (t) => {
+  const sReconnect = "sess-defect-3-reconnect";
+  const sSweep = "sess-defect-3-sweep";
+  const sessions = new Map<string, { mode: "ai" | "human"; away_notice: string | null; handoff_thread: string | null }>([
+    [sReconnect, { mode: "human", away_notice: null, handoff_thread: "thread-d3-a" }],
+    [sSweep, { mode: "human", away_notice: null, handoff_thread: "thread-d3-b" }],
+  ]);
+  const posted: Array<{ thread: string; text: string }> = [];
+  const failUpdateFor = new Set<string>([sReconnect, sSweep]);
+
+  useFixture(makePresenceRuntime({
+    sessions,
+    post: async (thread, text) => {
+      posted.push({ thread, text });
+    },
+    beforeAwayUpdate: (_sql, values) => {
+      const id = String(values[0]);
+      if (failUpdateFor.delete(id)) {
+        throw new Error("Simulated DB update failure after channel.post");
+      }
+    },
+  }));
+
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  try {
+    await startPresence({ error: () => {} });
+
+    // Both sessions post "left", then their DB UPDATE fails, leaving away_notice = NULL.
+    t.mock.timers.tick(60_000);
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(
+      posted.filter((p) => p.thread === "thread-d3-a").map((p) => p.text),
+      ["Customer left."],
+    );
+    assert.deepEqual(
+      posted.filter((p) => p.thread === "thread-d3-b").map((p) => p.text),
+      ["Customer left."],
+    );
+    assert.equal(sessions.get(sReconnect)?.away_notice, null);
+    assert.equal(sessions.get(sSweep)?.away_notice, null);
+
+    // Case A: sReconnect reconnects before any sweep -> must flush pending state and send "back", then send "left" on next departure.
+    streamOpened(sReconnect);
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(
+      posted.filter((p) => p.thread === "thread-d3-a").map((p) => p.text),
+      ["Customer left.", "Customer returned."],
+      "reconnect after posted left with failed DB write must send back",
+    );
+    assert.equal(sessions.get(sReconnect)?.away_notice, null);
+
+    streamClosed(sReconnect);
+    t.mock.timers.tick(60_000);
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(
+      posted.filter((p) => p.thread === "thread-d3-a").map((p) => p.text),
+      ["Customer left.", "Customer returned.", "Customer left."],
+    );
+    assert.equal(sessions.get(sReconnect)?.away_notice, "left");
+
+    // Case B: sSweep stays away -> sweep retries ONLY the DB write without posting a duplicate "left".
+    await returnIdle();
+    assert.deepEqual(
+      posted.filter((p) => p.thread === "thread-d3-b").map((p) => p.text),
+      ["Customer left."],
+      "pending DB write retry must not re-post Customer left.",
+    );
+    assert.equal(sessions.get(sSweep)?.away_notice, "left");
+  } finally {
+    await stopPresence();
+    t.mock.timers.reset();
+  }
+});
+
+test("defect 4: failed back notice retries on next sweep and agentReplied does not send notThere while connected", async () => {
+  const sessionId = "sess-defect-4";
+  const sessions = new Map<string, { mode: "ai" | "human"; away_notice: string | null; handoff_thread: string | null }>([
+    [sessionId, { mode: "human", away_notice: "left", handoff_thread: "thread-d4" }],
+  ]);
+  const posted: Array<{ thread: string; text: string }> = [];
+  let failBackOnce = true;
+
+  useFixture(makePresenceRuntime({
+    sessions,
+    post: async (thread, text) => {
+      if (failBackOnce && text === "Customer returned.") {
+        failBackOnce = false;
+        throw new Error("Simulated outage on back post");
+      }
+      posted.push({ thread, text });
+    },
+  }));
+
+  try {
+    // Reconnect fails to post "back", leaving away_notice = 'left' in DB.
+    streamOpened(sessionId);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(posted.length, 0);
+    assert.equal(sessions.get(sessionId)?.away_notice, "left");
+
+    // While the customer is connected, a staff reply must NOT send the "not there" hint.
+    await agentReplied(sessionId);
+    assert.deepEqual(posted, [], "connected customer must not trigger notThere hint");
+
+    // The next sweep retries "back" and clears away_notice to NULL.
+    await returnIdle();
+    assert.deepEqual(posted, [{ thread: "thread-d4", text: "Customer returned." }]);
+    assert.equal(sessions.get(sessionId)?.away_notice, null);
+  } finally {
+    streamClosed(sessionId);
+    await stopPresence();
+  }
+});
+
+test("defect 5: idle notice uses the per-session queue so a pending left cannot be posted after idle", async (t) => {
+  const sessionId = "sess-defect-5";
+  const sessions = new Map<string, { mode: "ai" | "human"; away_notice: string | null; handoff_thread: string | null }>([
+    [sessionId, { mode: "human", away_notice: null, handoff_thread: "thread-d5" }],
+  ]);
+  const posted: string[] = [];
+  let leftStartedResolve!: () => void;
+  const leftStarted = new Promise<void>((r) => { leftStartedResolve = r; });
+  let releaseLeft!: () => void;
+  const leftGate = new Promise<void>((r) => { releaseLeft = r; });
+
+  useFixture(makePresenceRuntime({
+    sessions,
+    idleIds: () => [sessionId],
+    post: async (_thread, text) => {
+      if (text === "Customer left.") {
+        leftStartedResolve();
+        await leftGate;
+      }
+      posted.push(text);
+    },
+  }));
+
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  try {
+    watch(sessionId);
+    t.mock.timers.tick(60_000);
+    await leftStarted;
+
+    // Trigger returnIdle while "Customer left." is in flight for the same session.
+    const idleRun = returnIdle();
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(posted, [], "idle post must wait behind the in-flight left notice for the same session");
+
+    releaseLeft();
+    await idleRun;
+    assert.deepEqual(posted, ["Customer left.", "Idle 30m."]);
+  } finally {
+    releaseLeft();
+    await stopPresence();
+    t.mock.timers.reset();
+  }
+});
+
+test("defect 6: periodic sweep skips ticks while a previous returnIdle sweep is still in flight", async (t) => {
+  const sessions = new Map<string, { mode: "ai" | "human"; away_notice: string | null; handoff_thread: string | null }>();
+  let settingsCalls = 0;
+  let releaseSecondSweep!: () => void;
+  const secondSweepGate = new Promise<void>((r) => { releaseSecondSweep = r; });
+
+  useFixture(makePresenceRuntime({
+    sessions,
+    post: async () => {},
+    settings: async () => {
+      settingsCalls++;
+      if (settingsCalls === 2) await secondSweepGate;
+      return { ipDaily: 20, sessionDaily: 20, messageMinute: 10, handoffMinute: 5, idleMinutes: 30 };
+    },
+  }));
+
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  try {
+    await startPresence({ error: () => {} });
+    assert.equal(settingsCalls, 1, "startPresence runs initial sweep");
+
+    // 10 interval ticks while the first interval sweep is hung in settings(): must not start overlapping sweeps.
+    t.mock.timers.tick(10 * 60_000);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(settingsCalls, 2, "ticks during an in-flight sweep must be skipped");
+
+    releaseSecondSweep();
+    await new Promise((r) => setImmediate(r));
+
+    // Once the in-flight sweep finishes, the next tick runs normally.
+    t.mock.timers.tick(60_000);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(settingsCalls, 3);
+  } finally {
+    releaseSecondSweep();
+    await stopPresence();
+    t.mock.timers.reset();
   }
 });
