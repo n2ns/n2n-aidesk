@@ -37,9 +37,9 @@ import "@n2ns/chat-widget/styles.css";
 | `apiUrl` | Yes | Base URL of the chat API (the widget calls `/chat`, `/chat/handoff`, `/chat/:id/messages`, `/chat/:id/events`) |
 | `locale` | Yes | Active UI locale code sent with each request |
 | `strings` | Yes | UI strings (`ChatStrings`): `open`, `openUnread(count)`, `close`, `title`, `sub`, `subHuman`, `greeting`, `placeholder`, `send`, `typing`, `error`, `note`, `human`, `humanJoined`, `humanEnded`, `agent`, `humanError`, plus optional location strings when enabled (`sendLocation`, `myLocation`, `locating`, `locationDenied`, `locationTimeout`, `locationUnavailable`, `locationUnsupported`) |
-| `storageKey` | No | Browser storage key prefix, defaults to `"chat-widget"` |
+| `storageKey` | No | Browser storage key (also used for cross-tab locking), defaults to `"chat-widget"`. Each widget instance on the same origin must pass its own distinct `storageKey` so separate widgets do not share or overwrite each other's session state |
 | `onEvent` | No | Analytics callback `(event, data?) => void` |
-| `contact` | No | Fallback contact info shown on errors: `{ phone?, telHref? }` |
+| `contact` | No | Fallback contact info shown on errors: `{ phone?, telHref? }`. `telHref` accepts only `tel:`, `https:`, `http:`, and `mailto:` URLs (case-insensitive) and falls back to the sanitized `tel:` link otherwise |
 | `enableLocation` | No | Whether to render the "share location" button |
 | `actions` | No | Map of extra action buttons triggered by the `X-Chat-Action` response header: `Record<string, ChatActionConfig>` (`label`, `message?`, `className?`, `storageFlag?`) |
 | `icons` | No | Custom icon overrides `{ chat?, pin?, send?, close? }` |

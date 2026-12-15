@@ -75,6 +75,22 @@ async function chatLimitMessage(response: Response) {
 }
 
 const defaultTelHref = (phone: string) => `tel:${phone.replace(/[^+\d]/g, "")}`;
+const ALLOWED_CONTACT_SCHEMES = new Set(["tel:", "https:", "http:", "mailto:"]);
+
+function resolveContactHref(phone: string, telHref?: (phone: string) => string): string {
+  if (!telHref) return defaultTelHref(phone);
+  const raw = telHref(phone);
+  if (typeof raw !== "string") return defaultTelHref(phone);
+  const trimmed = raw.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return defaultTelHref(phone);
+  try {
+    const parsed = new URL(trimmed);
+    if (ALLOWED_CONTACT_SCHEMES.has(parsed.protocol)) return trimmed;
+  } catch {
+    // Reject malformed or schemeless URLs and fall back to the sanitized tel: link.
+  }
+  return defaultTelHref(phone);
+}
 
 type Mode = "ai" | "human";
 type ChatLocation = Pick<GeolocationCoordinates, "latitude" | "longitude" | "accuracy"> & { timestamp: number };
@@ -227,7 +243,6 @@ export function ChatWidget({
   const [failed, setFailed] = useState("");
   const fallbackPhone = contact?.phone ?? "";
   const phonePosition = fallbackPhone ? failed.indexOf(fallbackPhone) : -1;
-  const formatTelHref = contact?.telHref ?? defaultTelHref;
   const conversationRef = useRef<Saved | null>(null);
   const locationRequest = useRef<symbol | null>(null);
   const memoryOnly = useRef(false);
@@ -787,7 +802,7 @@ export function ChatWidget({
                 <>
                   {failed.slice(0, phonePosition)}
                   <a
-                    href={formatTelHref(fallbackPhone)}
+                    href={resolveContactHref(fallbackPhone, contact?.telHref)}
                     onClick={() => onEvent?.("call_click", { place: "chat" })}
                     style={{ textDecoration: "underline" }}
                   >
