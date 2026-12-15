@@ -34,8 +34,9 @@ export class TelegramApiError extends Error {
   }
 }
 
-// Permanent Telegram Bot API errors (such as 403 bot blocked / user deactivated or 400 chat not found)
-// cannot succeed on retry; 429 rate limits, 408 timeouts, 5xx, and network/timeout errors are transient.
+// Permanent customer-delivery Telegram Bot API errors (403 bot blocked / user deactivated or 400 bad request
+// such as chat not found) cannot succeed on retry; 401/404 (bot token or endpoint misconfiguration), 408, 429,
+// 5xx, and network/timeout errors are retryable.
 export function isPermanentTelegramError(err: unknown): boolean {
   const code = err instanceof TelegramApiError
     ? err.errorCode
@@ -44,7 +45,7 @@ export function isPermanentTelegramError(err: unknown): boolean {
       : typeof (err as { httpStatus?: unknown })?.httpStatus === "number"
         ? (err as { httpStatus: number }).httpStatus
         : undefined;
-  return code !== undefined && code >= 400 && code < 500 && code !== 429 && code !== 408;
+  return code === 400 || code === 403;
 }
 
 function resolveStartPart(skipParts: number | undefined, total: number): number {

@@ -12,12 +12,13 @@ import { telegramChannel } from "./channel.js";
 import { telegramChat, validateTelegramBotTextsForRuntime } from "./settings.js";
 import type { ChatLogger, ChatMessage } from "@n2ns/chat-core/types";
 import {
-  addAgentMessage, addCustomerTelegramUserMessage, claimCustomerTelegramUpdate, closeFromTelegram,
-  completeAgentTelegramUpdate, completeCustomerTelegramUpdate, ensureTelegramSession,
-  failAgentTelegramUpdate, failCustomerTelegramUpdate, getCustomerTelegramUpdate,
-  getPendingAgentTelegramUpdate, getSessionByTelegramChat, markAgentTelegramFailureNotified,
-  markCustomerTelegramHandoffDone, recordAgentTelegramSentParts, recordCustomerTelegramSentParts,
-  saveCustomerTelegramReply, sessionByThread, setCustomerTelegramUpdateKind,
+  addAgentMessage, addCustomerTelegramUserMessage, claimAgentTelegramFailureNotice,
+  claimCustomerTelegramUpdate, closeFromTelegram, completeAgentTelegramUpdate,
+  completeCustomerTelegramUpdate, ensureTelegramSession, failAgentTelegramUpdate,
+  failCustomerTelegramUpdate, getCustomerTelegramUpdate, getPendingAgentTelegramUpdate,
+  getSessionByTelegramChat, markCustomerTelegramHandoffDone, recordAgentTelegramSentParts,
+  recordCustomerTelegramSentParts, resetAgentTelegramFailureNotice, saveCustomerTelegramReply,
+  sessionByThread, setCustomerTelegramUpdateKind,
 } from "./store.js";
 
 type TelegramLocation = {
@@ -253,16 +254,16 @@ async function handleSupportTopic(msg: TelegramMessage, updateId: number, log: C
             } else {
               deliveryError = err;
             }
-            if (!pending.failureNotified) {
+            if (await claimAgentTelegramFailureNotice(updateId)) {
               const noticeText = pending.reopened && liveMode === "human"
                 ? msgNotices.reopenedDeliveryFailed
                 : msgNotices.deliveryFailed;
               notices.push(async () => {
                 try {
                   await sendToTopic(threadId, noticeText);
-                  await markAgentTelegramFailureNotified(updateId);
                 } catch (noticeErr) {
                   log.error(noticeErr);
+                  await resetAgentTelegramFailureNotice(updateId).catch((resetErr) => log.error(resetErr));
                 }
               });
             }

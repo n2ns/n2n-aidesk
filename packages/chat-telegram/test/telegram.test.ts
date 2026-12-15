@@ -2521,3 +2521,262 @@ test("re-review round 2 defects 1-3: permanent vs transient errors, handoff dedu
     await admin.end().catch(() => {});
   }
 });
+
+test("re-review round 3 defects 1-2: 401/404 retryability and concurrent failure notice deduplication", { skip: !testDbUrl }, async (t) => {
+  const schema = `tg_rereview3_${Date.now()}`;
+  const admin = new pg.Client({ connectionString: testDbUrl });
+  await admin.connect();
+  await admin.query(`CREATE SCHEMA ${schema}`);
+  const scopedPool = new pg.Pool({ connectionString: testDbUrl, options: `-c search_path=${schema}` });
+  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8");
+  const mig0001 = readFileSync(new URL("../migrations/0001_telegram.sql", import.meta.url), "utf8");
+
+  let nextTopicId = 970;
+  const chatErrorQueue: Array<{ status: number; error_code: number; description: string }> = [];
+  let holdNoticeGate: Promise<void> | null = null;
+  let onNoticeStarted: (() => void) | null = null;
+  const sentToChat: Array<{ chatId: number | string; text: string }> = [];
+  const sentToTopic: Array<{ threadId: number; text: string }> = [];
+
+  t.mock.method(globalThis, "fetch", async (url: string | URL | Request, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as { chat_id?: number | string; message_thread_id?: number; text?: string };
+    if (String(url).endsWith("/createForumTopic")) {
+      return new Response(JSON.stringify({ ok: true, result: { message_thread_id: nextTopicId++ } }), { status: 200 });
+    }
+    const text = String(body.text ?? "");
+    if (body.message_thread_id !== undefined) {
+      if (holdNoticeGate && text === DEFAULT_TELEGRAM_NOTICES.deliveryFailed) {
+        const gate = holdNoticeGate;
+        holdNoticeGate = null;
+        onNoticeStarted?.();
+        onNoticeStarted = null;
+        await gate;
+      }
+      sentToTopic.push({ threadId: body.message_thread_id, text });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+    }
+    const nextErr = chatErrorQueue.shift();
+    if (nextErr) {
+      return new Response(
+        JSON.stringify({ ok: false, error_code: nextErr.error_code, description: nextErr.description }),
+        { status: nextErr.status },
+      );
+    }
+    sentToChat.push({ chatId: body.chat_id!, text });
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+  });
+
+  const realBot = createTelegramBot({ token: "test-token", chatId: "-100970" });
+  const app = Fastify();
+  try {
+    await scopedPool.query(coreSql);
+    await scopedPool.query(mig0001);
+
+    const turnPlugin: TurnPlugin = {
+      locales: ["en"],
+      async settings() { return { ipDaily: 20, sessionDaily: 20, messageMinute: 10, handoffMinute: 5, idleMinutes: 30 }; },
+      languageOf(_text, siteLocale) { return siteLocale; },
+      askedForPlace() { return false; },
+      formatStored(content) { return content; },
+      text: {
+        connecting: { en: "Connecting you to support." },
+        askContact: { en: "Phone?" },
+        withoutHandoffAnnouncement: (text) => text,
+      },
+      rateLimit: { prefix: "tg-rereview3-test", timezoneOffsetMs: 0 },
+      limitNotice: () => ({ code: "chat_rate_limit", message: "Slow down" }),
+      contact: {},
+      async beforeModel() { return { state: {} }; },
+      keepsPendingAction() { return false; },
+      async modelRequest() { return { system: "Test", tools: [] }; },
+      selectCalls(_state, calls) { return calls; },
+      async finalize(_turn, _state, draft) { return { text: draft.text, status: "complete", handoff: false }; },
+      failureNote: () => "Failed",
+    };
+
+    const handoffPlugin: HandoffPlugin = {
+      async handoffLabel() { return null; },
+      staff: {
+        languageName: { en: "English" },
+        historyLine: (role, content) => `${role}: ${content}`,
+        client: (channel) => channel ?? "web",
+        heading: () => "Support handoff",
+        source: { button: "Button", system: "System", customerRequest: "Customer request" },
+        replyHint: "Reply here.",
+        contact: (c) => `Contact: ${c}`,
+        label: (l) => `Label: ${l}`,
+        noteHasLabel: () => false,
+        history: "History",
+        noHistory: "(empty)",
+        customer: (text) => `Customer: ${text}`,
+        customerLocation: (p) => `Location: ${p.latitude},${p.longitude}`,
+        presence: { left: "Left", back: "Back", notThere: "Offline", idle: (m) => `Idle ${m}m` },
+      },
+    };
+
+    useChatRuntime({
+      db: scopedPool,
+      redis: { isReady: true, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
+      llm: {
+        model: "fake-llm",
+        async stream() {
+          return (async function* () {
+            yield { type: "text", text: "AI reply" };
+            yield { type: "usage", prompt: 5, completion: 5 };
+          })();
+        },
+        async json() { return { content: "{}", promptTokens: 0, completionTokens: 0 }; },
+      },
+      turn: turnPlugin,
+      handoff: handoffPlugin,
+      channel: telegramChannel,
+    });
+    resetTelegramChat();
+    setTelegramChat({
+      bot: realBot,
+      webhookSecret: "rereview3-secret",
+      supportChatId: "-100970",
+      botTexts: {
+        welcome: { en: "Welcome" },
+        unsupported: { en: "Unsupported" },
+        unavailable: { en: "Unavailable" },
+        humanActive: { en: "Human active" },
+        myLocation: { en: "My location" },
+      },
+    });
+    await app.register(telegramWebhook);
+
+    const post = (payload: Record<string, unknown>) => app.inject({
+      method: "POST",
+      url: "/telegram/webhook",
+      headers: { "x-telegram-bot-api-secret-token": "rereview3-secret" },
+      payload,
+    });
+
+    // Defect 1: 401/404 (wrong or rotated bot token) must be treated as retryable (500, pending/processing), never dropped as failed.
+    await t.test("round 3 defect 1: 401 and 404 bot token errors stay retryable instead of marking failed", async () => {
+      sentToChat.length = 0;
+      chatErrorQueue.push({ status: 401, error_code: 401, description: "Unauthorized" });
+      const priv401 = await post({
+        update_id: 9501,
+        message: { chat: { id: 7001, type: "private" }, from: { id: 7001, is_bot: false }, text: "/start" },
+      });
+      assert.equal(priv401.statusCode, 500, "401 Unauthorized on private reply must return 500 for retry");
+      const { rows: [privRow] } = await scopedPool.query<{ status: string }>(
+        "SELECT status FROM chat_telegram_customer_updates WHERE telegram_update_id = 9501",
+      );
+      assert.equal(privRow.status, "processing", "401 must keep private update in processing, not failed");
+
+      const privRetry = await post({
+        update_id: 9501,
+        message: { chat: { id: 7001, type: "private" }, from: { id: 7001, is_bot: false }, text: "/start" },
+      });
+      assert.equal(privRetry.statusCode, 200);
+      assert.deepEqual(sentToChat, [{ chatId: 7001, text: "Welcome" }]);
+
+      // Hand off 7001 to human so we can test staff-to-customer 404 and 401.
+      const ho = await post({
+        update_id: 9502,
+        message: { chat: { id: 7001, type: "private" }, from: { id: 7001, is_bot: false }, text: "/human" },
+      });
+      assert.equal(ho.statusCode, 200);
+      const { rows: [sess] } = await scopedPool.query<{ handoff_thread: string }>(
+        `SELECT s.handoff_thread FROM chat_sessions s
+         JOIN chat_telegram_customers tc ON tc.session_id = s.id
+         WHERE tc.telegram_chat_id = 7001`,
+      );
+      const threadId = Number(sess.handoff_thread);
+
+      sentToChat.length = 0;
+      chatErrorQueue.push({ status: 404, error_code: 404, description: "Not Found" });
+      const staff404 = await post({
+        update_id: 9503,
+        message: {
+          chat: { id: -100970, type: "supergroup" },
+          message_thread_id: threadId,
+          from: { id: 99, is_bot: false },
+          text: "Reply during token rotation",
+        },
+      });
+      assert.equal(staff404.statusCode, 500, "404 Not Found on staff reply must return 500 for retry");
+      const { rows: [row404] } = await scopedPool.query<{ delivery_status: string }>(
+        "SELECT delivery_status FROM chat_telegram_agent_updates WHERE telegram_update_id = 9503",
+      );
+      assert.equal(row404.delivery_status, "pending", "404 must keep agent update pending, not failed");
+
+      const staff404Retry = await post({
+        update_id: 9503,
+        message: {
+          chat: { id: -100970, type: "supergroup" },
+          message_thread_id: threadId,
+          from: { id: 99, is_bot: false },
+          text: "Reply during token rotation",
+        },
+      });
+      assert.equal(staff404Retry.statusCode, 200);
+      assert.deepEqual(sentToChat, [{ chatId: 7001, text: "Reply during token rotation" }]);
+    });
+
+    // Defect 2: Two concurrent duplicate deliveries of the same failing staff update must post deliveryFailed only once,
+    // even when the second request arrives after topicPending is released while the first notice post is still in flight.
+    await t.test("round 3 defect 2: concurrent duplicate failing staff updates post deliveryFailed only once", async () => {
+      chatErrorQueue.length = 0;
+      const ho2 = await post({
+        update_id: 9504,
+        message: { chat: { id: 7002, type: "private" }, from: { id: 7002, is_bot: false }, text: "/human" },
+      });
+      assert.equal(ho2.statusCode, 200);
+      const { rows: [sess] } = await scopedPool.query<{ handoff_thread: string }>(
+        `SELECT s.handoff_thread FROM chat_sessions s
+         JOIN chat_telegram_customers tc ON tc.session_id = s.id
+         WHERE tc.telegram_chat_id = 7002`,
+      );
+      const threadId = Number(sess.handoff_thread);
+      sentToTopic.length = 0;
+
+      let releaseNotice!: () => void;
+      holdNoticeGate = new Promise<void>((r) => { releaseNotice = r; });
+      const noticeStarted = new Promise<void>((r) => { onNoticeStarted = r; });
+
+      chatErrorQueue.push(
+        { status: 503, error_code: 503, description: "Service Unavailable" },
+        { status: 503, error_code: 503, description: "Service Unavailable" },
+      );
+
+      const payload = {
+        update_id: 9505,
+        message: {
+          chat: { id: -100970, type: "supergroup" },
+          message_thread_id: threadId,
+          from: { id: 99, is_bot: false },
+          text: "Concurrent failing reply",
+        },
+      };
+
+      try {
+        const req1 = post(payload);
+        await noticeStarted;
+
+        // req1 has released topicPending and is currently awaiting sendToTopic(deliveryFailed).
+        // Fire duplicate req2 concurrently while req1's notice is still in flight.
+        const req2 = await post(payload);
+        assert.equal(req2.statusCode, 500);
+
+        releaseNotice();
+        const res1 = await req1;
+        assert.equal(res1.statusCode, 500);
+
+        const failureNotices = sentToTopic.filter((m) => m.text === DEFAULT_TELEGRAM_NOTICES.deliveryFailed);
+        assert.equal(failureNotices.length, 1, "concurrent duplicate failing updates must post deliveryFailed only once");
+      } finally {
+        releaseNotice();
+      }
+    });
+  } finally {
+    await app.close();
+    resetTelegramChat();
+    await scopedPool.end();
+    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});
+    await admin.end().catch(() => {});
+  }
+});

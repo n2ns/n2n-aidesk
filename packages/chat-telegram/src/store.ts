@@ -359,10 +359,20 @@ export async function recordAgentTelegramSentParts(updateId: number, sentParts: 
   );
 }
 
-export async function markAgentTelegramFailureNotified(updateId: number) {
-  await chatRuntime().db.query(
+export async function claimAgentTelegramFailureNotice(updateId: number): Promise<boolean> {
+  const { rowCount } = await chatRuntime().db.query(
     `UPDATE chat_telegram_agent_updates
      SET failure_notified = true
+     WHERE telegram_update_id = $1 AND failure_notified = false`,
+    [updateId],
+  );
+  return rowCount === 1;
+}
+
+export async function resetAgentTelegramFailureNotice(updateId: number) {
+  await chatRuntime().db.query(
+    `UPDATE chat_telegram_agent_updates
+     SET failure_notified = false
      WHERE telegram_update_id = $1`,
     [updateId],
   );
