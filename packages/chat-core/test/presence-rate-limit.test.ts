@@ -1,0 +1,384 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import pg from "pg";
+import { agentReplied, returnIdle, startPresence, stopPresence, streamOpened, watch } from "../dist/presence.js";
+import { admitChatRequest, nextDayBoundary, type ChatRateOptions, type ChatRateRejection } from "../dist/rate-limit.js";
+import { setChatRuntime } from "../dist/runtime.js";
+import type { ChatRedis, ChatRuntime, HandoffPlugin, RateLimitOptions, RateLimitRejection, TurnPlugin } from "../dist/types.js";
+
+// Compile-time check that rate-limit.ts aliases RateLimitRejection and RateLimitOptions from types.ts.
+const _checkRejection: ChatRateRejection = { window: "minute", retryAfter: 1 } satisfies RateLimitRejection;
+const _checkRejectionRev: RateLimitRejection = _checkRejection;
+const _checkOptions: ChatRateOptions = { prefix: "p:", timezoneOffsetMs: 0 } satisfies RateLimitOptions;
+const _checkOptionsRev: RateLimitOptions = _checkOptions;
+void _checkRejectionRev;
+void _checkOptionsRev;
+
+function makePresenceRuntime(opts: {
+  sessions: Map<string, { mode: "ai" | "human"; away_notice: string | null; handoff_thread: string | null }>;
+  post: (thread: string, text: string) => Promise<void>;
+  idleIds?: () => string[];
+}): ChatRuntime {
+  const { sessions, post, idleIds } = opts;
+  return {
+    db: {
+      async query(sql: string, values: unknown[] = []) {
+        if (sql.includes("SELECT id FROM chat_sessions")) {
+          const rows = [...sessions.entries()]
+            .filter(([, s]) => s.mode === "human" && s.away_notice === null)
+            .map(([id]) => ({ id }));
+          return { rows, rowCount: rows.length };
+        }
+        if (sql.includes("UPDATE chat_sessions SET mode = 'ai'")) {
+          const ids = idleIds ? idleIds() : [];
+          const rows: Array<{ id: string; thread: string | null }> = [];
+          for (const id of ids) {
+            const s = sessions.get(id);
+            if (s && s.mode === "human") {
+              s.mode = "ai";
+              s.away_notice = null;
+              rows.push({ id, thread: s.handoff_thread });
+            }
+          }
+          return { rows, rowCount: rows.length };
+        }
+        if (sql.includes("SELECT handoff_thread AS thread FROM chat_sessions")) {
+          const id = String(values[0]);
+          const s = sessions.get(id);
+          if (!s || s.mode !== "human") return { rows: [], rowCount: 0 };
+          const matches =
+            (sql.includes("away_notice IS NULL") && s.away_notice === null) ||
+            (sql.includes("away_notice IS NOT NULL") && s.away_notice !== null) ||
+            (sql.includes("away_notice = 'left'") && s.away_notice === "left");
+          return matches ? { rows: [{ thread: s.handoff_thread }], rowCount: 1 } : { rows: [], rowCount: 0 };
+        }
+        if (sql.includes("UPDATE chat_sessions SET away_notice =")) {
+          const id = String(values[0]);
+          const s = sessions.get(id);
+          if (!s || s.mode !== "human") return { rows: [], rowCount: 0 };
+          const matches =
+            (sql.includes("away_notice IS NULL") && s.away_notice === null) ||
+            (sql.includes("away_notice IS NOT NULL") && s.away_notice !== null) ||
+            (sql.includes("away_notice = 'left'") && s.away_notice === "left");
+          if (!matches) return { rows: [], rowCount: 0 };
+          if (sql.includes("SET away_notice = 'left'")) s.away_notice = "left";
+          else if (sql.includes("SET away_notice = 'hinted'")) s.away_notice = "hinted";
+          else if (sql.includes("SET away_notice = NULL")) s.away_notice = null;
+          return { rows: [{ thread: s.handoff_thread }], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 0 };
+      },
+    },
+    redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
+    llm: {
+      model: "none",
+      stream: async () => (async function* () {})(),
+      json: async () => ({ content: "{}", promptTokens: 0, completionTokens: 0 }),
+    },
+    turn: {
+      settings: async () => ({ ipDaily: 20, sessionDaily: 20, messageMinute: 10, handoffMinute: 5, idleMinutes: 30 }),
+    } as unknown as TurnPlugin,
+    handoff: {
+      staff: {
+        presence: {
+          left: "Customer left.",
+          back: "Customer returned.",
+          notThere: "Customer offline.",
+          idle: (m: number) => `Idle ${m}m.`,
+        },
+      },
+    } as unknown as HandoffPlugin,
+    channel: {
+      maxTitleLength: 80,
+      openThread: async () => "t1",
+      renameThread: async () => {},
+      post,
+      postLocation: async () => {},
+    },
+  } as ChatRuntime;
+}
+
+test("failed offline notice does not set away_notice early and retries on the next sweep without duplicates", async (t) => {
+  const sessionId = "sess-retry-left";
+  const sessions = new Map<string, { mode: "ai" | "human"; away_notice: string | null; handoff_thread: string | null }>([
+    [sessionId, { mode: "human", away_notice: null, handoff_thread: "thread-1" }],
+  ]);
+  const posted: Array<{ thread: string; text: string }> = [];
+  let failPost = true;
+  const errors: unknown[] = [];
+
+  setChatRuntime(makePresenceRuntime({
+    sessions,
+    post: async (thread, text) => {
+      if (failPost) {
+        failPost = false;
+        throw new Error("Simulated channel outage");
+      }
+      posted.push({ thread, text });
+    },
+  }));
+
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  try {
+    await startPresence({ error: (e) => errors.push(e) });
+
+    // First 60s timer triggers the "left" notice; channel.post fails.
+    t.mock.timers.tick(60_000);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(posted.length, 0);
+    assert.equal(sessions.get(sessionId)?.away_notice, null, "away_notice must remain NULL when post fails");
+    assert.equal(errors.length, 1);
+
+    // Next sweep (returnIdle) retries the failed offline notice and marks away_notice = 'left' after posting.
+    await returnIdle();
+    assert.deepEqual(posted, [{ thread: "thread-1", text: "Customer left." }]);
+    assert.equal(sessions.get(sessionId)?.away_notice, "left");
+
+    // Subsequent sweeps must not send duplicate offline notices.
+    await returnIdle();
+    assert.equal(posted.length, 1);
+
+    // Failed agentReplied ("hinted") leaves away_notice as 'left' so the next reply can retry, then succeeds once.
+    failPost = true;
+    await agentReplied(sessionId);
+    assert.equal(sessions.get(sessionId)?.away_notice, "left");
+    assert.equal(posted.length, 1);
+
+    await agentReplied(sessionId);
+    assert.equal(sessions.get(sessionId)?.away_notice, "hinted");
+    assert.deepEqual(posted.at(-1), { thread: "thread-1", text: "Customer offline." });
+
+    await agentReplied(sessionId);
+    assert.equal(posted.length, 2);
+  } finally {
+    await stopPresence();
+    t.mock.timers.reset();
+  }
+});
+
+test("stopPresence awaits in-flight notice and idle sweep posts", async () => {
+  const sNotice = "sess-inflight-notice";
+  const sIdle = "sess-inflight-idle";
+  const sessions = new Map<string, { mode: "ai" | "human"; away_notice: string | null; handoff_thread: string | null }>([
+    [sNotice, { mode: "human", away_notice: "left", handoff_thread: "thread-notice" }],
+    [sIdle, { mode: "human", away_notice: null, handoff_thread: "thread-idle" }],
+  ]);
+
+  let releaseNoticePost!: () => void;
+  let noticePostStarted!: () => void;
+  const noticeStarted = new Promise<void>((r) => { noticePostStarted = r; });
+  const noticeGate = new Promise<void>((r) => { releaseNoticePost = r; });
+
+  let releaseIdlePost!: () => void;
+  let idlePostStarted!: () => void;
+  const idleStarted = new Promise<void>((r) => { idlePostStarted = r; });
+  const idleGate = new Promise<void>((r) => { releaseIdlePost = r; });
+
+  let noticeCompleted = false;
+  let idleCompleted = false;
+
+  setChatRuntime(makePresenceRuntime({
+    sessions,
+    idleIds: () => [sIdle],
+    post: async (thread) => {
+      if (thread === "thread-notice") {
+        noticePostStarted();
+        await noticeGate;
+        noticeCompleted = true;
+      } else if (thread === "thread-idle") {
+        idlePostStarted();
+        await idleGate;
+        idleCompleted = true;
+      }
+    },
+  }));
+
+  try {
+    // Start an in-flight notice via streamOpened ("back") and an in-flight idle sweep.
+    streamOpened(sNotice);
+    const idleRun = returnIdle();
+    await Promise.all([noticeStarted, idleStarted]);
+
+    let stopResolved = false;
+    const stopping = Promise.resolve(stopPresence()).then(() => { stopResolved = true; });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(stopResolved, false, "stopPresence must wait for in-flight posts");
+    assert.equal(noticeCompleted, false);
+    assert.equal(idleCompleted, false);
+
+    releaseNoticePost();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(stopResolved, false, "stopPresence must wait until all in-flight posts complete");
+    assert.equal(noticeCompleted, true);
+    assert.equal(idleCompleted, false);
+
+    releaseIdlePost();
+    await Promise.all([stopping, idleRun]);
+    assert.equal(stopResolved, true);
+    assert.equal(idleCompleted, true);
+    assert.equal(sessions.get(sNotice)?.away_notice, null);
+  } finally {
+    await stopPresence();
+  }
+});
+
+test("admitChatRequest enforces minute and daily limits in-process while Redis fails, without touching fallback when Redis succeeds", async () => {
+  const limits = { ipDaily: 3, sessionDaily: 2, messageMinute: 2, handoffMinute: 1 };
+  const warnings: string[] = [];
+  const warn = (m: string) => warnings.push(m);
+  const brokenRedis: ChatRedis = {
+    isReady: false,
+    withCommandOptions: () => ({ eval: async () => { throw new Error("down"); } }),
+  };
+  const throwingRedis: ChatRedis = {
+    isReady: true,
+    withCommandOptions: () => ({ eval: async () => { throw new Error("timeout"); } }),
+  };
+  const healthyRedis: ChatRedis = {
+    isReady: true,
+    withCommandOptions: () => ({ eval: async () => [0, 0] }),
+  };
+
+  const t0 = 1_750_000_000_000;
+
+  // 1. Healthy Redis must not increment fallback counters.
+  const pHealthy = `test-healthy-${randomUUID()}:`;
+  const optsHealthy: ChatRateOptions = { prefix: pHealthy, timezoneOffsetMs: 0 };
+  assert.equal(await admitChatRequest({ ip: "198.51.100.1", session: "s1", action: "message", countDaily: true }, limits, optsHealthy, warn, healthyRedis, t0), null);
+  assert.equal(await admitChatRequest({ ip: "198.51.100.1", session: "s1", action: "message", countDaily: true }, limits, optsHealthy, warn, healthyRedis, t0 + 100), null);
+  // Now Redis fails; fallback starts fresh and allows messageMinute (2) requests before rejecting the 3rd.
+  assert.equal(await admitChatRequest({ ip: "198.51.100.1", session: "s1", action: "message", countDaily: false }, limits, optsHealthy, warn, throwingRedis, t0 + 200), null);
+  assert.equal(await admitChatRequest({ ip: "198.51.100.1", session: "s1", action: "message", countDaily: false }, limits, optsHealthy, warn, throwingRedis, t0 + 300), null);
+  const minuteRejected = await admitChatRequest({ ip: "198.51.100.1", session: "s1", action: "message", countDaily: false }, limits, optsHealthy, warn, throwingRedis, t0 + 400);
+  assert.ok(minuteRejected !== null, "fallback must reject over minute limit");
+  assert.equal(minuteRejected.window, "minute");
+  assert.ok(minuteRejected.retryAfter >= 1 && minuteRejected.retryAfter <= 60);
+
+  // Advancing past the minute window allows requests again.
+  assert.equal(await admitChatRequest({ ip: "198.51.100.1", session: "s1", action: "message", countDaily: false }, limits, optsHealthy, warn, throwingRedis, t0 + 61_000), null);
+
+  // 2. Daily session and IP limits hold across minute windows during Redis outage and reset after midnight.
+  const pDaily = `test-daily-${randomUUID()}:`;
+  const optsDaily: ChatRateOptions = { prefix: pDaily, timezoneOffsetMs: 0 };
+  assert.equal(await admitChatRequest({ ip: "198.51.100.2", session: "sess-a", action: "message", countDaily: true }, limits, optsDaily, warn, brokenRedis, t0), null);
+  assert.equal(await admitChatRequest({ ip: "198.51.100.2", session: "sess-a", action: "message", countDaily: true }, limits, optsDaily, warn, brokenRedis, t0 + 70_000), null);
+  const sessDayRejected = await admitChatRequest({ ip: "198.51.100.2", session: "sess-a", action: "message", countDaily: true }, limits, optsDaily, warn, brokenRedis, t0 + 140_000);
+  assert.ok(sessDayRejected !== null);
+  assert.equal(sessDayRejected.window, "day");
+  assert.ok(sessDayRejected.retryAfter >= 1);
+
+  // Different session on same IP hits ipDaily (3 total: 2 from sess-a + 1 from sess-b).
+  assert.equal(await admitChatRequest({ ip: "198.51.100.2", session: "sess-b", action: "message", countDaily: true }, limits, optsDaily, warn, brokenRedis, t0 + 210_000), null);
+  const ipDayRejected = await admitChatRequest({ ip: "198.51.100.2", session: "sess-b", action: "message", countDaily: true }, limits, optsDaily, warn, brokenRedis, t0 + 280_000);
+  assert.ok(ipDayRejected !== null);
+  assert.equal(ipDayRejected.window, "day");
+
+  // Past midnight resets daily counters.
+  const afterMidnight = nextDayBoundary(t0, 0) + 1_000;
+  assert.equal(await admitChatRequest({ ip: "198.51.100.2", session: "sess-a", action: "message", countDaily: true }, limits, optsDaily, warn, brokenRedis, afterMidnight), null);
+
+  // 3. Handoff minute limit works during outage.
+  const pHandoff = `test-handoff-${randomUUID()}:`;
+  const optsHandoff: ChatRateOptions = { prefix: pHandoff, timezoneOffsetMs: 0 };
+  assert.equal(await admitChatRequest({ ip: "198.51.100.3", session: "sess-h", action: "handoff", countDaily: false }, limits, optsHandoff, warn, brokenRedis, t0), null);
+  const handoffRejected = await admitChatRequest({ ip: "198.51.100.3", session: "sess-h", action: "handoff", countDaily: false }, limits, optsHandoff, warn, brokenRedis, t0 + 1_000);
+  assert.ok(handoffRejected !== null);
+  assert.equal(handoffRejected.window, "minute");
+  assert.ok(warnings.length >= 1);
+});
+
+const dbUrl = process.env.CHAT_CORE_TEST_DATABASE_URL;
+
+test("offline notice retry persists away_notice only after post succeeds in PostgreSQL", { skip: !dbUrl }, async (t) => {
+  const schema = `presence_test_${randomUUID().replace(/-/g, "")}`;
+  const admin = new pg.Client({ connectionString: dbUrl });
+  await admin.connect();
+  await admin.query(`CREATE SCHEMA ${schema}`);
+  const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
+  const migrationSql = readFileSync(new URL("../migrations/0001_core.sql", import.meta.url), "utf8");
+  const sessionId = randomUUID();
+  const posted: Array<{ thread: string; text: string }> = [];
+  let failOnce = true;
+
+  try {
+    await pool.query(migrationSql);
+    await pool.query(
+      "INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since) VALUES ($1, 'web', 'en', 'human', 'pg-thread-1', now())",
+      [sessionId],
+    );
+
+    setChatRuntime({
+      db: pool,
+      redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
+      llm: {
+        model: "none",
+        stream: async () => (async function* () {})(),
+        json: async () => ({ content: "{}", promptTokens: 0, completionTokens: 0 }),
+      },
+      turn: {
+        settings: async () => ({ ipDaily: 20, sessionDaily: 20, messageMinute: 10, handoffMinute: 5, idleMinutes: 30 }),
+      } as unknown as TurnPlugin,
+      handoff: {
+        staff: {
+          presence: {
+            left: "Customer left.",
+            back: "Customer returned.",
+            notThere: "Customer offline.",
+            idle: (m: number) => `Idle ${m}m.`,
+          },
+        },
+      } as unknown as HandoffPlugin,
+      channel: {
+        maxTitleLength: 80,
+        openThread: async () => "pg-thread-1",
+        renameThread: async () => {},
+        post: async (thread, text) => {
+          if (failOnce) {
+            failOnce = false;
+            throw new Error("Simulated channel error");
+          }
+          posted.push({ thread, text });
+        },
+        postLocation: async () => {},
+      },
+    } as ChatRuntime);
+
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    try {
+      let notifyError!: () => void;
+      const firstError = new Promise<void>((r) => { notifyError = r; });
+      await startPresence({ error: () => { notifyError(); } });
+      t.mock.timers.tick(60_000);
+      await firstError;
+      // Wait one tick so notice()'s catch block adds sessionId to retryLeft.
+      await new Promise((r) => setImmediate(r));
+
+      // Notice failed: away_notice is still NULL in PostgreSQL.
+      const before = await pool.query<{ away_notice: string | null }>("SELECT away_notice FROM chat_sessions WHERE id = $1", [sessionId]);
+      assert.equal(before.rows[0]?.away_notice, null);
+      assert.equal(posted.length, 0);
+
+      // Next sweep retries the failed offline notice, posts once, and marks 'left'.
+      await returnIdle();
+      const after = await pool.query<{ away_notice: string | null }>("SELECT away_notice FROM chat_sessions WHERE id = $1", [sessionId]);
+      assert.equal(after.rows[0]?.away_notice, "left");
+      assert.deepEqual(posted, [{ thread: "pg-thread-1", text: "Customer left." }]);
+
+      // Another sweep does not duplicate the notice.
+      await returnIdle();
+      assert.equal(posted.length, 1);
+    } finally {
+      await stopPresence();
+      t.mock.timers.reset();
+    }
+  } finally {
+    await pool.end();
+    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+    await admin.end();
+  }
+});

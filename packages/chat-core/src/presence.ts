@@ -15,28 +15,46 @@ let log: { error: (e: unknown) => void } = console;
 
 const streams = new Map<string, number>(); // open event streams per session
 const leaving = new Map<string, NodeJS.Timeout>(); // sessions whose last stream closed less than a minute ago
+const retryLeft = new Set<string>(); // sessions whose "left" notice failed to post and should retry on the next sweep
 let sweep: NodeJS.Timeout | undefined;
 let generation = 0;
 
 const last = new Map<string, Promise<void>>(); // the notice of a session that is on its way
+const activeSweeps = new Set<Promise<void>>(); // in-flight returnIdle() sweeps
 
-// Changes what the thread was told and, if that changed anything, tells it. The condition makes each notice
-// go out once, and only for a conversation that is with a person. The notices of a session go out one after
-// another, so "is back" cannot overtake "has left".
-function notice(sessionId: string, set: string, when: string, text: string) {
+// Checks whether the thread needs this notice, posts it, and marks chat_sessions.away_notice only after the post
+// succeeds so a failed post does not lose the notice. The notices of a session go out one after another, so
+// "is back" cannot overtake "has left".
+function notice(sessionId: string, set: string, when: string, text: string, retryOnFailure = false) {
+  const runGen = generation;
   const job = (last.get(sessionId) ?? Promise.resolve()).then(async () => {
+    let posted = false;
     try {
       const { db, channel } = chatRuntime();
       const { rows } = await db.query<{ thread: string | null }>(
-        `UPDATE chat_sessions SET away_notice = ${set} WHERE id = $1 AND mode = 'human' AND away_notice ${when}
-         RETURNING handoff_thread AS thread`,
+        `SELECT handoff_thread AS thread FROM chat_sessions WHERE id = $1 AND mode = 'human' AND away_notice ${when}`,
         [sessionId],
       );
-      if (rows[0]?.thread) await channel.post(rows[0].thread, text);
+      const thread = rows[0]?.thread;
+      if (!thread) {
+        retryLeft.delete(sessionId);
+        return;
+      }
+      await channel.post(thread, text);
+      posted = true;
+      retryLeft.delete(sessionId);
+      await db.query(
+        `UPDATE chat_sessions SET away_notice = ${set} WHERE id = $1 AND mode = 'human' AND away_notice ${when}`,
+        [sessionId],
+      );
     } catch (err) {
       log.error(err);
+      if (retryOnFailure && !posted && !streams.has(sessionId) && runGen === generation) {
+        retryLeft.add(sessionId);
+      }
+    } finally {
+      if (last.get(sessionId) === job) last.delete(sessionId);
     }
-    if (last.get(sessionId) === job) last.delete(sessionId);
   });
   last.set(sessionId, job);
   return job;
@@ -48,6 +66,7 @@ export function streamOpened(sessionId: string) {
   streams.set(sessionId, open);
   clearTimeout(leaving.get(sessionId));
   leaving.delete(sessionId);
+  retryLeft.delete(sessionId);
   if (open === 1) void notice(sessionId, "NULL", "IS NOT NULL", chatRuntime().handoff.staff.presence.back);
 }
 
@@ -67,7 +86,7 @@ export function watch(sessionId: string) {
   if (streams.has(sessionId) || leaving.has(sessionId)) return;
   leaving.set(sessionId, setTimeout(() => {
     leaving.delete(sessionId);
-    void notice(sessionId, "'left'", "IS NULL", chatRuntime().handoff.staff.presence.left);
+    void notice(sessionId, "'left'", "IS NULL", chatRuntime().handoff.staff.presence.left, true);
   }, AWAY_AFTER_MS));
 }
 
@@ -76,26 +95,52 @@ export async function agentReplied(sessionId: string) {
   await notice(sessionId, "'hinted'", "= 'left'", chatRuntime().handoff.staff.presence.notThere);
 }
 
-// Gives conversations in which neither side has written for the configured interval back to the AI.
-export async function returnIdle() {
-  try {
-    const { db, channel, handoff: { staff }, turn } = chatRuntime();
-    const { idleMinutes } = await turn.settings();
-    const { rows } = await db.query<{ id: string; thread: string | null }>(
-      `UPDATE chat_sessions SET mode = 'ai', human_since = NULL, away_notice = NULL, pending_handoff = NULL
-       WHERE mode = 'human' AND greatest(last_message_at, human_since) <= now() - make_interval(mins => $1)
-       RETURNING id, handoff_thread AS thread`, [idleMinutes],
-    );
-    for (const s of rows) {
-      bumpSessionEpoch(s.id);
-      publish(s.id, { type: "mode", mode: "ai" });
-      if (s.thread) {
-        await channel.post(s.thread, staff.presence.idle(idleMinutes)).catch((err) => log.error(err));
+// Gives conversations in which neither side has written for the configured interval back to the AI,
+// and retries any offline notices whose earlier post failed.
+export function returnIdle(): Promise<void> {
+  const runGen = generation;
+  const pendingRetries = [...retryLeft];
+  retryLeft.clear();
+  const run = (async () => {
+    let retriesStarted = false;
+    try {
+      const { db, channel, handoff: { staff }, turn } = chatRuntime();
+      const { idleMinutes } = await turn.settings();
+      const { rows } = await db.query<{ id: string; thread: string | null }>(
+        `UPDATE chat_sessions SET mode = 'ai', human_since = NULL, away_notice = NULL, pending_handoff = NULL
+         WHERE mode = 'human' AND greatest(last_message_at, human_since) <= now() - make_interval(mins => $1)
+         RETURNING id, handoff_thread AS thread`, [idleMinutes],
+      );
+      const returnedIds = new Set<string>();
+      for (const s of rows) {
+        returnedIds.add(s.id);
+        retryLeft.delete(s.id);
+        bumpSessionEpoch(s.id);
+        publish(s.id, { type: "mode", mode: "ai" });
+        if (s.thread) {
+          await channel.post(s.thread, staff.presence.idle(idleMinutes)).catch((err) => log.error(err));
+        }
       }
+      if (runGen !== generation || pendingRetries.length === 0) return;
+      retriesStarted = true;
+      for (const sessionId of pendingRetries) {
+        if (runGen !== generation) break;
+        if (!returnedIds.has(sessionId) && !streams.has(sessionId) && !leaving.has(sessionId)) {
+          await notice(sessionId, "'left'", "IS NULL", staff.presence.left, true);
+        }
+      }
+    } catch (err) {
+      if (!retriesStarted && runGen === generation) {
+        for (const sessionId of pendingRetries) {
+          if (!streams.has(sessionId)) retryLeft.add(sessionId);
+        }
+      }
+      log.error(err);
     }
-  } catch (err) {
-    log.error(err);
-  }
+  })();
+  activeSweeps.add(run);
+  void run.finally(() => activeSweeps.delete(run));
+  return run;
 }
 
 // At start nobody is connected yet: every web/app conversation with a person gets its minute, which the browsers that
@@ -111,16 +156,21 @@ export async function startPresence(logger: typeof log) {
   if (runId !== generation) return;
   for (const s of rows) watch(s.id);
   if (sweep) clearInterval(sweep);
-  sweep = setInterval(returnIdle, SWEEP_MS);
+  sweep = setInterval(() => { void returnIdle(); }, SWEEP_MS);
 }
 
-// Stops the periodic idle sweep and clears all pending away-notice timers so a host app can shut down cleanly.
-export function stopPresence() {
-  generation++;
+// Stops the periodic idle sweep, clears all pending away-notice timers, and waits for in-flight sends to finish.
+export async function stopPresence(): Promise<void> {
+  const stoppedGeneration = ++generation;
   if (sweep) {
     clearInterval(sweep);
     sweep = undefined;
   }
   for (const timer of leaving.values()) clearTimeout(timer);
   leaving.clear();
+  retryLeft.clear();
+  while (last.size > 0 || activeSweeps.size > 0) {
+    await Promise.allSettled([...last.values(), ...activeSweeps]);
+    if (generation !== stoppedGeneration) break;
+  }
 }

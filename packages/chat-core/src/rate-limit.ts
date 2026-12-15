@@ -1,9 +1,10 @@
 import { isIP } from "node:net";
 import { chatRuntime } from "./runtime.js";
-import type { ChatRedis } from "./types.js";
+import type { ChatRedis, RateLimitOptions, RateLimitRejection } from "./types.js";
 
 const MINUTE_MS = 60_000;
 const DAY_MS = 86_400_000;
+const MAX_FALLBACK_KEYS = 10_000;
 
 export type ChatRateLimits = {
   ipDaily: number;
@@ -19,19 +20,56 @@ export type ChatRateRequest = {
   countDaily: boolean;
 };
 
-export type ChatRateRejection = {
-  window: "minute" | "day";
-  retryAfter: number;
-};
+export type ChatRateRejection = RateLimitRejection;
 
 export type ChatRateStore = ChatRedis;
 
-export type ChatRateOptions = {
-  prefix: string;
-  timezoneOffsetMs: number;
-};
+export type ChatRateOptions = RateLimitOptions;
 
 type Counter = { key: string; limit: number; expires: number };
+type FallbackEntry = { count: number; expiresAt: number };
+
+const fallbackCounters = new Map<string, FallbackEntry>();
+
+function pruneFallback(now: number) {
+  for (const [key, entry] of fallbackCounters) {
+    if (entry.expiresAt <= now) fallbackCounters.delete(key);
+  }
+  while (fallbackCounters.size >= MAX_FALLBACK_KEYS) {
+    const oldest = fallbackCounters.keys().next().value;
+    if (oldest === undefined) break;
+    fallbackCounters.delete(oldest);
+  }
+}
+
+// In-process equivalent of RESERVE used only while Redis is unavailable or errors.
+function reserveFallback(counters: Counter[], now: number): ChatRateRejection | null {
+  for (let i = 0; i < counters.length; i++) {
+    const { key, limit } = counters[i];
+    const entry = fallbackCounters.get(key);
+    const active = entry && entry.expiresAt > now ? entry : undefined;
+    if (entry && !active) fallbackCounters.delete(key);
+    const count = active ? active.count : 0;
+    if (count >= limit) {
+      const ttl = active ? active.expiresAt - now : 0;
+      return {
+        window: i === 0 ? "minute" : "day",
+        retryAfter: Math.max(1, Math.ceil(ttl / 1000)),
+      };
+    }
+  }
+  if (fallbackCounters.size >= MAX_FALLBACK_KEYS) pruneFallback(now);
+  for (let i = 0; i < counters.length; i++) {
+    const { key, expires } = counters[i];
+    const entry = fallbackCounters.get(key);
+    if (entry && entry.expiresAt > now) {
+      entry.count++;
+    } else {
+      fallbackCounters.set(key, { count: 1, expiresAt: i === 0 ? now + expires : expires });
+    }
+  }
+  return null;
+}
 
 // Check all limits and only increment counters if the request can use all of them.
 const RESERVE = `
@@ -106,8 +144,8 @@ export async function admitChatRequest(
   } catch {
     if (now - lastWarning >= MINUTE_MS) {
       lastWarning = now;
-      warn("Redis chat rate counters unavailable; admitting chat request");
+      warn("Redis chat rate counters unavailable; using in-process fallback counters");
     }
-    return null;
+    return reserveFallback(counters, now);
   }
 }

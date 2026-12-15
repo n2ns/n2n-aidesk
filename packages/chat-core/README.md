@@ -38,7 +38,7 @@ SQL files live in [`migrations/`](./migrations), starting with [`migrations/0001
 1. **Initialize the database**: apply `migrations/0001_core.sql` (and any subsequent numbered migrations).
 2. **Register the runtime**: call `setChatRuntime()` from `@n2ns/chat-core/runtime` once at startup with all 6 required components (see [`examples/minimal.ts`](./examples/minimal.ts) in the source repository for a complete, typechecked starter; note `examples/` is kept in the repository only and is not included in the npm tarball):
    - `db` (`ChatDb`): PostgreSQL pool or client exposing `query(text, values)`.
-   - `redis` (`ChatRedis`): Redis client exposing `isReady` and `withCommandOptions(...).eval(...)`, used by `@n2ns/chat-core/rate-limit`.
+   - `redis` (`ChatRedis`): Redis client exposing `isReady` and `withCommandOptions(...).eval(...)`, used by `@n2ns/chat-core/rate-limit`. When Redis is unavailable or returns an error, `admitChatRequest()` falls back to a per-process in-memory counter enforcing the same minute and daily limits.
    - `llm` (`LlmClient`): Model client created via `createOpenAiClient()` from `@n2ns/chat-core/llm` or a custom implementation.
    - `turn` (`TurnPlugin`): Site locale detection, rate-limit and contact rules, turn lifecycle hooks (`beforeModel`, `keepsPendingAction`, `modelRequest`, `selectCalls`, `finalize`, `failureNote`), and customer-facing notices.
      - `limitNotice(locale, rejection, settings)` must return a `LimitNotice` (`{ code: string; message: string }`). Use `code: "chat_rate_limit"` so `@n2ns/chat-widget` displays `message` directly on HTTP 429 responses.
@@ -51,7 +51,7 @@ SQL files live in [`migrations/`](./migrations), starting with [`migrations/0001
    - Set `trustProxy` on Fastify when running behind a reverse proxy so `request.ip` reflects the real visitor IP for rate limiting and `chat_sessions.ip`.
    - Register `chatRoutes` from `@n2ns/chat-core/routes`.
 4. **Start background jobs**:
-   - Call `startPresence(logger)` from `@n2ns/chat-core/presence` to sweep idle human sessions back to AI and watch open web sessions.
+   - Call `startPresence(logger)` from `@n2ns/chat-core/presence` to sweep idle human sessions back to AI and watch open web sessions. Offline notices update `chat_sessions.away_notice` only after the channel post succeeds so failed posts retry on the next sweep without duplicating delivered notices.
    - Call `purgeChat()` from `@n2ns/chat-core/store` on startup and on a daily schedule. `purgeChat()` retains data for **365 days**: it clears `shared_location` older than 365 days, deletes `chat_messages` older than 365 days, and deletes empty `chat_sessions` inactive for 365 days.
 
 ## Runtime Behavior and Limits
@@ -96,7 +96,7 @@ Open SSE connections keep HTTP sockets active and will cause `app.close()` to wa
 ```ts
 closeChatStreams();      // 1. End all open SSE responses and clear heartbeat timers
 await app.close();       // 2. Stop accepting new requests and finish closing HTTP connections
-stopPresence();          // 3. Clear the idle sweep interval and all pending away timers
+await stopPresence();    // 3. Clear the idle sweep interval, pending away timers, and wait for in-flight notices
 await pool.end();        // 4. Close the PostgreSQL pool (and Redis client)
 ```
 
