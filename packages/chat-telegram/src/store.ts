@@ -73,7 +73,7 @@ export async function getSessionByTelegramChat(telegramChatId: number): Promise<
 }
 
 export type CustomerTelegramUpdateStatus = "processing" | "done";
-export type CustomerTelegramUpdateKind = "ai" | "forward";
+export type CustomerTelegramUpdateKind = "ai" | "forward" | "handoff";
 
 export type CustomerTelegramUpdate = {
   telegram_update_id: number;
@@ -152,13 +152,44 @@ export async function saveCustomerTelegramReply(updateId: number, reply: string,
   );
 }
 
-export async function recordCustomerTelegramUserMessage(updateId: number, userMessageId: number) {
-  await chatRuntime().db.query(
-    `UPDATE chat_telegram_customer_updates
-     SET user_message_id = $2
-     WHERE telegram_update_id = $1 AND user_message_id IS NULL`,
-    [updateId, userMessageId],
+// Atomically inserts a customer's user message, updates chat_sessions.last_message_id monotonically,
+// and binds user_message_id on chat_telegram_customer_updates in one statement.
+// If user_message_id is already bound for this update_id, returns the existing id without inserting a duplicate.
+export async function addCustomerTelegramUserMessage(
+  sessionId: string,
+  updateId: number,
+  content: string,
+): Promise<number> {
+  const { rows } = await chatRuntime().db.query<{ id: string | number | null }>(
+    `WITH target AS (
+       SELECT telegram_update_id, user_message_id
+       FROM chat_telegram_customer_updates
+       WHERE telegram_update_id = $4
+       FOR UPDATE
+     ), m AS (
+       INSERT INTO chat_messages (session_id, role, content)
+       SELECT $1, $2, $3
+       FROM target
+       WHERE user_message_id IS NULL
+       RETURNING id
+     ), u AS (
+       UPDATE chat_telegram_customer_updates
+       SET user_message_id = (SELECT id FROM m)
+       WHERE telegram_update_id = $4 AND EXISTS (SELECT 1 FROM m)
+     ), s AS (
+       UPDATE chat_sessions
+       SET last_message_at = now(),
+           last_message_id = GREATEST(COALESCE(last_message_id, 0), (SELECT id FROM m))
+       WHERE id = $1 AND EXISTS (SELECT 1 FROM m)
+     )
+     SELECT COALESCE((SELECT id FROM m), (SELECT user_message_id FROM target))::bigint AS id`,
+    [sessionId, "user", content, updateId],
   );
+  const id = rows[0]?.id;
+  if (id === null || id === undefined) {
+    throw new Error(`Customer Telegram update ${updateId} not found when storing user message`);
+  }
+  return Number(id);
 }
 
 export async function recordCustomerTelegramSentParts(updateId: number, sentParts: number) {
@@ -212,8 +243,9 @@ export async function closeFromTelegram(session: ThreadSession, updateId: number
 }
 
 // Lock the session row before inserting so a staff reply after an idle handback or /close
-// atomically reopens the session to human mode. Retries of an already delivered (or legacy
-// rejected) update_id remain idempotent no-ops and never reopen a closed session.
+// atomically reopens the session to human mode. Retries of an already recorded (or legacy
+// rejected) update_id do not insert a duplicate chat_messages row or reopen again; callers
+// check getPendingAgentTelegramUpdate() to recover an unfinished outbound delivery.
 export async function addAgentMessage(session: ThreadSession, content: string, updateId: number) {
   try {
     const { rows } = await chatRuntime().db.query<{ id: string | number | null; reopened: boolean }>(
@@ -228,8 +260,8 @@ export async function addAgentMessage(session: ThreadSession, content: string, u
          SELECT id, 'agent', $2 FROM eligible
          RETURNING id
        ), u AS (
-         INSERT INTO chat_telegram_agent_updates (telegram_update_id, message_id)
-         SELECT $3, id FROM m
+         INSERT INTO chat_telegram_agent_updates (telegram_update_id, message_id, reopened)
+         SELECT $3, id, ((SELECT mode FROM target) = 'ai') FROM m
          RETURNING message_id
        ), s AS (
          UPDATE chat_sessions
@@ -254,6 +286,59 @@ export async function addAgentMessage(session: ThreadSession, content: string, u
     if (pgErr.code === "23505" && pgErr.constraint === "chat_telegram_agent_updates_pkey") return null;
     throw err;
   }
+}
+
+export type PendingAgentTelegramUpdate = {
+  id: number;
+  content: string;
+  reopened: boolean;
+  sentParts: number;
+};
+
+export async function getPendingAgentTelegramUpdate(
+  sessionId: string,
+  updateId: number,
+): Promise<PendingAgentTelegramUpdate | null> {
+  const { rows } = await chatRuntime().db.query<{
+    id: string | number;
+    content: string;
+    reopened: boolean;
+    sent_parts: string | number;
+  }>(
+    `SELECT u.message_id::bigint AS id, m.content, u.reopened, u.sent_parts
+     FROM chat_telegram_agent_updates u
+     JOIN chat_messages m ON m.id = u.message_id
+     WHERE u.telegram_update_id = $1
+       AND m.session_id = $2
+       AND u.delivery_status = 'pending'`,
+    [updateId, sessionId],
+  );
+  const row = rows[0];
+  if (!row) return null;
+  return {
+    id: Number(row.id),
+    content: row.content,
+    reopened: row.reopened,
+    sentParts: Number(row.sent_parts),
+  };
+}
+
+export async function recordAgentTelegramSentParts(updateId: number, sentParts: number) {
+  await chatRuntime().db.query(
+    `UPDATE chat_telegram_agent_updates
+     SET sent_parts = GREATEST(sent_parts, $2)
+     WHERE telegram_update_id = $1 AND delivery_status = 'pending'`,
+    [updateId, sentParts],
+  );
+}
+
+export async function completeAgentTelegramUpdate(updateId: number) {
+  await chatRuntime().db.query(
+    `UPDATE chat_telegram_agent_updates
+     SET delivery_status = 'sent'
+     WHERE telegram_update_id = $1`,
+    [updateId],
+  );
 }
 
 export async function purgeTelegramUpdates(db: Pick<ChatDb, "query"> = chatRuntime().db) {

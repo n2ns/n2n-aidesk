@@ -5,16 +5,17 @@ import { forwardToAgent, handoff } from "@n2ns/chat-core/handoff";
 import { agentReplied, watch } from "@n2ns/chat-core/presence";
 import { admitChatRequest } from "@n2ns/chat-core/rate-limit";
 import { chatRuntime } from "@n2ns/chat-core/runtime";
-import { addMessage, lastCompletedReply, listRecentMessages, type Place } from "@n2ns/chat-core/store";
+import { lastCompletedReply, listRecentMessages, type Place } from "@n2ns/chat-core/store";
 import { runAiTurn } from "@n2ns/chat-core/turn";
 import type { SendPartsOptions } from "./bot.js";
 import { telegramChannel } from "./channel.js";
 import { telegramChat, validateTelegramBotTextsForRuntime } from "./settings.js";
 import type { ChatLogger, ChatMessage } from "@n2ns/chat-core/types";
 import {
-  addAgentMessage, claimCustomerTelegramUpdate, closeFromTelegram, completeCustomerTelegramUpdate,
-  ensureTelegramSession, getCustomerTelegramUpdate, getSessionByTelegramChat,
-  recordCustomerTelegramSentParts, recordCustomerTelegramUserMessage, saveCustomerTelegramReply,
+  addAgentMessage, addCustomerTelegramUserMessage, claimCustomerTelegramUpdate, closeFromTelegram,
+  completeAgentTelegramUpdate, completeCustomerTelegramUpdate, ensureTelegramSession,
+  getCustomerTelegramUpdate, getPendingAgentTelegramUpdate, getSessionByTelegramChat,
+  recordAgentTelegramSentParts, recordCustomerTelegramSentParts, saveCustomerTelegramReply,
   sessionByThread, setCustomerTelegramUpdateKind,
 } from "./store.js";
 
@@ -70,8 +71,13 @@ function parseWebhookUpdate(body: unknown): ParsedUpdate {
   if (msg.chat.type !== undefined && typeof msg.chat.type !== "string") {
     return { kind: "invalid", reason: "message.chat.type must be a string" };
   }
-  if (msg.text !== undefined && typeof msg.text !== "string") {
-    return { kind: "invalid", reason: "message.text must be a string" };
+  if (msg.text !== undefined) {
+    if (typeof msg.text !== "string") {
+      return { kind: "invalid", reason: "message.text must be a string" };
+    }
+    if (msg.text.includes("\0")) {
+      return { kind: "invalid", reason: "message.text must not contain NUL characters" };
+    }
   }
   if (msg.message_thread_id !== undefined && (typeof msg.message_thread_id !== "number" || !Number.isSafeInteger(msg.message_thread_id))) {
     return { kind: "invalid", reason: "message.message_thread_id must be a safe integer" };
@@ -105,12 +111,23 @@ function parseWebhookUpdate(body: unknown): ParsedUpdate {
     if (
       !isPlainObject(msg.location) ||
       typeof msg.location.latitude !== "number" ||
-      typeof msg.location.longitude !== "number"
+      typeof msg.location.longitude !== "number" ||
+      !Number.isFinite(msg.location.latitude) ||
+      !Number.isFinite(msg.location.longitude) ||
+      msg.location.latitude < -90 ||
+      msg.location.latitude > 90 ||
+      msg.location.longitude < -180 ||
+      msg.location.longitude > 180
     ) {
-      return { kind: "invalid", reason: "message.location must be an object with numeric latitude and longitude" };
+      return { kind: "invalid", reason: "message.location must have valid latitude (-90..90) and longitude (-180..180)" };
     }
-    if (msg.location.horizontal_accuracy !== undefined && typeof msg.location.horizontal_accuracy !== "number") {
-      return { kind: "invalid", reason: "message.location.horizontal_accuracy must be a number" };
+    if (
+      msg.location.horizontal_accuracy !== undefined &&
+      (typeof msg.location.horizontal_accuracy !== "number" ||
+        !Number.isFinite(msg.location.horizontal_accuracy) ||
+        msg.location.horizontal_accuracy < 0)
+    ) {
+      return { kind: "invalid", reason: "message.location.horizontal_accuracy must be a non-negative finite number" };
     }
   }
   return { kind: "message", updateId: body.update_id, message: msg as unknown as TelegramMessage };
@@ -205,28 +222,42 @@ async function handleSupportTopic(msg: TelegramMessage, updateId: number, log: C
       notices.push(() => sendToTopic(threadId, session.mode === "human" ? msgNotices.humanNonText : msgNotices.closedNonText));
     } else {
       const saved = await addAgentMessage(session, text, updateId);
-      if (saved) {
+      const pending = saved
+        ? { id: saved.id, content: text, reopened: saved.reopened, sentParts: 0 }
+        : await getPendingAgentTelegramUpdate(session.id, updateId);
+      if (pending) {
         let delivered = false;
         if (session.channel === "telegram" && session.telegram_chat_id !== null && session.telegram_chat_id !== undefined) {
           // Deliver to the customer's Telegram chat inside the topic lock so replies and /close stay strictly ordered.
           try {
-            await sendToChat(session.telegram_chat_id, text);
+            let sentParts = pending.sentParts;
+            await sendToChat(session.telegram_chat_id, pending.content, {
+              skipParts: sentParts,
+              onPartSent: async (count) => {
+                sentParts = count;
+                await recordAgentTelegramSentParts(updateId, count);
+              },
+            });
             delivered = true;
           } catch (err) {
             log.error(err);
-            notices.push(() => sendToTopic(threadId, saved.reopened ? msgNotices.reopenedDeliveryFailed : msgNotices.deliveryFailed));
+            notices.push(() => sendToTopic(threadId, pending.reopened ? msgNotices.reopenedDeliveryFailed : msgNotices.deliveryFailed));
           }
-          if (delivered && saved.reopened) {
-            notices.push(() => sendToTopic(threadId, msgNotices.reopenedTelegram));
+          if (delivered) {
+            await completeAgentTelegramUpdate(updateId);
+            if (pending.reopened) {
+              notices.push(() => sendToTopic(threadId, msgNotices.reopenedTelegram));
+            }
           }
         } else {
-          if (saved.reopened) {
+          if (pending.reopened) {
             publish(session.id, { type: "mode", mode: "human" });
             watch(session.id);
           }
-          publish(session.id, { type: "message", id: saved.id, content: text });
+          publish(session.id, { type: "message", id: pending.id, content: pending.content });
+          await completeAgentTelegramUpdate(updateId);
           delivered = true;
-          notices.push(saved.reopened ? () => sendToTopic(threadId, msgNotices.reopenedWeb) : () => agentReplied(session.id));
+          notices.push(pending.reopened ? () => sendToTopic(threadId, msgNotices.reopenedWeb) : () => agentReplied(session.id));
         }
         if (delivered && isAnonymousAdmin && shouldRemindAnon(threadId)) {
           notices.push(() => sendToTopic(threadId, msgNotices.anonymousAdminReminder).catch((err) => log.error(err)));
@@ -304,10 +335,10 @@ async function handlePrivateCustomer(msg: TelegramMessage, updateId: number, log
     const forwardAndComplete = async (payload: { text: string } | { place: Place }, storedText: string) => {
       const thread = session.handoff_thread;
       if (!thread) throw new Error("Cannot forward message: session has no handoff thread");
-      // Store the user message before forwarding so a storage failure never forwards twice on retry.
+      // Atomically store the user message and bind user_message_id before forwarding so a storage failure
+      // never forwards twice and never leaves an unbound duplicate row on retry.
       if (userMessageId === null) {
-        userMessageId = await addMessage(session.id, "user", storedText);
-        await recordCustomerTelegramUserMessage(updateId, userMessageId);
+        userMessageId = await addCustomerTelegramUserMessage(session.id, updateId, storedText);
       }
       const runtime = chatRuntime();
       if (runtime.channel === telegramChannel) {
@@ -348,11 +379,33 @@ async function handlePrivateCustomer(msg: TelegramMessage, updateId: number, log
       await completeCustomerTelegramUpdate(updateId);
     };
 
+    const runHandoffCommand = async () => {
+      let handoffFailed = false;
+      try {
+        if (humanNote && userMessageId === null) {
+          userMessageId = await addCustomerTelegramUserMessage(session.id, updateId, humanNote.slice(0, MAX_CHARS));
+        }
+        // If session is already in human mode (for example, handoff() succeeded on a prior attempt before
+        // saving the reply failed), do not re-run handoff() or forward the note a second time.
+        if (session.mode !== "human") {
+          await handoff(session.id);
+        }
+      } catch (err) {
+        log.error(err);
+        handoffFailed = true;
+      }
+      await sendReplyAndComplete(handoffFailed ? botTexts.unavailable[language] : turnPlugin.text.connecting[language]);
+    };
+
     // Recovery path when a previous attempt already chose a processing kind but failed before
     // saving a reply or finishing: bypass rate limits and follow the persisted kind regardless
     // of whether session.mode has since changed.
     if (record.kind === "ai") {
       await sendReplyAndComplete(botTexts.unavailable[language]);
+      return;
+    }
+    if (record.kind === "handoff") {
+      await runHandoffCommand();
       return;
     }
     if (record.kind === "forward") {
@@ -407,18 +460,8 @@ async function handlePrivateCustomer(msg: TelegramMessage, updateId: number, log
           return;
         }
       }
-      let handoffFailed = false;
-      try {
-        if (humanNote && userMessageId === null) {
-          userMessageId = await addMessage(session.id, "user", humanNote.slice(0, MAX_CHARS));
-          await recordCustomerTelegramUserMessage(updateId, userMessageId);
-        }
-        await handoff(session.id);
-      } catch (err) {
-        log.error(err);
-        handoffFailed = true;
-      }
-      await sendReplyAndComplete(handoffFailed ? botTexts.unavailable[language] : turnPlugin.text.connecting[language]);
+      await setCustomerTelegramUpdateKind(updateId, "handoff");
+      await runHandoffCommand();
       return;
     }
 

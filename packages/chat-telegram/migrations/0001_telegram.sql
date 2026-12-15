@@ -8,7 +8,12 @@ CREATE TABLE chat_telegram_customers (
 
 CREATE TABLE chat_telegram_agent_updates (
   telegram_update_id bigint PRIMARY KEY,
-  message_id bigint NOT NULL REFERENCES chat_messages (id) ON DELETE CASCADE
+  message_id bigint NOT NULL REFERENCES chat_messages (id) ON DELETE CASCADE,
+  reopened boolean NOT NULL DEFAULT false,
+  delivery_status text NOT NULL DEFAULT 'pending'
+    CONSTRAINT chat_telegram_agent_updates_delivery_status_check CHECK (delivery_status IN ('pending', 'sent')),
+  sent_parts integer NOT NULL DEFAULT 0
+    CONSTRAINT chat_telegram_agent_updates_sent_parts_check CHECK (sent_parts >= 0)
 );
 
 CREATE INDEX chat_telegram_agent_updates_message_id_idx ON chat_telegram_agent_updates (message_id);
@@ -33,7 +38,7 @@ CREATE TABLE chat_telegram_customer_updates (
   status text NOT NULL DEFAULT 'processing'
     CONSTRAINT chat_telegram_customer_updates_status_check CHECK (status IN ('processing', 'done')),
   kind text
-    CONSTRAINT chat_telegram_customer_updates_kind_check CHECK (kind IN ('ai', 'forward')),
+    CONSTRAINT chat_telegram_customer_updates_kind_check CHECK (kind IN ('ai', 'forward', 'handoff')),
   reply text,
   sent_parts integer NOT NULL DEFAULT 0
     CONSTRAINT chat_telegram_customer_updates_sent_parts_check CHECK (sent_parts >= 0),

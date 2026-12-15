@@ -86,15 +86,22 @@ export function createTelegramBot({ token, chatId, timeoutMs = DEFAULT_TELEGRAM_
 
 export type TelegramBot = ReturnType<typeof createTelegramBot>;
 
-function split(text: string) {
+function split(text: string): string[] {
   const parts: string[] = [];
   let rest = text;
   while (rest.length > MAX_TEXT) {
     const cut = rest.lastIndexOf("\n", MAX_TEXT);
-    const at = cut > 0 ? cut : MAX_TEXT;
+    let at = cut > 0 ? cut : MAX_TEXT;
+    if (at > 1) {
+      const prev = rest.charCodeAt(at - 1);
+      const next = rest.charCodeAt(at);
+      if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+        at--;
+      }
+    }
     parts.push(rest.slice(0, at));
     rest = rest.slice(at).replace(/^\n/, "");
   }
-  parts.push(rest);
+  if (rest.length > 0) parts.push(rest);
   return parts;
 }
