@@ -5,7 +5,7 @@ import { test } from "node:test";
 import pg from "pg";
 import { agentReplied, returnIdle, startPresence, stopPresence, streamOpened, watch } from "../dist/presence.js";
 import { admitChatRequest, nextDayBoundary, type ChatRateOptions, type ChatRateRejection } from "../dist/rate-limit.js";
-import { setChatRuntime } from "../dist/runtime.js";
+import { useFixture } from "./runtime-fixture.ts";
 import type { ChatRedis, ChatRuntime, HandoffPlugin, RateLimitOptions, RateLimitRejection, TurnPlugin } from "../dist/types.js";
 
 // Compile-time check that rate-limit.ts aliases RateLimitRejection and RateLimitOptions from types.ts.
@@ -109,7 +109,7 @@ test("failed offline notice does not set away_notice early and retries on the ne
   let failPost = true;
   const errors: unknown[] = [];
 
-  setChatRuntime(makePresenceRuntime({
+  useFixture(makePresenceRuntime({
     sessions,
     post: async (thread, text) => {
       if (failPost) {
@@ -182,7 +182,7 @@ test("stopPresence awaits in-flight notice and idle sweep posts", async () => {
   let noticeCompleted = false;
   let idleCompleted = false;
 
-  setChatRuntime(makePresenceRuntime({
+  useFixture(makePresenceRuntime({
     sessions,
     idleIds: () => [sIdle],
     post: async (thread) => {
@@ -312,7 +312,7 @@ test("offline notice retry persists away_notice only after post succeeds in Post
       [sessionId],
     );
 
-    setChatRuntime({
+    useFixture({
       db: pool,
       redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
       llm: {

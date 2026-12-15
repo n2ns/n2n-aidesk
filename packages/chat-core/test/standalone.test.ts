@@ -7,7 +7,7 @@ import { extractCustomerContact } from "../dist/contact.js";
 import { forwardToAgent, handoff } from "../dist/handoff.js";
 import { agentReplied, returnIdle, startPresence, stopPresence, streamClosed, streamOpened, watch } from "../dist/presence.js";
 import { admitChatRequest, chatRateIp } from "../dist/rate-limit.js";
-import { setChatRuntime } from "../dist/runtime.js";
+import { useFixture } from "./runtime-fixture.ts";
 import { ensureSession, getSession, listMessages, purgeChat } from "../dist/store.js";
 import { runAiTurn } from "../dist/turn.js";
 import type {
@@ -22,12 +22,6 @@ import type {
   Role,
   TurnPlugin,
 } from "../dist/types.js";
-
-// Each test file runs in its own process with one runtime and sequential fixtures.
-const fixture = {} as Parameters<typeof setChatRuntime>[0];
-function useFixture(runtime: typeof fixture) {
-  setChatRuntime(Object.assign(fixture, runtime));
-}
 
 test("chat core compiled utilities run without database or host app", () => {
   assert.equal(chatRateIp("2001:db8:1234:5678::42"), "2001:db8:1234:5678::/64");
@@ -77,14 +71,14 @@ test("stopPresence cancels both the idle sweep interval and pending leaving time
     await startPresence({ error: () => {} });
     watch("session-b");
     const queriesAtStart = dbQueries;
-    stopPresence();
+    await stopPresence();
 
     t.mock.timers.tick(180_000);
     await Promise.resolve();
     assert.equal(dbQueries, queriesAtStart);
     assert.equal(posts, 0);
   } finally {
-    stopPresence();
+    await stopPresence();
     t.mock.timers.reset();
   }
 });
@@ -140,7 +134,7 @@ test("startPresence keeps the existing sweep interval when a later start fails o
     await Promise.resolve();
     assert.equal(idleUpdates, updatesBeforeTick + 1);
   } finally {
-    stopPresence();
+    await stopPresence();
     t.mock.timers.reset();
   }
 });
@@ -440,7 +434,7 @@ test("chat core runs standalone against core.sql with a minimal plugin, in-memor
     assert.deepEqual(warnings, []);
     assert.deepEqual(renamed, []);
   } finally {
-    stopPresence();
+    await stopPresence();
     t.mock.timers.reset();
     await pool.end();
     await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});

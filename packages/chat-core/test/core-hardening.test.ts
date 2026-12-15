@@ -11,6 +11,7 @@ import { stopPresence } from "../dist/presence.js";
 import { runSerially } from "../dist/queue.js";
 import { chatRoutes, closeChatStreams } from "../dist/routes.js";
 import { setChatRuntime } from "../dist/runtime.js";
+import { fixture, useFixture } from "./runtime-fixture.ts";
 import { agentMessagesAfter, listRecentMessages, addAssistantMessageIfAi, addMessage, ensureSession, getSession, listMessages, listPublicMessages, setCustomerContact, setMode, setThread } from "../dist/store.js";
 import { runAiTurn } from "../dist/turn.js";
 import type {
@@ -127,12 +128,6 @@ function createBaseTurnPlugin(overrides?: Partial<TurnPlugin>): TurnPlugin {
     failureNote: () => "Assistant error",
     ...overrides,
   };
-}
-
-// Each test file runs in its own process with one runtime and sequential fixtures.
-const fixture = {} as Parameters<typeof setChatRuntime>[0];
-function useFixture(runtime: typeof fixture) {
-  setChatRuntime(Object.assign(fixture, runtime));
 }
 
 test("runSerially enforces FIFO order per session (case-insensitive) while allowing parallel sessions", async () => {
@@ -317,7 +312,7 @@ test("closeChatStreams rejects an in-flight GET /events blocked in getSession so
     ]);
   } finally {
     closeChatStreams();
-    stopPresence();
+    await stopPresence();
     await app.close().catch(() => {});
   }
 });
@@ -1379,13 +1374,13 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
       app.close(),
       new Promise((_, reject) => setTimeout(() => reject(new Error("app.close() hung with open SSE stream")), 3000)),
     ]);
-    stopPresence();
+    await stopPresence();
     // Reader should reach EOF cleanly after closeChatStreams().
     const tail = await reader.read();
     assert.equal(tail.done, true);
   } finally {
     closeChatStreams();
-    stopPresence();
+    await stopPresence();
     await app.close().catch(() => {});
     await pool.end();
     await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});
