@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import pg from "pg";
+import { closeHumanMode, handoff, recordAgentReply } from "../dist/handoff.js";
 import { agentReplied, returnIdle, startPresence, stopPresence, streamClosed, streamOpened, watch } from "../dist/presence.js";
 import { admitChatRequest, nextDayBoundary, type ChatRateOptions, type ChatRateRejection } from "../dist/rate-limit.js";
 import { useFixture } from "./runtime-fixture.ts";
@@ -17,13 +18,18 @@ void _checkRejectionRev;
 void _checkOptionsRev;
 
 function makePresenceRuntime(opts: {
-  sessions: Map<string, { mode: "ai" | "human"; away_notice: string | null; handoff_thread: string | null }>;
+  sessions: Map<string, { mode: "ai" | "human"; away_notice: string | null; handoff_thread: string | null; human_since?: string | null }>;
   post: (thread: string, text: string) => Promise<void>;
   idleIds?: () => string[];
   settings?: () => Promise<{ ipDaily: number; sessionDaily: number; messageMinute: number; handoffMinute: number; idleMinutes: number }>;
   beforeAwayUpdate?: (sql: string, values: unknown[]) => Promise<void> | void;
 }): ChatRuntime {
   const { sessions, post, idleIds, settings, beforeAwayUpdate } = opts;
+  const matchesHumanSince = (sql: string, values: unknown[], humanSince: string | null) => {
+    if (sql.includes("human_since = $2")) return humanSince !== null && humanSince === values[1];
+    if (sql.includes("human_since IS NULL")) return humanSince === null;
+    return true;
+  };
   return {
     db: {
       async query(sql: string, values: unknown[] = []) {
@@ -41,30 +47,37 @@ function makePresenceRuntime(opts: {
             if (s && s.mode === "human") {
               s.mode = "ai";
               s.away_notice = null;
+              s.human_since = null;
               rows.push({ id, thread: s.handoff_thread });
             }
           }
           return { rows, rowCount: rows.length };
         }
-        if (sql.includes("SELECT handoff_thread AS thread FROM chat_sessions")) {
+        if (sql.includes("SELECT handoff_thread AS thread")) {
           const id = String(values[0]);
           const s = sessions.get(id);
           if (!s || s.mode !== "human") return { rows: [], rowCount: 0 };
+          const humanSince = s.human_since === undefined ? "2026-01-01 00:00:00.000000+00" : s.human_since;
           const matches =
-            (sql.includes("away_notice IS NULL") && s.away_notice === null) ||
-            (sql.includes("away_notice IS NOT NULL") && s.away_notice !== null) ||
-            (sql.includes("away_notice = 'left'") && s.away_notice === "left");
-          return matches ? { rows: [{ thread: s.handoff_thread }], rowCount: 1 } : { rows: [], rowCount: 0 };
+            matchesHumanSince(sql, values, humanSince) && (
+              (sql.includes("away_notice IS NULL") && s.away_notice === null) ||
+              (sql.includes("away_notice IS NOT NULL") && s.away_notice !== null) ||
+              (sql.includes("away_notice = 'left'") && s.away_notice === "left")
+            );
+          return matches ? { rows: [{ thread: s.handoff_thread, human_since: humanSince }], rowCount: 1 } : { rows: [], rowCount: 0 };
         }
         if (sql.includes("UPDATE chat_sessions SET away_notice =")) {
           if (beforeAwayUpdate) await beforeAwayUpdate(sql, values);
           const id = String(values[0]);
           const s = sessions.get(id);
           if (!s || s.mode !== "human") return { rows: [], rowCount: 0 };
+          const humanSince = s.human_since === undefined ? "2026-01-01 00:00:00.000000+00" : s.human_since;
           const matches =
-            (sql.includes("away_notice IS NULL") && s.away_notice === null) ||
-            (sql.includes("away_notice IS NOT NULL") && s.away_notice !== null) ||
-            (sql.includes("away_notice = 'left'") && s.away_notice === "left");
+            matchesHumanSince(sql, values, humanSince) && (
+              (sql.includes("away_notice IS NULL") && s.away_notice === null) ||
+              (sql.includes("away_notice IS NOT NULL") && s.away_notice !== null) ||
+              (sql.includes("away_notice = 'left'") && s.away_notice === "left")
+            );
           if (!matches) return { rows: [], rowCount: 0 };
           if (sql.includes("SET away_notice = 'left'")) s.away_notice = "left";
           else if (sql.includes("SET away_notice = 'hinted'")) s.away_notice = "hinted";
@@ -306,7 +319,7 @@ test("offline notice retry persists away_notice only after post succeeds in Post
   const migrationSql = readFileSync(new URL("../migrations/0001_core.sql", import.meta.url), "utf8");
   const sessionId = randomUUID();
   const posted: Array<{ thread: string; text: string }> = [];
-  let failOnce = true;
+  let failPost = true;
 
   try {
     await pool.query(migrationSql);
@@ -341,8 +354,7 @@ test("offline notice retry persists away_notice only after post succeeds in Post
         openThread: async () => "pg-thread-1",
         renameThread: async () => {},
         post: async (thread, text) => {
-          if (failOnce) {
-            failOnce = false;
+          if (failPost) {
             throw new Error("Simulated channel error");
           }
           posted.push({ thread, text });
@@ -358,8 +370,9 @@ test("offline notice retry persists away_notice only after post succeeds in Post
       await startPresence({ error: () => { notifyError(); } });
       t.mock.timers.tick(60_000);
       await firstError;
-      // Wait one tick so notice()'s catch block adds sessionId to retryLeft.
+      // Wait for notice()'s catch block and any same-tick interval sweep to settle while post is still failing.
       await new Promise((r) => setImmediate(r));
+      await returnIdle();
 
       // Notice failed: away_notice is still NULL in PostgreSQL.
       const before = await pool.query<{ away_notice: string | null }>("SELECT away_notice FROM chat_sessions WHERE id = $1", [sessionId]);
@@ -367,6 +380,7 @@ test("offline notice retry persists away_notice only after post succeeds in Post
       assert.equal(posted.length, 0);
 
       // Next sweep retries the failed offline notice, posts once, and marks 'left'.
+      failPost = false;
       await returnIdle();
       const after = await pool.query<{ away_notice: string | null }>("SELECT away_notice FROM chat_sessions WHERE id = $1", [sessionId]);
       assert.equal(after.rows[0]?.away_notice, "left");
@@ -688,5 +702,250 @@ test("defect 6: periodic sweep skips ticks while a previous returnIdle sweep is 
     releaseSecondSweep();
     await stopPresence();
     t.mock.timers.reset();
+  }
+});
+
+test("stale pendingPost for an earlier human_since episode is dropped without posting to a new episode", async (t) => {
+  const sessionId = "sess-episode-post";
+  const sessions = new Map<string, { mode: "ai" | "human"; away_notice: string | null; handoff_thread: string | null; human_since?: string | null }>([
+    [sessionId, { mode: "human", away_notice: null, handoff_thread: "thread-ep", human_since: "2026-01-01 00:00:01.000000+00" }],
+  ]);
+  const posted: string[] = [];
+  let failPost = true;
+
+  useFixture(makePresenceRuntime({
+    sessions,
+    post: async (_thread, text) => {
+      if (failPost) {
+        failPost = false;
+        throw new Error("Transient post outage");
+      }
+      posted.push(text);
+    },
+  }));
+
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  try {
+    watch(sessionId);
+    t.mock.timers.tick(60_000);
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(posted, []);
+
+    // Session closes and reopens under a new human_since episode before the next sweep.
+    sessions.set(sessionId, {
+      mode: "human",
+      away_notice: null,
+      handoff_thread: "thread-ep",
+      human_since: "2026-01-01 00:02:00.000000+00",
+    });
+
+    // Sweep must drop the stale pendingPost from episode 1 instead of posting to episode 2.
+    await returnIdle();
+    assert.deepEqual(posted, []);
+    assert.equal(sessions.get(sessionId)?.away_notice, null);
+  } finally {
+    await stopPresence();
+    t.mock.timers.reset();
+  }
+});
+
+function makePgHandoffRuntime(pool: pg.Pool, opts: {
+  shouldFailAwayWrite: () => boolean;
+  onAwayWriteError?: () => void;
+  post: (thread: string, text: string) => Promise<void>;
+}): ChatRuntime {
+  return {
+    db: {
+      async query(sql: string, params?: unknown[]) {
+        if (opts.shouldFailAwayWrite() && sql.includes("UPDATE chat_sessions SET away_notice = 'left'")) {
+          if (opts.onAwayWriteError) queueMicrotask(opts.onAwayWriteError);
+          throw new Error("Simulated DB outage on away_notice write");
+        }
+        return pool.query(sql, params);
+      },
+    },
+    redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
+    llm: {
+      model: "none",
+      stream: async () => (async function* () {})(),
+      json: async () => ({ content: "{}", promptTokens: 0, completionTokens: 0 }),
+    },
+    turn: {
+      settings: async () => ({ ipDaily: 20, sessionDaily: 20, messageMinute: 10, handoffMinute: 5, idleMinutes: 30 }),
+      contact: {},
+    } as unknown as TurnPlugin,
+    handoff: {
+      handoffLabel: async () => null,
+      staff: {
+        languageName: { en: "English" },
+        historyLine: (role: string, content: string) => `${role}: ${content}`,
+        client: () => "web",
+        heading: () => "Handoff",
+        source: { button: "Button", system: "System", customerRequest: "Customer request" },
+        replyHint: "Reply here.",
+        contact: (c: string) => `Contact: ${c}`,
+        label: (l: string) => `Label: ${l}`,
+        noteHasLabel: () => false,
+        history: "History",
+        noHistory: "(empty)",
+        customer: (text: string) => `Customer: ${text}`,
+        customerLocation: () => "Location",
+        presence: {
+          left: "Customer left.",
+          back: "Customer returned.",
+          notThere: "Customer offline.",
+          idle: (m: number) => `Idle ${m}m.`,
+        },
+      },
+    } as unknown as HandoffPlugin,
+    channel: {
+      maxTitleLength: 80,
+      openThread: async () => "pg-ep-thread",
+      renameThread: async () => {},
+      post: opts.post,
+      postLocation: async () => {},
+    },
+  } as ChatRuntime;
+}
+
+test("case A: stale pendingWrite='left' after closeHumanMode + recordAgentReply reopen does not corrupt new episode", { skip: !dbUrl }, async (t) => {
+  const schema = `presence_case_a_${randomUUID().replace(/-/g, "")}`;
+  const admin = new pg.Client({ connectionString: dbUrl });
+  await admin.connect();
+  await admin.query(`CREATE SCHEMA ${schema}`);
+  const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
+  const migrationSql = readFileSync(new URL("../migrations/0001_core.sql", import.meta.url), "utf8");
+  const sessionId = randomUUID();
+  const posted: string[] = [];
+  let failAwayWrite = true;
+  let awayErrResolve!: () => void;
+  const awayErr = new Promise<void>((r) => { awayErrResolve = r; });
+
+  try {
+    await pool.query(migrationSql);
+    await pool.query(
+      "INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since) VALUES ($1, 'web', 'en', 'human', 'pg-thread-a', now() - interval '2 minutes')",
+      [sessionId],
+    );
+
+    useFixture(makePgHandoffRuntime(pool, {
+      shouldFailAwayWrite: () => failAwayWrite,
+      onAwayWriteError: () => awayErrResolve(),
+      post: async (_thread, text) => { posted.push(text); },
+    }));
+
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    try {
+      // Episode 1: customer absent 60s -> "left" posts, DB UPDATE fails -> pendingWrite = ('left', human_since_1).
+      watch(sessionId);
+      t.mock.timers.tick(60_000);
+      await awayErr;
+      await new Promise((r) => setImmediate(r));
+      assert.deepEqual(posted, ["Customer left."]);
+
+      // DB recovers; staff closes human mode and reopens Episode 2 via recordAgentReply.
+      failAwayWrite = false;
+      assert.equal(await closeHumanMode(sessionId), true);
+      const reopened = await recordAgentReply(sessionId, "Wait, one more detail");
+      assert.equal(reopened?.reopened, true);
+
+      // Next sweep must drop the stale pendingWrite from Episode 1 instead of setting away_notice='left' on Episode 2.
+      await returnIdle();
+      const afterSweep = await pool.query<{ mode: string; away_notice: string | null }>(
+        "SELECT mode, away_notice FROM chat_sessions WHERE id = $1",
+        [sessionId],
+      );
+      assert.deepEqual(afterSweep.rows[0], { mode: "human", away_notice: null });
+
+      // A staff reply during Episode 2's 60s grace period must NOT post premature "Customer offline.".
+      await recordAgentReply(sessionId, "Are you still there?");
+      assert.deepEqual(posted, ["Customer left."]);
+
+      // After Episode 2's 60s grace period expires, Episode 2 posts its own "Customer left." and marks away_notice='left'.
+      t.mock.timers.tick(60_000);
+      await new Promise((r) => setImmediate(r));
+      await new Promise((r) => setImmediate(r));
+      await stopPresence();
+      assert.deepEqual(posted, ["Customer left.", "Customer left."]);
+      const finalRow = await pool.query<{ away_notice: string | null }>(
+        "SELECT away_notice FROM chat_sessions WHERE id = $1",
+        [sessionId],
+      );
+      assert.equal(finalRow.rows[0]?.away_notice, "left");
+    } finally {
+      await stopPresence();
+      t.mock.timers.reset();
+    }
+  } finally {
+    await pool.end();
+    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+    await admin.end();
+  }
+});
+
+test("case B: stale pendingWrite='left' + pendingPost='back' after closeHumanMode + new handoff does not post spurious back", { skip: !dbUrl }, async (t) => {
+  const schema = `presence_case_b_${randomUUID().replace(/-/g, "")}`;
+  const admin = new pg.Client({ connectionString: dbUrl });
+  await admin.connect();
+  await admin.query(`CREATE SCHEMA ${schema}`);
+  const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
+  const migrationSql = readFileSync(new URL("../migrations/0001_core.sql", import.meta.url), "utf8");
+  const sessionId = randomUUID();
+  const posted: string[] = [];
+  let failAwayWrite = true;
+  const errWaiters: Array<() => void> = [];
+  const nextAwayErr = () => new Promise<void>((r) => { errWaiters.push(r); });
+
+  try {
+    await pool.query(migrationSql);
+    await pool.query(
+      "INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since) VALUES ($1, 'web', 'en', 'human', 'pg-thread-b', now() - interval '2 minutes')",
+      [sessionId],
+    );
+
+    useFixture(makePgHandoffRuntime(pool, {
+      shouldFailAwayWrite: () => failAwayWrite,
+      onAwayWriteError: () => { errWaiters.shift()?.(); },
+      post: async (_thread, text) => { posted.push(text); },
+    }));
+
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    try {
+      // Episode 1: "left" posts, DB UPDATE fails -> pendingWrite = ('left', human_since_1).
+      const e1 = nextAwayErr();
+      watch(sessionId);
+      t.mock.timers.tick(60_000);
+      await e1;
+      await new Promise((r) => setImmediate(r));
+
+      // Customer reconnects while DB away_notice write still fails -> flushPendingWrite throws -> pendingPost = ('back', human_since_1).
+      const e2 = nextAwayErr();
+      streamOpened(sessionId);
+      await e2;
+      await new Promise((r) => setImmediate(r));
+
+      // DB recovers; staff closes Episode 1, then connected customer opens Episode 2 via handoff().
+      failAwayWrite = false;
+      assert.equal(await closeHumanMode(sessionId), true);
+      assert.equal(await handoff(sessionId), true);
+      posted.length = 0;
+
+      // Next sweep must drop both stale pendingWrite and stale pendingPost from Episode 1 without posting "Customer returned.".
+      await returnIdle();
+      assert.deepEqual(posted, []);
+      const afterSweep = await pool.query<{ mode: string; away_notice: string | null }>(
+        "SELECT mode, away_notice FROM chat_sessions WHERE id = $1",
+        [sessionId],
+      );
+      assert.deepEqual(afterSweep.rows[0], { mode: "human", away_notice: null });
+    } finally {
+      streamClosed(sessionId);
+      await stopPresence();
+      t.mock.timers.reset();
+    }
+  } finally {
+    await pool.end();
+    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+    await admin.end();
   }
 });

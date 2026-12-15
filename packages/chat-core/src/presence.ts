@@ -12,6 +12,8 @@ const AWAY_AFTER_MS = 60_000; // loading another page or a short network drop is
 const SWEEP_MS = 60_000;
 
 type NoticeKind = "left" | "back" | "hinted";
+type PendingPost = { kind: "left" | "back"; humanSince: string | null | undefined };
+type PendingWrite = { kind: NoticeKind; humanSince: string | null };
 
 const NOTICE_SQL: Record<NoticeKind, { set: string; when: string }> = {
   left: { set: "'left'", when: "IS NULL" },
@@ -23,13 +25,19 @@ let log: { error: (e: unknown) => void } = console;
 
 const streams = new Map<string, number>(); // open event streams per session
 const leaving = new Map<string, NodeJS.Timeout>(); // sessions whose last stream closed less than a minute ago
-const pendingPost = new Map<string, "left" | "back">(); // notices whose post failed and should retry on the next sweep
-const pendingWrite = new Map<string, NoticeKind>(); // notices already posted whose DB UPDATE failed and should retry write-only
+const pendingPost = new Map<string, PendingPost>(); // notices whose post failed and should retry on the next sweep
+const pendingWrite = new Map<string, PendingWrite>(); // notices already posted whose DB UPDATE failed and should retry write-only
 let sweep: NodeJS.Timeout | undefined;
 let generation = 0;
 
 const last = new Map<string, Promise<void>>(); // per-session queue serializing away/back/hinted/idle posts and DB writes
 let activeSweep: Promise<void> | undefined; // in-flight returnIdle() sweep
+
+function humanSinceClause(humanSince: string | null | undefined): { sql: string; params: string[] } {
+  if (humanSince === undefined) return { sql: "", params: [] };
+  if (humanSince === null) return { sql: " AND human_since IS NULL", params: [] };
+  return { sql: " AND human_since = $2::timestamptz", params: [humanSince] };
+}
 
 function enqueue(sessionId: string, work: () => Promise<void>): Promise<void> {
   const job = (last.get(sessionId) ?? Promise.resolve()).then(work).finally(() => {
@@ -40,65 +48,77 @@ function enqueue(sessionId: string, work: () => Promise<void>): Promise<void> {
 }
 
 // Retries a failed away_notice DB update for a notice that was already posted, without posting it again.
+// Scoped to the original human_since episode so a stale write cannot mutate a reopened human session.
 async function flushPendingWrite(sessionId: string) {
-  const kind = pendingWrite.get(sessionId);
-  if (!kind) return;
-  const { set, when } = NOTICE_SQL[kind];
+  const pending = pendingWrite.get(sessionId);
+  if (!pending) return;
+  const { set, when } = NOTICE_SQL[pending.kind];
+  const guard = humanSinceClause(pending.humanSince);
   await chatRuntime().db.query(
-    `UPDATE chat_sessions SET away_notice = ${set} WHERE id = $1 AND mode = 'human' AND away_notice ${when}`,
-    [sessionId],
+    `UPDATE chat_sessions SET away_notice = ${set} WHERE id = $1 AND mode = 'human' AND away_notice ${when}${guard.sql}`,
+    [sessionId, ...guard.params],
   );
-  if (pendingWrite.get(sessionId) === kind) pendingWrite.delete(sessionId);
+  if (pendingWrite.get(sessionId) === pending) pendingWrite.delete(sessionId);
 }
 
 // Checks whether the thread needs this notice, posts it, and marks chat_sessions.away_notice only after the post
 // succeeds so a failed post does not lose the notice. If the post succeeds and the DB write fails, only the DB write
-// is retried so the notice is never posted twice. The notices of a session go out one after another, so "is back"
+// is retried so the notice is never posted twice. Pending retries carry human_since so notices from an earlier
+// human-mode episode are dropped after close/reopen. The notices of a session go out one after another, so "is back"
 // cannot overtake "has left" and a pending "has left" cannot post after "idle".
-function notice(sessionId: string, kind: NoticeKind, text: string) {
+function notice(sessionId: string, kind: NoticeKind, text: string, expectedHumanSince?: string | null) {
   const runGen = generation;
   const { set, when } = NOTICE_SQL[kind];
   return enqueue(sessionId, async () => {
     let posted = false;
+    let rowHumanSince: string | null | undefined = expectedHumanSince;
     try {
+      const deferred = pendingWrite.get(sessionId);
+      if (rowHumanSince === undefined && deferred) rowHumanSince = deferred.humanSince;
       await flushPendingWrite(sessionId);
+      rowHumanSince = expectedHumanSince;
       if (kind === "hinted" && streams.has(sessionId)) return;
       if (kind === "left" && streams.has(sessionId)) {
-        if (pendingPost.get(sessionId) === "left") pendingPost.delete(sessionId);
+        if (pendingPost.get(sessionId)?.kind === "left") pendingPost.delete(sessionId);
         return;
       }
       if (kind === "back" && !streams.has(sessionId)) {
-        if (pendingPost.get(sessionId) === "back") pendingPost.delete(sessionId);
+        if (pendingPost.get(sessionId)?.kind === "back") pendingPost.delete(sessionId);
         return;
       }
       const { db, channel } = chatRuntime();
-      const { rows } = await db.query<{ thread: string | null }>(
-        `SELECT handoff_thread AS thread FROM chat_sessions WHERE id = $1 AND mode = 'human' AND away_notice ${when}`,
-        [sessionId],
+      const selectGuard = humanSinceClause(expectedHumanSince);
+      const { rows } = await db.query<{ thread: string | null; human_since?: string | null }>(
+        `SELECT handoff_thread AS thread, human_since::text AS human_since FROM chat_sessions WHERE id = $1 AND mode = 'human' AND away_notice ${when}${selectGuard.sql}`,
+        [sessionId, ...selectGuard.params],
       );
-      const thread = rows[0]?.thread;
+      const row = rows[0];
+      const thread = row?.thread;
       if (!thread) {
         // Only clear a pending retry for this exact notice kind; an unrelated empty query (such as "hinted")
         // must not drop a pending "left" or "back" retry.
-        if (pendingPost.get(sessionId) === kind) pendingPost.delete(sessionId);
+        if (pendingPost.get(sessionId)?.kind === kind) pendingPost.delete(sessionId);
         return;
       }
+      const humanSince = row.human_since ?? null;
+      rowHumanSince = humanSince;
       await channel.post(thread, text);
       posted = true;
-      if (pendingPost.get(sessionId) === kind) pendingPost.delete(sessionId);
+      if (pendingPost.get(sessionId)?.kind === kind) pendingPost.delete(sessionId);
+      const updateGuard = humanSinceClause(humanSince);
       await db.query(
-        `UPDATE chat_sessions SET away_notice = ${set} WHERE id = $1 AND mode = 'human' AND away_notice ${when}`,
-        [sessionId],
+        `UPDATE chat_sessions SET away_notice = ${set} WHERE id = $1 AND mode = 'human' AND away_notice ${when}${updateGuard.sql}`,
+        [sessionId, ...updateGuard.params],
       );
     } catch (err) {
       log.error(err);
       if (runGen !== generation) return;
       if (posted) {
-        pendingWrite.set(sessionId, kind);
+        pendingWrite.set(sessionId, { kind, humanSince: rowHumanSince ?? null });
       } else if (kind === "left" && !streams.has(sessionId)) {
-        pendingPost.set(sessionId, "left");
+        pendingPost.set(sessionId, { kind: "left", humanSince: rowHumanSince });
       } else if (kind === "back" && streams.has(sessionId)) {
-        pendingPost.set(sessionId, "back");
+        pendingPost.set(sessionId, { kind: "back", humanSince: rowHumanSince });
       }
     }
   });
@@ -110,7 +130,7 @@ export function streamOpened(sessionId: string) {
   streams.set(sessionId, open);
   clearTimeout(leaving.get(sessionId));
   leaving.delete(sessionId);
-  if (pendingPost.get(sessionId) === "left") pendingPost.delete(sessionId);
+  if (pendingPost.get(sessionId)?.kind === "left") pendingPost.delete(sessionId);
   if (open === 1) void notice(sessionId, "back", chatRuntime().handoff.staff.presence.back);
 }
 
@@ -120,7 +140,7 @@ export function streamClosed(sessionId: string) {
   if (open > 0) streams.set(sessionId, open);
   else {
     streams.delete(sessionId);
-    if (pendingPost.get(sessionId) === "back") pendingPost.delete(sessionId);
+    if (pendingPost.get(sessionId)?.kind === "back") pendingPost.delete(sessionId);
     watch(sessionId);
   }
 }
@@ -189,13 +209,13 @@ export function returnIdle(): Promise<void> {
           }
         });
       }
-      for (const [sessionId, kind] of [...pendingPost.entries()]) {
+      for (const [sessionId, pending] of [...pendingPost.entries()]) {
         if (runGen !== generation) break;
         if (returnedIds.has(sessionId)) continue;
-        if (kind === "left" && !streams.has(sessionId) && !leaving.has(sessionId)) {
-          await notice(sessionId, "left", staff.presence.left);
-        } else if (kind === "back" && streams.has(sessionId)) {
-          await notice(sessionId, "back", staff.presence.back);
+        if (pending.kind === "left" && !streams.has(sessionId) && !leaving.has(sessionId)) {
+          await notice(sessionId, "left", staff.presence.left, pending.humanSince);
+        } else if (pending.kind === "back" && streams.has(sessionId)) {
+          await notice(sessionId, "back", staff.presence.back, pending.humanSince);
         }
       }
     } catch (err) {
