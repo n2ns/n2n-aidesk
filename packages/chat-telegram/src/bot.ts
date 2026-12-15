@@ -16,6 +16,37 @@ export type SendPartsOptions = {
   onPartSent?: (sentParts: number) => Promise<void> | void;
 };
 
+export class TelegramApiError extends Error {
+  readonly method: string;
+  readonly httpStatus: number;
+  readonly errorCode: number;
+  readonly description?: string;
+  readonly retryAfter?: number;
+
+  constructor(method: string, httpStatus: number, errorCode: number, description?: string, retryAfter?: number) {
+    super(`Telegram ${method} failed: ${description ?? errorCode}`);
+    this.name = "TelegramApiError";
+    this.method = method;
+    this.httpStatus = httpStatus;
+    this.errorCode = errorCode;
+    if (description !== undefined) this.description = description;
+    if (retryAfter !== undefined) this.retryAfter = retryAfter;
+  }
+}
+
+// Permanent Telegram Bot API errors (such as 403 bot blocked / user deactivated or 400 chat not found)
+// cannot succeed on retry; 429 rate limits, 408 timeouts, 5xx, and network/timeout errors are transient.
+export function isPermanentTelegramError(err: unknown): boolean {
+  const code = err instanceof TelegramApiError
+    ? err.errorCode
+    : typeof (err as { errorCode?: unknown })?.errorCode === "number"
+      ? (err as { errorCode: number }).errorCode
+      : typeof (err as { httpStatus?: unknown })?.httpStatus === "number"
+        ? (err as { httpStatus: number }).httpStatus
+        : undefined;
+  return code !== undefined && code >= 400 && code < 500 && code !== 429 && code !== 408;
+}
+
 function resolveStartPart(skipParts: number | undefined, total: number): number {
   if (skipParts === undefined) return 0;
   if (!Number.isInteger(skipParts) || skipParts < 0) {
@@ -39,8 +70,17 @@ export function createTelegramBot({ token, chatId, timeoutMs = DEFAULT_TELEGRAM_
       body: JSON.stringify(params),
       signal: requestSignal,
     });
-    const body = (await res.json()) as { ok: boolean; result?: T; description?: string };
-    if (!body.ok) throw new Error(`Telegram ${method} failed: ${body.description ?? res.status}`);
+    let body: { ok?: boolean; result?: T; error_code?: number; description?: string; parameters?: { retry_after?: number } } | undefined;
+    try {
+      body = (await res.json()) as typeof body;
+    } catch {
+      if (!res.ok) throw new TelegramApiError(method, res.status, res.status);
+      throw new Error(`Telegram ${method} returned invalid JSON (HTTP ${res.status})`);
+    }
+    if (!body?.ok) {
+      const errorCode = typeof body?.error_code === "number" ? body.error_code : res.status;
+      throw new TelegramApiError(method, res.status, errorCode, body?.description, body?.parameters?.retry_after);
+    }
     return body.result as T;
   }
 

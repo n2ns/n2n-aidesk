@@ -1,23 +1,23 @@
 import { timingSafeEqual } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { publish } from "@n2ns/chat-core/events";
-import { forwardToAgent, handoff } from "@n2ns/chat-core/handoff";
+import { forwardToAgent, handoff, handoffSummaryMaxMessageId } from "@n2ns/chat-core/handoff";
 import { agentReplied, watch } from "@n2ns/chat-core/presence";
 import { admitChatRequest } from "@n2ns/chat-core/rate-limit";
 import { chatRuntime } from "@n2ns/chat-core/runtime";
 import { lastCompletedReply, listRecentMessages, type Place } from "@n2ns/chat-core/store";
 import { runAiTurn } from "@n2ns/chat-core/turn";
-import type { SendPartsOptions } from "./bot.js";
+import { isPermanentTelegramError, type SendPartsOptions } from "./bot.js";
 import { telegramChannel } from "./channel.js";
 import { telegramChat, validateTelegramBotTextsForRuntime } from "./settings.js";
 import type { ChatLogger, ChatMessage } from "@n2ns/chat-core/types";
 import {
-  addAgentMessage, addCustomerTelegramUserMessage, claimAgentTelegramFailureNotice,
-  claimCustomerTelegramUpdate, closeFromTelegram, completeAgentTelegramUpdate,
-  completeCustomerTelegramUpdate, ensureTelegramSession, getCustomerTelegramUpdate,
-  getPendingAgentTelegramUpdate, getSessionByTelegramChat, markCustomerTelegramHandoffDone,
-  recordAgentTelegramSentParts, recordCustomerTelegramSentParts, saveCustomerTelegramReply,
-  sessionByThread, setCustomerTelegramUpdateKind,
+  addAgentMessage, addCustomerTelegramUserMessage, claimCustomerTelegramUpdate, closeFromTelegram,
+  completeAgentTelegramUpdate, completeCustomerTelegramUpdate, ensureTelegramSession,
+  failAgentTelegramUpdate, failCustomerTelegramUpdate, getCustomerTelegramUpdate,
+  getPendingAgentTelegramUpdate, getSessionByTelegramChat, markAgentTelegramFailureNotified,
+  markCustomerTelegramHandoffDone, recordAgentTelegramSentParts, recordCustomerTelegramSentParts,
+  saveCustomerTelegramReply, sessionByThread, setCustomerTelegramUpdateKind,
 } from "./store.js";
 
 type TelegramLocation = {
@@ -226,7 +226,7 @@ async function handleSupportTopic(msg: TelegramMessage, updateId: number, log: C
       const saved = await addAgentMessage(session, text, updateId);
       const isRecovery = saved === null;
       const pending = saved
-        ? { id: saved.id, content: text, reopened: saved.reopened, sentParts: 0 }
+        ? { id: saved.id, content: text, reopened: saved.reopened, sentParts: 0, failureNotified: false }
         : await getPendingAgentTelegramUpdate(session.id, updateId);
       if (pending) {
         // On recovery, inspect the live DB session mode so a redelivered staff update never replays
@@ -247,12 +247,24 @@ async function handleSupportTopic(msg: TelegramMessage, updateId: number, log: C
             delivered = true;
           } catch (err) {
             log.error(err);
-            deliveryError = err;
-            if (await claimAgentTelegramFailureNotice(updateId)) {
-              notices.push(() =>
-                sendToTopic(threadId, pending.reopened ? msgNotices.reopenedDeliveryFailed : msgNotices.deliveryFailed)
-                  .catch((noticeErr) => log.error(noticeErr)),
-              );
+            const permanent = isPermanentTelegramError(err);
+            if (permanent) {
+              await failAgentTelegramUpdate(updateId);
+            } else {
+              deliveryError = err;
+            }
+            if (!pending.failureNotified) {
+              const noticeText = pending.reopened && liveMode === "human"
+                ? msgNotices.reopenedDeliveryFailed
+                : msgNotices.deliveryFailed;
+              notices.push(async () => {
+                try {
+                  await sendToTopic(threadId, noticeText);
+                  await markAgentTelegramFailureNotified(updateId);
+                } catch (noticeErr) {
+                  log.error(noticeErr);
+                }
+              });
             }
           }
           if (delivered) {
@@ -295,18 +307,27 @@ async function handlePrivateCustomer(msg: TelegramMessage, updateId: number, log
     if (previous) await previous.catch(() => {});
     const deliverSavedReply = async (replyText: string, initialSentParts: number) => {
       let delivered = initialSentParts;
-      await sendToChat(chatId, replyText, {
-        skipParts: delivered,
-        onPartSent: async (count) => {
-          delivered = count;
-          await recordCustomerTelegramSentParts(updateId, count);
-        },
-      });
+      try {
+        await sendToChat(chatId, replyText, {
+          skipParts: delivered,
+          onPartSent: async (count) => {
+            delivered = count;
+            await recordCustomerTelegramSentParts(updateId, count);
+          },
+        });
+      } catch (err) {
+        if (isPermanentTelegramError(err)) {
+          log.error(err);
+          await failCustomerTelegramUpdate(updateId);
+          return;
+        }
+        throw err;
+      }
       await completeCustomerTelegramUpdate(updateId);
     };
 
     const existingUpdate = await getCustomerTelegramUpdate(updateId);
-    if (existingUpdate?.status === "done") return;
+    if (existingUpdate?.status === "done" || existingUpdate?.status === "failed") return;
     if (existingUpdate && existingUpdate.reply !== null) {
       await deliverSavedReply(existingUpdate.reply, existingUpdate.sent_parts);
       return;
@@ -334,7 +355,7 @@ async function handlePrivateCustomer(msg: TelegramMessage, updateId: number, log
     const session = await ensureTelegramSession(chatId, language);
 
     const record = existingUpdate ?? await claimCustomerTelegramUpdate(session.id, updateId);
-    if (record.status === "done") return;
+    if (record.status === "done" || record.status === "failed") return;
     if (record.reply !== null) {
       await deliverSavedReply(record.reply, record.sent_parts);
       return;
@@ -347,9 +368,12 @@ async function handlePrivateCustomer(msg: TelegramMessage, updateId: number, log
       await deliverSavedReply(replyText, sentParts);
     };
 
-    const forwardPayloadToStaff = async (payload: { text: string } | { place: Place }) => {
-      const thread = session.handoff_thread;
-      if (!thread) throw new Error("Cannot forward message: session has no handoff thread");
+    const resolveHandoffThread = async () => {
+      const live = await getSessionByTelegramChat(chatId);
+      return live?.handoff_thread ?? session.handoff_thread;
+    };
+
+    const forwardPayloadToStaff = async (payload: { text: string } | { place: Place }, thread: string) => {
       const runtime = chatRuntime();
       if (runtime.channel === telegramChannel) {
         const threadId = Number(thread);
@@ -389,13 +413,14 @@ async function handlePrivateCustomer(msg: TelegramMessage, updateId: number, log
     };
 
     const forwardAndComplete = async (payload: { text: string } | { place: Place }, storedText: string) => {
-      if (!session.handoff_thread) throw new Error("Cannot forward message: session has no handoff thread");
+      const thread = await resolveHandoffThread();
+      if (!thread) throw new Error("Cannot forward message: session has no handoff thread");
       // Atomically store the user message and bind user_message_id before forwarding so a storage failure
       // never forwards twice and never leaves an unbound duplicate row on retry.
       if (userMessageId === null) {
         userMessageId = await addCustomerTelegramUserMessage(session.id, updateId, storedText);
       }
-      await forwardPayloadToStaff(payload);
+      await forwardPayloadToStaff(payload, thread);
       await completeCustomerTelegramUpdate(updateId);
     };
 
@@ -415,11 +440,14 @@ async function handlePrivateCustomer(msg: TelegramMessage, updateId: number, log
         await sendReplyAndComplete(botTexts.unavailable[language]);
         return;
       }
-      // If another path (such as a staff reply in an existing topic) already switched the session to human
-      // before this update ran handoff(), handoff() returned false without posting a summary containing humanNote.
-      // Forward humanNote explicitly with sent_parts tracking so it is never lost.
-      if (!transitioned && humanNote) {
-        await forwardPayloadToStaff({ text: humanNote });
+      // If another path (such as a staff reply or concurrent handoff) already switched the session to human
+      // before this update ran handoff(), forward humanNote only when userMessageId was not already covered
+      // by a handoff summary, and re-read the live handoff_thread so a newly opened topic is seen immediately.
+      const coveredBySummary = userMessageId !== null && userMessageId <= handoffSummaryMaxMessageId(session.id);
+      if (!transitioned && humanNote && !coveredBySummary) {
+        const thread = await resolveHandoffThread();
+        if (!thread) throw new Error("Cannot forward message: session has no handoff thread");
+        await forwardPayloadToStaff({ text: humanNote }, thread);
       }
       await markCustomerTelegramHandoffDone(updateId);
       sentParts = 0;

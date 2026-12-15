@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { bumpSessionEpoch } from "@n2ns/chat-core/queue";
 import { chatRuntime } from "@n2ns/chat-core/runtime";
 import type { Channel, Mode, Session } from "@n2ns/chat-core/store";
 import type { ChatDb } from "@n2ns/chat-core/types";
@@ -72,7 +73,7 @@ export async function getSessionByTelegramChat(telegramChatId: number): Promise<
   return parseTelegramSession(rows[0]);
 }
 
-export type CustomerTelegramUpdateStatus = "processing" | "done";
+export type CustomerTelegramUpdateStatus = "processing" | "done" | "failed";
 export type CustomerTelegramUpdateKind = "ai" | "forward" | "handoff" | "handoff_done";
 
 export type CustomerTelegramUpdate = {
@@ -220,6 +221,15 @@ export async function completeCustomerTelegramUpdate(updateId: number) {
   );
 }
 
+export async function failCustomerTelegramUpdate(updateId: number) {
+  await chatRuntime().db.query(
+    `UPDATE chat_telegram_customer_updates
+     SET status = 'failed'
+     WHERE telegram_update_id = $1`,
+    [updateId],
+  );
+}
+
 export async function sessionByThread(thread: string) {
   const { rows } = await chatRuntime().db.query<Omit<ThreadSession, "telegram_chat_id"> & { telegram_chat_id?: string | number | null }>(
     `SELECT s.id, s.channel, s.mode, s.human_since::text, tc.telegram_chat_id::bigint AS telegram_chat_id
@@ -249,7 +259,9 @@ export async function closeFromTelegram(session: ThreadSession, updateId: number
        AND human_since IS NOT DISTINCT FROM $4::timestamptz`,
     [session.id, updateId, session.mode, session.human_since],
   );
-  return rowCount === 1;
+  const closed = rowCount === 1;
+  if (closed) bumpSessionEpoch(session.id);
+  return closed;
 }
 
 // Lock the session row before inserting so a staff reply after an idle handback or /close
@@ -290,7 +302,9 @@ export async function addAgentMessage(session: ThreadSession, content: string, u
       [session.id, content, updateId],
     );
     const row = rows[0];
-    return row?.id == null ? null : { id: Number(row.id), reopened: row.reopened };
+    if (row?.id == null) return null;
+    if (row.reopened) bumpSessionEpoch(session.id);
+    return { id: Number(row.id), reopened: row.reopened };
   } catch (err) {
     const pgErr = err as { code?: string; constraint?: string };
     if (pgErr.code === "23505" && pgErr.constraint === "chat_telegram_agent_updates_pkey") return null;
@@ -303,6 +317,7 @@ export type PendingAgentTelegramUpdate = {
   content: string;
   reopened: boolean;
   sentParts: number;
+  failureNotified: boolean;
 };
 
 export async function getPendingAgentTelegramUpdate(
@@ -314,8 +329,9 @@ export async function getPendingAgentTelegramUpdate(
     content: string;
     reopened: boolean;
     sent_parts: string | number;
+    failure_notified: boolean;
   }>(
-    `SELECT u.message_id::bigint AS id, m.content, u.reopened, u.sent_parts
+    `SELECT u.message_id::bigint AS id, m.content, u.reopened, u.sent_parts, u.failure_notified
      FROM chat_telegram_agent_updates u
      JOIN chat_messages m ON m.id = u.message_id
      WHERE u.telegram_update_id = $1
@@ -330,6 +346,7 @@ export async function getPendingAgentTelegramUpdate(
     content: row.content,
     reopened: row.reopened,
     sentParts: Number(row.sent_parts),
+    failureNotified: row.failure_notified,
   };
 }
 
@@ -342,20 +359,28 @@ export async function recordAgentTelegramSentParts(updateId: number, sentParts: 
   );
 }
 
-export async function claimAgentTelegramFailureNotice(updateId: number): Promise<boolean> {
-  const { rowCount } = await chatRuntime().db.query(
+export async function markAgentTelegramFailureNotified(updateId: number) {
+  await chatRuntime().db.query(
     `UPDATE chat_telegram_agent_updates
      SET failure_notified = true
-     WHERE telegram_update_id = $1 AND delivery_status = 'pending' AND failure_notified = false`,
+     WHERE telegram_update_id = $1`,
     [updateId],
   );
-  return rowCount === 1;
 }
 
 export async function completeAgentTelegramUpdate(updateId: number) {
   await chatRuntime().db.query(
     `UPDATE chat_telegram_agent_updates
      SET delivery_status = 'sent'
+     WHERE telegram_update_id = $1`,
+    [updateId],
+  );
+}
+
+export async function failAgentTelegramUpdate(updateId: number) {
+  await chatRuntime().db.query(
+    `UPDATE chat_telegram_agent_updates
+     SET delivery_status = 'failed'
      WHERE telegram_update_id = $1`,
     [updateId],
   );
