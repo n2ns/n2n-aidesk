@@ -164,6 +164,10 @@ export interface TurnPlugin {
   askedForPlace(reply: string | null): boolean;
   // the stored form of a customer message, with its shared location
   formatStored(content: string, place: Place | undefined, locale: string): string;
+  // Optional hook to restore a stored message's content for model context and business logic
+  // (e.g., stripping metadata appended by formatStored). Applied to historical messages loaded from
+  // storage, never to the current turn's message. Defaults to returning content as-is.
+  historyContent?(content: string, role: "user" | "assistant"): string;
   text: {
     connecting: Record<string, string>;
     askContact: Record<string, string>;

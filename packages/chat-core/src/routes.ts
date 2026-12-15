@@ -147,10 +147,11 @@ export async function chatRoutes(app: FastifyInstance) {
 
       const recent = place ? [] : await listRecentMessages(id, MAX_HISTORY);
       const messages: ChatMessage[] = [
-        ...recent.map((m) => ({
-          role: (m.role === "user" ? "user" : "assistant") as ChatMessage["role"],
-          content: m.content.slice(0, MAX_CHARS),
-        })),
+        ...recent.map((m) => {
+          const role: ChatMessage["role"] = m.role === "user" ? "user" : "assistant";
+          const content = turn.historyContent ? turn.historyContent(m.content, role) : m.content;
+          return { role, content: content.slice(0, MAX_CHARS) };
+        }),
         { role: "user", content: last.content },
       ];
 

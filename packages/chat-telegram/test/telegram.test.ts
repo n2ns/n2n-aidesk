@@ -469,10 +469,12 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
     sendLocationToTopic: async () => {},
   };
 
+  const capturedLlmMessages: Array<Array<{ role: string; content: string }>> = [];
   const fakeLlm: LlmClient = {
     model: "fake-llm",
     async stream(request) {
       llmCalls++;
+      capturedLlmMessages.push(request.messages);
       const last = request.messages.at(-1)?.content ?? "";
       return (async function* () {
         if (last === "slow-question") {
@@ -493,7 +495,12 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
     async settings() { return coreSettings; },
     languageOf(_text, siteLocale) { return siteLocale; },
     askedForPlace() { return false; },
-    formatStored(content) { return content; },
+    formatStored(content, place) {
+      return place ? `${content}\nhttps://www.google.com/maps?q=${place.latitude},${place.longitude}` : content;
+    },
+    historyContent(content, role) {
+      return role === "user" ? content.replace(/\nhttps:\/\/www\.google\.com\/maps\?q=[^\n]+$/, "") : content;
+    },
     text: {
       connecting: { en: "Connecting you to support.", fr: "Connecting (fr)." },
       askContact: { en: "Please share your phone.", fr: "Phone (fr)." },
@@ -859,6 +866,31 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
       },
     });
     assert.equal(agentRetry.statusCode, 200);
+
+    // 6. Private Telegram history passes through turn.historyContent so stored map links do not re-enter the model.
+    capturedLlmMessages.length = 0;
+    const locRes = await postUpdate({
+      update_id: 5001,
+      message: {
+        chat: { id: 2002, type: "private" },
+        from: { id: 2002, is_bot: false },
+        location: { latitude: 11.5564, longitude: 104.9282, horizontal_accuracy: 30 },
+      },
+    });
+    assert.equal(locRes.statusCode, 200);
+    const followRes = await postUpdate({
+      update_id: 5002,
+      message: {
+        chat: { id: 2002, type: "private" },
+        from: { id: 2002, is_bot: false },
+        text: "How much is 100M?",
+      },
+    });
+    assert.equal(followRes.statusCode, 200);
+    const followMsgs = capturedLlmMessages.at(-1)!;
+    assert.ok(!JSON.stringify(followMsgs).includes("maps?q="), `Telegram history leaked map URL: ${JSON.stringify(followMsgs)}`);
+    assert.ok(followMsgs.some((m) => m.role === "user" && m.content === "My location"));
+    assert.equal(followMsgs.at(-1)?.content, "How much is 100M?");
     const { rows: agentMsgs } = await pool.query(
       "SELECT id FROM chat_messages WHERE session_id = $1 AND role = 'agent' AND content = 'Staff reply one'",
       [sessionRow.session_id],

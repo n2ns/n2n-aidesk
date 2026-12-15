@@ -42,6 +42,7 @@ SQL files live in [`migrations/`](./migrations), starting with [`migrations/0001
    - `llm` (`LlmClient`): Model client created via `createOpenAiClient()` from `@n2ns/chat-core/llm` or a custom implementation.
    - `turn` (`TurnPlugin`): Site locale detection, rate-limit and contact rules, turn lifecycle hooks (`beforeModel`, `keepsPendingAction`, `modelRequest`, `selectCalls`, `finalize`, `failureNote`), and customer-facing notices.
      - `limitNotice(locale, rejection, settings)` must return a `LimitNotice` (`{ code: string; message: string }`). Use `code: "chat_rate_limit"` so `@n2ns/chat-widget` displays `message` directly on HTTP 429 responses.
+     - `historyContent?(content, role)` (optional): Restores a stored message's text for model context and business logic (for example, stripping metadata appended by `formatStored`). Applies only to history loaded from the database, never to the current turn's message. Without it, content is used as stored.
    - `handoff` (`HandoffPlugin`): Handoff topic label resolver and staff-facing copy (including `staff.historyLine(role, content)` to format each transcript line and presence notices).
    - `channel` (`HandoffChannel`): Handoff channel implementation (`openThread`, `renameThread`, `post`, `postLocation`), such as `telegramChannel` from `@n2ns/chat-telegram/channel`.
 3. **Configure Fastify prerequisites**:
@@ -68,6 +69,7 @@ SQL files live in [`migrations/`](./migrations), starting with [`migrations/0001
   - Loads up to the **19** most recent stored messages (`listRecentMessages(id, 19)`) plus the current `user` message (at most 20 messages total).
   - Excludes `assistant` rows whose `status` is not `'complete'` (drops `aborted` and `error` rows).
   - Maps stored `agent` rows to `role: "assistant"` in the model context.
+  - When the plugin implements `historyContent(content, role)`, applies it to each historical message first (never to the current message).
   - Truncates each historical message `content` to **1000** characters.
   - Attaches `location` (`place`) only to the current message; when a location is sent, prior history is omitted (`[]`) and only the current message is passed.
   - `TurnInput.clientPreviousReply` is the content of the request's `messages.at(-2)` when its role is `assistant` (unset otherwise). It is a read-only hint for plugins that want stricter validation, for example rejecting a confirmation the visitor clicked under an outdated summary. It never reaches the model context or contact extraction, and plugins must never use it to authorize or bypass a check, because the client controls it.
