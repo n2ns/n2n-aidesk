@@ -1,4 +1,5 @@
 import { publish } from "./events.js";
+import { bumpSessionEpoch } from "./queue.js";
 import { chatRuntime } from "./runtime.js";
 
 // While a person answers a conversation (mode human), its handoff thread is told whether the customer still has
@@ -86,6 +87,7 @@ export async function returnIdle() {
        RETURNING id, handoff_thread AS thread`, [idleMinutes],
     );
     for (const s of rows) {
+      bumpSessionEpoch(s.id);
       publish(s.id, { type: "mode", mode: "ai" });
       if (s.thread) {
         await channel.post(s.thread, staff.presence.idle(idleMinutes)).catch((err) => log.error(err));

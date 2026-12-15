@@ -142,8 +142,12 @@ test("startPresence keeps the existing sweep interval when a later start fails o
 const url = process.env.CHAT_CORE_TEST_DATABASE_URL;
 
 test("chat core runs standalone against core.sql with a minimal plugin, in-memory channel, and fake LLM", { skip: !url }, async (t) => {
-  const pool = new pg.Pool({ connectionString: url });
-  const coreSql = readFileSync(new URL("../schema/core.sql", import.meta.url), "utf8");
+  const schema = `test_${randomUUID().replace(/-/g, "")}`;
+  const admin = new pg.Client({ connectionString: url });
+  await admin.connect();
+  await admin.query(`CREATE SCHEMA ${schema}`);
+  const pool = new pg.Pool({ connectionString: url, options: `-c search_path=${schema}` });
+  const coreSql = readFileSync(new URL("../migrations/0001_core.sql", import.meta.url), "utf8");
   const settings: CoreChatSettings = {
     ipDaily: 20,
     sessionDaily: 20,
@@ -433,5 +437,7 @@ test("chat core runs standalone against core.sql with a minimal plugin, in-memor
     stopPresence();
     t.mock.timers.reset();
     await pool.end();
+    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});
+    await admin.end().catch(() => {});
   }
 });

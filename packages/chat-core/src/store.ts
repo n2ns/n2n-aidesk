@@ -1,3 +1,4 @@
+import { bumpSessionEpoch } from "./queue.js";
 import { chatRuntime } from "./runtime.js";
 import type { ChatDb, Place } from "./types.js";
 
@@ -42,19 +43,21 @@ export function isPendingHandoffActive(
   return now - createdAt < idleMinutes * 60_000;
 }
 
-// Creates the session on its first message; the id comes from the client. The visitor's IP address is kept
+// Creates a web session on its first message; the id comes from the client. The visitor's IP address is kept
 // from that first message only: a later message from another address does not change it.
-export async function ensureSession(id: string, locale: string, ip: string) {
+// Returns undefined without modifying the row if the id already belongs to a non-web channel.
+export async function ensureSession(id: string, locale: string, ip: string): Promise<Session | undefined> {
   const { rows } = await chatRuntime().db.query<Session>(
     `INSERT INTO chat_sessions (id, channel, locale, ip) VALUES ($1, 'web', $2, $3)
      ON CONFLICT (id) DO UPDATE SET locale = EXCLUDED.locale
+     WHERE chat_sessions.channel = 'web'
      RETURNING ${SESSION}`,
     [id, locale, ip],
   );
   return rows[0];
 }
 
-export async function getSession(id: string) {
+export async function getSession(id: string): Promise<Session | undefined> {
   const { rows } = await chatRuntime().db.query<Session>(
     `SELECT ${SESSION} FROM chat_sessions WHERE id = $1`,
     [id],
@@ -73,6 +76,115 @@ export async function setMode(id: string, mode: Mode) {
     "UPDATE chat_sessions SET mode = $2, shared_location = NULL, pending_action = NULL, pending_handoff = NULL, human_since = CASE WHEN $2 = 'human' THEN now() END, away_notice = NULL WHERE id = $1",
     [id, mode],
   );
+  bumpSessionEpoch(id);
+}
+
+// Atomically ends human mode if the session is currently in human mode and has a handoff thread.
+// Returns null if the session does not exist, or { closed, hasThread } otherwise.
+export async function closeHumanSession(id: string): Promise<{ closed: boolean; hasThread: boolean } | null> {
+  const { rows } = await chatRuntime().db.query<{ closed: boolean; has_thread: boolean }>(
+    `WITH target AS (
+       SELECT id, mode, handoff_thread FROM chat_sessions WHERE id = $1 FOR UPDATE
+     ), u AS (
+       UPDATE chat_sessions
+       SET mode = 'ai', shared_location = NULL, pending_action = NULL, pending_handoff = NULL,
+           human_since = NULL, away_notice = NULL
+       WHERE id = (SELECT id FROM target WHERE mode = 'human' AND handoff_thread IS NOT NULL)
+       RETURNING id
+     )
+     SELECT (EXISTS (SELECT 1 FROM u)) AS closed,
+            (target.handoff_thread IS NOT NULL) AS has_thread
+     FROM target`,
+    [id],
+  );
+  const row = rows[0];
+  if (!row) return null;
+  if (row.closed) bumpSessionEpoch(id);
+  return { closed: row.closed, hasThread: row.has_thread };
+}
+
+// Atomically appends an agent reply and reopens the session to human mode if it was in AI mode,
+// requiring the session to already have a handoff_thread.
+export async function addAgentReply(
+  sessionId: string,
+  content: string,
+): Promise<{ id: number | null; channel: Channel; reopened: boolean; hasThread: boolean } | null> {
+  const { rows } = await chatRuntime().db.query<{ id: number | null; channel: Channel; reopened: boolean; has_thread: boolean }>(
+    `WITH target AS (
+       SELECT id, channel, mode, handoff_thread FROM chat_sessions WHERE id = $1 FOR UPDATE
+     ), m AS (
+       INSERT INTO chat_messages (session_id, role, content)
+       SELECT id, 'agent', $2 FROM target WHERE handoff_thread IS NOT NULL
+       RETURNING id
+     ), s AS (
+       UPDATE chat_sessions
+       SET last_message_at = now(),
+           last_message_id = GREATEST(COALESCE(last_message_id, 0), (SELECT id FROM m)),
+           mode = 'human',
+           shared_location = CASE WHEN mode = 'ai' THEN NULL ELSE shared_location END,
+           pending_action = CASE WHEN mode = 'ai' THEN NULL ELSE pending_action END,
+           pending_handoff = CASE WHEN mode = 'ai' THEN NULL ELSE pending_handoff END,
+           human_since = CASE WHEN mode = 'ai' THEN now() ELSE human_since END,
+           away_notice = CASE WHEN mode = 'ai' THEN NULL ELSE away_notice END
+       WHERE id = $1 AND EXISTS (SELECT 1 FROM m)
+     )
+     SELECT (SELECT id::int FROM m) AS id,
+            target.channel,
+            (target.mode = 'ai') AS reopened,
+            (target.handoff_thread IS NOT NULL) AS has_thread
+     FROM target`,
+    [sessionId, content],
+  );
+  const row = rows[0];
+  if (!row) return null;
+  if (row.id !== null && row.reopened) bumpSessionEpoch(sessionId);
+  return { id: row.id, channel: row.channel, reopened: row.reopened, hasThread: row.has_thread };
+}
+
+// Conditionally inserts an assistant reply only if the session is still in AI mode and last_message_id still matches
+// this turn's user message. Locks the chat_sessions row with FOR UPDATE so PostgreSQL READ COMMITTED re-evaluates
+// both mode = 'ai' and last_message_id = $8 against the latest committed row after any concurrent writer commits.
+export async function addAssistantMessageIfAi(
+  sessionId: string,
+  afterMessageId: number,
+  content: string,
+  reply: { status: "complete" | "aborted" | "error"; model: string; promptTokens?: number; completionTokens?: number; staffNote?: string },
+): Promise<number | null> {
+  const { rows } = await chatRuntime().db.query<{ id: number }>(
+    `WITH s AS (
+       SELECT id FROM chat_sessions
+       WHERE id = $1 AND mode = 'ai' AND last_message_id = $8
+       FOR UPDATE
+     ), m AS (
+       INSERT INTO chat_messages (session_id, role, content, status, model, prompt_tokens, completion_tokens, staff_note)
+       SELECT s.id, 'assistant', $2, $3, $4, $5, $6, $7
+       FROM s
+       RETURNING id
+     ), u AS (
+       UPDATE chat_sessions
+       SET last_message_at = now(),
+           last_message_id = GREATEST(COALESCE(last_message_id, 0), (SELECT id FROM m))
+       WHERE id = $1 AND EXISTS (SELECT 1 FROM m)
+     )
+     SELECT id::int AS id FROM m`,
+    [sessionId, content, reply.status, reply.model, reply.promptTokens ?? null, reply.completionTokens ?? null, reply.staffNote ?? null, afterMessageId],
+  );
+  return rows[0]?.id ?? null;
+}
+
+// Checks whether a session has left AI mode or recorded any newer message after an in-flight turn's user message.
+export async function hasSessionMovedPast(
+  sessionId: string,
+  afterMessageId: number,
+): Promise<{ mode: Mode; advanced: boolean } | undefined> {
+  const { rows } = await chatRuntime().db.query<{ mode: Mode; advanced: boolean }>(
+    `SELECT mode,
+            (mode <> 'ai' OR last_message_id IS DISTINCT FROM $2) AS advanced
+     FROM chat_sessions
+     WHERE id = $1`,
+    [sessionId, afterMessageId],
+  );
+  return rows[0];
 }
 
 export async function setPendingHandoff(id: string, pending: PendingHandoff | null): Promise<boolean> {
@@ -147,6 +259,7 @@ export async function addMessage(
        INSERT INTO chat_messages (session_id, role, content, status, model, prompt_tokens, completion_tokens, staff_note)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $9) RETURNING id
      ), s AS (UPDATE chat_sessions SET last_message_at = now(),
+         last_message_id = GREATEST(COALESCE(last_message_id, 0), (SELECT id FROM m)),
          shared_location = COALESCE($10::jsonb, shared_location),
          pending_action = CASE WHEN $8 THEN NULL ELSE pending_action END WHERE id = $1)
      SELECT id::int AS id FROM m`,

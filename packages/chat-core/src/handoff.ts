@@ -1,23 +1,48 @@
 import { extractCustomerContact, stripContactFromLabel } from "./contact.js";
 import { publish } from "./events.js";
-import { watch } from "./presence.js";
+import { agentReplied, watch } from "./presence.js";
 import { chatRuntime } from "./runtime.js";
-import { getSession, listMessages, setCustomerContact, setMode, setThread, type Channel, type Place, type StoredMessage } from "./store.js";
+import {
+  addAgentReply, closeHumanSession, getSession, listMessages, setCustomerContact, setMode, setThread,
+  type Channel, type Place, type StoredMessage,
+} from "./store.js";
 
 // Passes a customer's message to the person answering the conversation (its handoff thread).
-// A null thread is passed through as before; the channel decides what that means.
+// Throws if the session has no handoff thread instead of passing null to the channel adapter.
 export async function forwardToAgent(thread: string | null, message: { text: string } | { place: Place }) {
+  if (!thread) throw new Error("Cannot forward message: session has no handoff thread");
   const { channel, handoff: { staff } } = chatRuntime();
   if ("place" in message) {
-    await channel.postLocation(thread!, message.place);
-    await channel.post(thread!, staff.customerLocation(message.place));
+    await channel.postLocation(thread, message.place);
+    await channel.post(thread, staff.customerLocation(message.place));
   } else {
-    await channel.post(thread!, staff.customer(message.text));
+    await channel.post(thread, staff.customer(message.text));
   }
 }
 
 // one handoff at a time per session, so a double click cannot open two topics
 const running = new Map<string, Promise<boolean>>();
+
+// Highest chat_messages.id already posted in a handoff summary per session (single-process only),
+// so a superseded AI turn skips duplicate forwarding when handoff() already included its user message.
+const summaryMaxMessageId = new Map<string, number>();
+const MAX_TRACKED_SUMMARIES = 10_000;
+
+function recordHandoffSummaryUpTo(sessionId: string, maxId: number) {
+  if (maxId <= 0) return;
+  const key = sessionId.toLowerCase();
+  const next = Math.max(summaryMaxMessageId.get(key) ?? 0, maxId);
+  if (summaryMaxMessageId.has(key)) summaryMaxMessageId.delete(key);
+  else if (summaryMaxMessageId.size >= MAX_TRACKED_SUMMARIES) {
+    const oldest = summaryMaxMessageId.keys().next().value;
+    if (oldest !== undefined) summaryMaxMessageId.delete(oldest);
+  }
+  summaryMaxMessageId.set(key, next);
+}
+
+export function handoffSummaryMaxMessageId(sessionId: string): number {
+  return summaryMaxMessageId.get(sessionId.toLowerCase()) ?? 0;
+}
 
 // Hands the conversation to a person: opens (or reuses) its handoff thread, posts the history so far and stops the AI.
 // Returns true if this invocation actually transitioned the session and sent the opening summary (false if already human or joined an in-flight handoff).
@@ -29,11 +54,12 @@ export function handoff(
   sourceOverride?: string,
   pendingUserMessage?: string,
 ): Promise<boolean> {
-  const existing = running.get(sessionId);
+  const id = sessionId.toLowerCase();
+  const existing = running.get(id);
   if (existing) return existing.then(() => false);
-  const job = run(sessionId, note, pendingReply, labelHint, sourceOverride, pendingUserMessage)
-    .finally(() => running.delete(sessionId));
-  running.set(sessionId, job);
+  const job = run(id, note, pendingReply, labelHint, sourceOverride, pendingUserMessage)
+    .finally(() => running.delete(id));
+  running.set(id, job);
   return job;
 }
 
@@ -86,6 +112,7 @@ async function run(
   if (pendingReply) lines.push(staff.historyLine("assistant", pendingReply));
   const source = sourceOverride ?? (pendingReply ? staff.source.system : isTelegram ? staff.source.customerRequest : staff.source.button);
   await channel.post(thread, formatHandoffBody(session.locale, source, label, note, lines, session.channel, contact));
+  recordHandoffSummaryUpTo(sessionId, history.at(-1)?.id ?? 0);
   await setMode(sessionId, "human");
   publish(sessionId, { type: "mode", mode: "human" });
   if (!isTelegram) watch(sessionId);
@@ -134,4 +161,41 @@ export function formatHandoffBody(
     staff.history,
     ...(lines.length ? lines : [staff.noHistory]),
   ].join("\n");
+}
+
+// Records a human agent reply for custom handoff channels, atomically reopening the session to human mode if needed,
+// publishing live web SSE events, and updating away-notice presence state.
+// Throws if the session exists without a handoff_thread.
+export async function recordAgentReply(
+  sessionId: string,
+  content: string,
+): Promise<{ id: number; reopened: boolean } | null> {
+  const id = sessionId.toLowerCase();
+  const saved = await addAgentReply(id, content);
+  if (!saved) return null;
+  if (!saved.hasThread || saved.id === null) {
+    throw new Error(`Cannot record agent reply: session ${id} has no handoff thread`);
+  }
+  if (saved.channel !== "telegram") {
+    if (saved.reopened) {
+      publish(id, { type: "mode", mode: "human" });
+      watch(id);
+    }
+    publish(id, { type: "message", id: saved.id, content });
+    if (!saved.reopened) await agentReplied(id);
+  }
+  return { id: saved.id, reopened: saved.reopened };
+}
+
+// Ends human mode for custom handoff channels and notifies open web SSE streams that AI handling resumed.
+// Throws if the session exists without a handoff_thread.
+export async function closeHumanMode(sessionId: string): Promise<boolean> {
+  const id = sessionId.toLowerCase();
+  const result = await closeHumanSession(id);
+  if (!result) return false;
+  if (!result.hasThread) {
+    throw new Error(`Cannot close human mode: session ${id} has no handoff thread`);
+  }
+  if (result.closed) publish(id, { type: "mode", mode: "ai" });
+  return result.closed;
 }

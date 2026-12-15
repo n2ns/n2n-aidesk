@@ -9,6 +9,7 @@ CREATE TABLE chat_sessions (
   locale text NOT NULL CONSTRAINT chat_sessions_locale_check CHECK (btrim(locale) <> ''),
   created_at timestamptz NOT NULL DEFAULT now(),
   last_message_at timestamptz NOT NULL DEFAULT now(),
+  last_message_id bigint,
   mode text NOT NULL DEFAULT 'ai' CONSTRAINT chat_sessions_mode_check CHECK (mode IN ('ai', 'human')),
   handoff_thread text CONSTRAINT chat_sessions_handoff_thread_key UNIQUE,
   ip inet,

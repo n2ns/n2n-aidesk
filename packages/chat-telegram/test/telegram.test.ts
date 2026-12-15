@@ -403,7 +403,7 @@ const testDbUrl = process.env.CHAT_TELEGRAM_TEST_DATABASE_URL;
 
 test("private delivery retries, mid-processing recovery, concurrent duplicates, and agent idempotency against PostgreSQL migrations", { skip: !testDbUrl }, async () => {
   const pool = new pg.Pool({ connectionString: testDbUrl });
-  const coreSql = readFileSync(new URL("../../chat-core/schema/core.sql", import.meta.url), "utf8");
+  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8");
   const mig0001 = readFileSync(new URL("../migrations/0001_telegram.sql", import.meta.url), "utf8");
 
   const coreSettings: CoreChatSettings = {

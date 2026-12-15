@@ -1,6 +1,6 @@
 # `@n2ns/chat-core`
 
-Site-agnostic AI customer support core providing session and message storage, an OpenAI-compatible LLM client, single-turn AI orchestration, human handoff orchestration, web presence and idle handback, Redis rate limiting, contact extraction, and Fastify chat/SSE routes.
+Site-agnostic AI customer support core providing session and message storage, an OpenAI-compatible LLM client, single-turn AI orchestration, human handoff orchestration, per-session serialization, web presence and idle handback, Redis rate limiting, contact extraction, and Fastify chat/SSE routes.
 
 ## Installation and Build
 
@@ -11,42 +11,104 @@ npm ci
 npm run build
 ```
 
-Compiled output is emitted to `dist/` (`.js` and `.d.ts`). Host applications install it via a local path or tarball:
+Compiled output is emitted to `dist/` (`.js` and `.d.ts`).
 
-```json
-{
-  "dependencies": {
-    "@n2ns/chat-core": "file:../path/to/packages/chat-core"
-  }
-}
+Recommended installation in a host application is via a packed tarball (`npm pack`) or `npm install --install-links`:
+
+```bash
+# Option 1: install from a packed tarball
+cd packages/chat-core && npm pack
+cd /path/to/host-app && npm install /path/to/n2n-chat/packages/chat-core/n2ns-chat-core-0.1.0.tgz
+
+# Option 2: install a local directory without symlinks
+cd /path/to/host-app && npm install --install-links ../path/to/packages/chat-core
 ```
+
+Avoid bare `file:` symlinks in host applications when possible: symlinks resolve dependencies from the package's own `node_modules`, which can cause duplicate `react` instances in frontend bundlers and conflicting `fastify` type declarations across packages.
+
+## Database Migrations
+
+SQL files live in [`migrations/`](./migrations), starting with [`migrations/0001_core.sql`](./migrations/0001_core.sql) (`chat_sessions` and `chat_messages`).
+
+- **New databases**: apply every file in `migrations/` in ascending numeric order.
+- **No built-in runner**: this package does not ship a migration runner. Your host application's migration tool is responsible for executing and tracking which migration files have been applied.
 
 ## Integration
 
-1. **Initialize core schema**: Execute [`schema/core.sql`](./schema/core.sql) against your PostgreSQL database (creates `chat_sessions` and `chat_messages`). Host applications with an existing migration pipeline may maintain the same schema through their own migrations.
-2. **Register the runtime**: Call `setChatRuntime()` from `@n2ns/chat-core/runtime` once at startup with all 6 required components:
+1. **Initialize the database**: apply `migrations/0001_core.sql` (and any subsequent numbered migrations).
+2. **Register the runtime**: call `setChatRuntime()` from `@n2ns/chat-core/runtime` once at startup with all 6 required components (see [`examples/minimal.ts`](./examples/minimal.ts) in the source repository for a complete, typechecked starter; note `examples/` is kept in the repository only and is not included in the npm tarball):
    - `db` (`ChatDb`): PostgreSQL pool or client exposing `query(text, values)`.
    - `redis` (`ChatRedis`): Redis client exposing `isReady` and `withCommandOptions(...).eval(...)`, used by `@n2ns/chat-core/rate-limit`.
    - `llm` (`LlmClient`): Model client created via `createOpenAiClient()` from `@n2ns/chat-core/llm` or a custom implementation.
    - `turn` (`TurnPlugin`): Site locale detection, rate-limit and contact rules, turn lifecycle hooks (`beforeModel`, `keepsPendingAction`, `modelRequest`, `selectCalls`, `finalize`, `failureNote`), and customer-facing notices.
+     - `limitNotice(locale, rejection, settings)` must return a `LimitNotice` (`{ code: string; message: string }`). Use `code: "chat_rate_limit"` so `@n2ns/chat-widget` displays `message` directly on HTTP 429 responses.
    - `handoff` (`HandoffPlugin`): Handoff topic label resolver and staff-facing copy (including `staff.historyLine(role, content)` to format each transcript line and presence notices).
    - `channel` (`HandoffChannel`): Handoff channel implementation (`openThread`, `renameThread`, `post`, `postLocation`), such as `telegramChannel` from `@n2ns/chat-telegram/channel`.
-3. **Mount routes and background jobs**:
-   - Register `chatRoutes` from `@n2ns/chat-core/routes` on your Fastify instance.
-   - After startup, call `startPresence(logger)` from `@n2ns/chat-core/presence` and schedule `purgeChat()` from `@n2ns/chat-core/store`.
-   - **Graceful shutdown order**: Stop accepting new requests and wait for all active SSE connections to disconnect and their close callbacks to complete (for example, `await app.close()`), **then** call `stopPresence()` from `@n2ns/chat-core/presence` (clears the idle sweep `setInterval` and all pending away-notice timers; any SSE close callback triggered after `stopPresence()` would schedule a new away timer), and finally close the database pool.
+3. **Configure Fastify prerequisites**:
+   - Register `@fastify/cors` so cross-origin browsers can call the chat routes and SSE streams inherit CORS headers.
+   - Register `@fastify/rate-limit` so the per-route rate limit on `GET /chat/:sessionId/messages` (`30/min`) is enforced.
+   - Set `trustProxy` on Fastify when running behind a reverse proxy so `request.ip` reflects the real visitor IP for rate limiting and `chat_sessions.ip`.
+   - Register `chatRoutes` from `@n2ns/chat-core/routes`.
+4. **Start background jobs**:
+   - Call `startPresence(logger)` from `@n2ns/chat-core/presence` to sweep idle human sessions back to AI and watch open web sessions.
+   - Call `purgeChat()` from `@n2ns/chat-core/store` on startup and on a daily schedule. `purgeChat()` retains data for **365 days**: it clears `shared_location` older than 365 days, deletes `chat_messages` older than 365 days, and deletes empty `chat_sessions` inactive for 365 days.
+
+## Runtime Behavior and Limits
+
+- **Single process only**: per-session serialization (`queue.ts`), SSE pub/sub (`events.ts`), active SSE stream tracking (`routes.ts`), and presence timers (`presence.ts`) live in memory. Run a single API process per site.
+- **Per-session ordering and mid-turn takeover**:
+  - `POST /chat` and `POST /chat/handoff` serialize per `sessionId` via `runSerially(sessionId, fn)` from `@n2ns/chat-core/queue`. Adapters handling the same session should also use `runSerially`. **Call `runSerially` only at outer entry points** (HTTP routes or adapter handlers); never nest `runSerially` for the same `sessionId`, as a nested call waits forever.
+  - Before invoking `plugin.finalize()` and atomically inside the conditional assistant `INSERT` (`addAssistantMessageIfAi`, locking the `chat_sessions` row with `SELECT id FROM chat_sessions WHERE id = $1 AND mode = 'ai' AND last_message_id = $userMessageId FOR UPDATE` so PostgreSQL `READ COMMITTED` re-evaluates both `mode = 'ai'` and `last_message_id` after any concurrent writer commits), `runAiTurn` checks whether the session has been externally taken over or received a newer message. Every path that inserts into `chat_messages` updates `chat_sessions.last_message_id` in the same statement. If a session cycles `ai -> human -> ai` in the database with no new messages and no in-process epoch change, returning the AI reply is accepted behavior. Short-circuit `beforeModel` replies and `keepOnAbort` replies perform the same mode check before returning (for `beforeModel`, messages already written by the plugin are kept and no `aborted` placeholder row is written; only the AI reply is withheld, and returning `{ result, userMessageId }` lets external takeover skip duplicate forwarding when `handoff()` already included `userMessageId` in its summary).
+  - When an AI turn is superseded by an external takeover (or aborted mid-stream), an assistant row with `status: "aborted"` and `content: "(no text)"` is stored (excluded from `listRecentMessages` and `listPublicMessages`), and the AI reply is not returned to the customer:
+    - If the session is currently in `human` mode and has a `handoff_thread`, the current turn's customer message (including location if present) is forwarded via `forwardToAgent` unless an external `handoff()` already included this turn's user message in its posted summary; `POST /chat` then responds with `200 {"mode":"human"}`. If `handoff_thread` is missing or forwarding fails, `POST /chat` logs the error and returns HTTP `502`.
+    - If the session already returned to `ai` mode, `runAiTurn` returns `{ kind: "error", statusCode: 409, error: "The session mode changed" }` and `POST /chat` responds with HTTP `409`.
+    - If the conditional assistant `INSERT` throws a database error while the session is still in `ai` mode, `POST /chat` returns HTTP `502` (`"The reply could not be saved"`) without returning the AI reply.
+  - When a turn initiates a handoff itself via the handoff tool with no assistant text and the customer already has contact information (or on channels that skip contact collection), the handoff succeeds cleanly without writing a placeholder assistant row and `POST /chat` responds with `200 {"mode":"human"}`. If a web customer has no contact information yet, the turn follows the normal `askContact` deferral flow and stays in `ai` mode.
+- **Server-side history**: `POST /chat` still accepts the `messages` array in the request body for compatibility with `@n2ns/chat-widget`, but only uses the final `user` message (and its optional `location`). Model context (`TurnInput.messages`) is built from PostgreSQL with these rules:
+  - Loads up to the **19** most recent stored messages (`listRecentMessages(id, 19)`) plus the current `user` message (at most 20 messages total).
+  - Excludes `assistant` rows whose `status` is not `'complete'` (drops `aborted` and `error` rows).
+  - Maps stored `agent` rows to `role: "assistant"` in the model context.
+  - Truncates each historical message `content` to **1000** characters.
+  - Attaches `location` (`place`) only to the current message; when a location is sent, prior history is omitted (`[]`) and only the current message is passed.
+  - Contact extraction during handoff reads only stored database `user` messages.
+- **Web session security model**:
+  - All web routes (`POST /chat`, `POST /chat/handoff`, `GET /chat/:sessionId/messages`, `GET /chat/:sessionId/events`) accept only `channel = 'web'` sessions; any ID belonging to another channel returns `404` without modifying the session row.
+  - The random UUIDv4 `sessionId` is the bearer credential for anonymous web sessions. Serve all routes over HTTPS, configure reverse-proxy and Fastify access logs to omit or redact `:sessionId` from URL paths (`/chat/:sessionId/messages`, `/chat/:sessionId/events`), and bind sessions to authenticated users in logged-in apps.
+- **Default phone normalization limits**:
+  - Built-in `normalizeGenericPhone` folds full-width digits and punctuation (`+`, `(`, `)`, `-`, `.`), accepts E.164 international numbers (`+` followed by 8-15 digits) and plain 8-15 digit numbers, and rejects single-dot decimals (such as GPS coordinates) and `NNNN-NNNN` / `NNNN NNNN` room ranges.
+  - National formats without a country code (for example leading-zero local numbers) or non-ASCII numeral scripts require supplying `TurnPlugin.contact` (`normalizePhone`, `foldLocalDigits`, `isPhoneStartToken`).
+
+## Building a Custom `HandoffChannel`
+
+In addition to implementing the `HandoffChannel` interface (`openThread`, `renameThread`, `post`, `postLocation`), a custom support-channel adapter should call these exports when staff act:
+
+- **Serialize per session**: wrap session mutations with `runSerially(sessionId, fn)` from `@n2ns/chat-core/queue` at the adapter entry point only (never nest `runSerially` for the same `sessionId`, as nested calls wait forever).
+- **When staff send a reply**: call `recordAgentReply(sessionId, content)` from `@n2ns/chat-core/handoff`. Requires the session to already have a `handoff_thread` (throws if missing). Atomically persists the `agent` message, reopens the session from `ai` to `human` if needed, bumps the session epoch, publishes SSE `mode`/`message` events, and updates web presence notices (`watch` / `agentReplied`).
+- **When staff end human support**: call `closeHumanMode(sessionId)` from `@n2ns/chat-core/handoff`. Requires the session to already have a `handoff_thread` (throws if missing). Atomically switches `human -> ai`, bumps the session epoch, and publishes `{ type: "mode", mode: "ai" }` to open SSE streams.
+
+## Graceful Shutdown Order
+
+Open SSE connections keep HTTP sockets active and will cause `app.close()` to wait until they end. Shut down in this exact order:
+
+```ts
+closeChatStreams();      // 1. End all open SSE responses and clear heartbeat timers
+await app.close();       // 2. Stop accepting new requests and finish closing HTTP connections
+stopPresence();          // 3. Clear the idle sweep interval and all pending away timers
+await pool.end();        // 4. Close the PostgreSQL pool (and Redis client)
+```
 
 ## Exports
 
-- `@n2ns/chat-core/contact`, `events`, `handoff`, `llm`, `presence`, `rate-limit`, `routes`, `runtime`, `store`, `turn`, `types`
-- `@n2ns/chat-core/schema/core.sql`
+- `@n2ns/chat-core/contact`, `events`, `handoff`, `llm`, `presence`, `queue`, `rate-limit`, `routes`, `runtime`, `store`, `turn`, `types`
+- `@n2ns/chat-core/migrations/0001_core.sql`
 
 ## Testing
 
-By default `npm test` runs the database-free unit tests. When `CHAT_CORE_TEST_DATABASE_URL` points to an empty PostgreSQL database, it also runs the full standalone integration test against `schema/core.sql`:
+By default `npm test` runs the database-free unit tests. When `CHAT_CORE_TEST_DATABASE_URL` points to an empty PostgreSQL database, it also runs the full standalone integration tests against `migrations/0001_core.sql`:
 
 ```bash
 npm run build
+npm run typecheck
 npm test
 
 # Full standalone integration test against an empty database

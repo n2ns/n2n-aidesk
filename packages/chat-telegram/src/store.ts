@@ -222,6 +222,7 @@ export async function addAgentMessage(session: ThreadSession, content: string, u
        ), s AS (
          UPDATE chat_sessions
          SET last_message_at = now(),
+             last_message_id = GREATEST(COALESCE(last_message_id, 0), (SELECT id FROM m)),
              mode = 'human',
              shared_location = CASE WHEN mode = 'ai' THEN NULL ELSE shared_location END,
              pending_action = CASE WHEN mode = 'ai' THEN NULL ELSE pending_action END,

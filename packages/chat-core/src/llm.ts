@@ -58,10 +58,40 @@ export function createOpenAiClient(options: OpenAiClientOptions): LlmClient {
       const events = streamEvents(res.body, request.handoffTool);
       const first = await events.next();
       if (first.done) throw new Error("LLM returned nothing");
-      return (async function* () {
-        yield first.value;
-        yield* events;
-      })();
+      let firstPending = true;
+      let closed = false;
+      const close = async (): Promise<IteratorResult<StreamEvent, undefined>> => {
+        firstPending = false;
+        if (!closed) {
+          closed = true;
+          await events.return(undefined);
+        }
+        return { value: undefined, done: true };
+      };
+      const generator: AsyncGenerator<StreamEvent> = {
+        async next() {
+          if (closed) return { value: undefined, done: true };
+          if (firstPending) {
+            firstPending = false;
+            return { value: first.value, done: false };
+          }
+          const next = await events.next();
+          if (next.done) closed = true;
+          return next;
+        },
+        return: close,
+        async throw(err) {
+          await close();
+          throw err;
+        },
+        [Symbol.asyncIterator]() {
+          return this;
+        },
+        async [Symbol.asyncDispose]() {
+          await close();
+        },
+      };
+      return generator;
     },
 
     async json(request: JsonRequest, signal: AbortSignal): Promise<JsonReply> {

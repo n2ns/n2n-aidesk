@@ -9,7 +9,7 @@
   },
   "files": [
     "dist",
-    "schema",
+    "migrations",
     "README.md"
   ],
   "exports": {
@@ -32,6 +32,10 @@
     "./presence": {
       "types": "./dist/presence.d.ts",
       "import": "./dist/presence.js"
+    },
+    "./queue": {
+      "types": "./dist/queue.d.ts",
+      "import": "./dist/queue.js"
     },
     "./rate-limit": {
       "types": "./dist/rate-limit.d.ts",
@@ -57,10 +61,11 @@
       "types": "./dist/types.d.ts",
       "import": "./dist/types.js"
     },
-    "./schema/core.sql": "./schema/core.sql"
+    "./migrations/0001_core.sql": "./migrations/0001_core.sql"
   },
   "scripts": {
     "build": "tsc",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.examples.json --noEmit",
     "test": "node --test --test-force-exit \"test/*.test.ts\""
   },
   "peerDependencies": {

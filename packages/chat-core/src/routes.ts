@@ -3,13 +3,18 @@ import { extractCustomerContact } from "./contact.js";
 import { subscribe, type ChatEvent } from "./events.js";
 import { forwardToAgent, handoff } from "./handoff.js";
 import { streamClosed, streamOpened } from "./presence.js";
+import { runSerially } from "./queue.js";
 import { admitChatRequest } from "./rate-limit.js";
 import { chatRuntime } from "./runtime.js";
-import { addMessage, agentMessagesAfter, claimPendingHandoff, ensureSession, getSession, isPendingHandoffActive, listMessages, listPublicMessages, setCustomerContact, type Place } from "./store.js";
+import {
+  addMessage, agentMessagesAfter, claimPendingHandoff, ensureSession, getSession, isPendingHandoffActive,
+  listMessages, listPublicMessages, listRecentMessages, setCustomerContact, type Place,
+} from "./store.js";
 import { runAiTurn } from "./turn.js";
 import type { ChatMessage } from "./types.js";
 
 const MAX_MESSAGES = 20;
+const MAX_HISTORY = 19;
 const MAX_CHARS = 1000;
 const HEARTBEAT_MS = 25_000;
 
@@ -17,6 +22,15 @@ const HEARTBEAT_MS = 25_000;
 type Body = { sessionId: string; locale: string; messages: (ChatMessage & { location?: Place })[] };
 
 const sessionId = { type: "string", format: "uuid" } as const;
+const activeClosers = new Set<() => void>();
+
+// Ends all open SSE responses, rejects in-flight/new SSE openings on registered apps,
+// and clears heartbeat timers so app.close() can finish promptly.
+export function closeChatStreams() {
+  for (const close of [...activeClosers]) {
+    close();
+  }
+}
 
 function markAction(reply: FastifyReply, action: string) {
   reply.header("X-Chat-Action", action);
@@ -25,8 +39,24 @@ function markAction(reply: FastifyReply, action: string) {
 
 export async function chatRoutes(app: FastifyInstance) {
   const locale = { enum: [...chatRuntime().turn.locales] };
-  // POST /chat - the conversation so far in. While the AI answers: its checked reply as plain text.
-  // After a handoff to a person: the message is relayed to Telegram and the answer is {"mode":"human"} (JSON).
+  let closing = false;
+  const instanceStreams = new Set<() => void>();
+  const closeInstance = () => {
+    closing = true;
+    for (const close of [...instanceStreams]) close();
+  };
+  activeClosers.add(closeInstance);
+  app.addHook("preClose", async () => {
+    closeInstance();
+  });
+  app.addHook("onClose", async () => {
+    closeInstance();
+    activeClosers.delete(closeInstance);
+  });
+  // POST /chat - accepts the messages array for @n2ns/chat-widget compatibility, uses only the newest user message
+  // (plus its optional location), and builds model context from server-stored history.
+  // While the AI answers: its checked reply as plain text.
+  // After a handoff to a person: the message is relayed to the handoff channel and the answer is {"mode":"human"} (JSON).
   app.post<{ Body: Body }>("/chat", {
     schema: {
       body: {
@@ -66,7 +96,8 @@ export async function chatRoutes(app: FastifyInstance) {
       },
     },
   }, async (request, reply) => {
-    const { sessionId: id, locale: lang } = request.body;
+    const id = request.body.sessionId.toLowerCase();
+    const lang = request.body.locale;
     const last = request.body.messages.at(-1)!;
     if (last.role !== "user") return reply.code(400).send({ error: "The last message must be from the user" });
     if (request.body.messages.slice(0, -1).some((m) => m.location)) return reply.code(400).send({ error: "Only the last message may carry a location" });
@@ -79,49 +110,67 @@ export async function chatRoutes(app: FastifyInstance) {
     const { turn } = chatRuntime();
     // what is kept (back office, the history sent to staff): the customer's words plus a map link
     const stored = turn.formatStored(last.content, place, lang);
-    const messages: ChatMessage[] = request.body.messages.map(({ role, content }) => ({ role, content }));
 
-    let session = await getSession(id);
-    const settings = await turn.settings();
-    const language = turn.languageOf(last.content, lang);
-    const countDaily = session?.mode !== "human" && !place && !isPendingHandoffActive(session, settings.idleMinutes);
-    const limited = await admitChatRequest({ ip: request.ip, session: id, action: "message", countDaily },
-      settings, turn.rateLimit, (message) => request.log.warn(message));
-    if (limited) return reply.code(429).header("Retry-After", limited.retryAfter).send(turn.limitNotice(language, limited, settings));
-    if (!session || session.locale !== lang) session = await ensureSession(id, lang, request.ip);
-
-    // the visitor's message is stored only once it was passed on, so a retry after an error is not stored twice
-    if (session.mode === "human") {
-      try {
-        await forwardToAgent(session.handoff_thread, place ? { place } : { text: last.content });
-      } catch (err) {
-        request.log.error(err);
-        return reply.code(502).send({ error: "The message could not be passed on" });
-      }
-      await addMessage(id, "user", stored);
-      return reply.send({ mode: "human" });
-    }
-
-    // stop the upstream request if the visitor closes the chat mid-reply
+    // stop the upstream request if the visitor closes the chat mid-reply or while queued
     const abort = new AbortController();
     reply.raw.on("close", () => { if (!reply.raw.writableFinished) abort.abort(); });
 
-    const turnResult = await runAiTurn({
-      session,
-      siteLocale: lang,
-      language: language,
-      messages,
-      lastContent: last.content,
-      stored,
-      place,
-      settings: settings,
-      signal: abort.signal,
-      log: request.log,
+    return runSerially(id, async () => {
+      if (abort.signal.aborted) return;
+
+      let session = await getSession(id);
+      if (session && session.channel !== "web") {
+        return reply.code(404).send({ error: "Unknown chat session" });
+      }
+      const settings = await turn.settings();
+      const language = turn.languageOf(last.content, lang);
+      const countDaily = session?.mode !== "human" && !place && !isPendingHandoffActive(session, settings.idleMinutes);
+      const limited = await admitChatRequest({ ip: request.ip, session: id, action: "message", countDaily },
+        settings, turn.rateLimit, (message) => request.log.warn(message));
+      if (limited) return reply.code(429).header("Retry-After", limited.retryAfter).send(turn.limitNotice(language, limited, settings));
+      if (!session || session.locale !== lang) {
+        session = await ensureSession(id, lang, request.ip);
+        if (!session) return reply.code(404).send({ error: "Unknown chat session" });
+      }
+
+      // the visitor's message is stored only once it was passed on, so a retry after an error is not stored twice
+      if (session.mode === "human") {
+        try {
+          await forwardToAgent(session.handoff_thread, place ? { place } : { text: last.content });
+        } catch (err) {
+          request.log.error(err);
+          return reply.code(502).send({ error: "The message could not be passed on" });
+        }
+        await addMessage(id, "user", stored);
+        return reply.send({ mode: "human" });
+      }
+
+      const recent = place ? [] : await listRecentMessages(id, MAX_HISTORY);
+      const messages: ChatMessage[] = [
+        ...recent.map((m) => ({
+          role: (m.role === "user" ? "user" : "assistant") as ChatMessage["role"],
+          content: m.content.slice(0, MAX_CHARS),
+        })),
+        { role: "user", content: last.content },
+      ];
+
+      const turnResult = await runAiTurn({
+        session,
+        siteLocale: lang,
+        language,
+        messages,
+        lastContent: last.content,
+        stored,
+        place,
+        settings,
+        signal: abort.signal,
+        log: request.log,
+      });
+      if (turnResult.kind === "error") return reply.code(turnResult.statusCode).send({ error: turnResult.error });
+      if (turnResult.kind === "forwarded") return reply.send({ mode: "human" });
+      if (turnResult.action) markAction(reply, turnResult.action);
+      return reply.type("text/plain; charset=utf-8").header("Cache-Control", "no-store").send(turnResult.text);
     });
-    if (turnResult.kind === "error") return reply.code(turnResult.statusCode).send({ error: turnResult.error });
-    if (turnResult.kind === "forwarded") return reply.send({ mode: "human" });
-    if (turnResult.action) markAction(reply, turnResult.action);
-    return reply.type("text/plain; charset=utf-8").header("Cache-Control", "no-store").send(turnResult.text);
   });
 
   // POST /chat/handoff - the visitor asks for a person.
@@ -131,52 +180,61 @@ export async function chatRoutes(app: FastifyInstance) {
     },
   }, async (request, reply) => {
     const { turn, handoff: handoffPlugin } = chatRuntime();
-    const { sessionId: id, locale: lang } = request.body;
-    const settings = await turn.settings();
-    const limited = await admitChatRequest({ ip: request.ip, session: id, action: "handoff", countDaily: false },
-      settings, turn.rateLimit, (message) => request.log.warn(message));
-    if (limited) return reply.code(429).header("Retry-After", limited.retryAfter).send(turn.limitNotice(lang, limited, settings));
-    const session = await ensureSession(id, lang, request.ip);
-    if (session.mode === "human") return reply.send({ mode: "human" });
-    const activePending = isPendingHandoffActive(session, settings.idleMinutes) ? session.pending_handoff : null;
-    if (session.channel !== "telegram" && !activePending) {
-      const history = await listMessages(id);
-      const userMessages = history.filter((m) => m.role === "user").map((m) => m.content);
-      const contact = extractCustomerContact(userMessages, session.customer_contact, turn.contact);
-      if (contact) {
-        if (contact !== session.customer_contact) await setCustomerContact(id, contact);
-      } else {
-        const lastUser = userMessages.at(-1);
-        const askLang = lastUser ? turn.languageOf(lastUser, lang) : lang;
-        const claimed = await claimPendingHandoff(id, { locale: askLang, source: "button", createdAt: Date.now() }, settings.idleMinutes);
-        if (claimed) {
-          await addMessage(id, "assistant", turn.text.askContact[askLang], { status: "complete", model: "server" });
-          return reply.send({ mode: "ai", prompt: turn.text.askContact[askLang] });
-        }
-        const latest = await getSession(id);
-        if (latest?.mode === "human") return reply.send({ mode: "human" });
-        if (isPendingHandoffActive(latest, settings.idleMinutes) && latest?.pending_handoff) {
-          return reply.send({ mode: "ai", prompt: turn.text.askContact[latest.pending_handoff.locale] });
+    const id = request.body.sessionId.toLowerCase();
+    const lang = request.body.locale;
+
+    return runSerially(id, async () => {
+      const existing = await getSession(id);
+      if (existing && existing.channel !== "web") {
+        return reply.code(404).send({ error: "Unknown chat session" });
+      }
+      const settings = await turn.settings();
+      const limited = await admitChatRequest({ ip: request.ip, session: id, action: "handoff", countDaily: false },
+        settings, turn.rateLimit, (message) => request.log.warn(message));
+      if (limited) return reply.code(429).header("Retry-After", limited.retryAfter).send(turn.limitNotice(lang, limited, settings));
+      const session = await ensureSession(id, lang, request.ip);
+      if (!session) return reply.code(404).send({ error: "Unknown chat session" });
+      if (session.mode === "human") return reply.send({ mode: "human" });
+      const activePending = isPendingHandoffActive(session, settings.idleMinutes) ? session.pending_handoff : null;
+      if (!activePending) {
+        const history = await listMessages(id);
+        const userMessages = history.filter((m) => m.role === "user").map((m) => m.content);
+        const contact = extractCustomerContact(userMessages, session.customer_contact, turn.contact);
+        if (contact) {
+          if (contact !== session.customer_contact) await setCustomerContact(id, contact);
+        } else {
+          const lastUser = userMessages.at(-1);
+          const askLang = lastUser ? turn.languageOf(lastUser, lang) : lang;
+          const claimed = await claimPendingHandoff(id, { locale: askLang, source: "button", createdAt: Date.now() }, settings.idleMinutes);
+          if (claimed) {
+            await addMessage(id, "assistant", turn.text.askContact[askLang], { status: "complete", model: "server" });
+            return reply.send({ mode: "ai", prompt: turn.text.askContact[askLang] });
+          }
+          const latest = await getSession(id);
+          if (latest?.mode === "human") return reply.send({ mode: "human" });
+          if (isPendingHandoffActive(latest, settings.idleMinutes) && latest?.pending_handoff) {
+            return reply.send({ mode: "ai", prompt: turn.text.askContact[latest.pending_handoff.locale] });
+          }
         }
       }
-    }
-    try {
-      await handoff(
-        id,
-        activePending?.note,
-        undefined,
-        activePending?.label,
-        handoffPlugin.staff.source.button,
-      );
-    } catch (err) {
-      request.log.error(err);
-      return reply.code(502).send({ error: "No agent could be reached" });
-    }
-    return reply.send({ mode: "human" });
+      try {
+        await handoff(
+          id,
+          activePending?.note,
+          undefined,
+          activePending?.label,
+          handoffPlugin.staff.source.button,
+        );
+      } catch (err) {
+        request.log.error(err);
+        return reply.code(502).send({ error: "No agent could be reached" });
+      }
+      return reply.send({ mode: "human" });
+    });
   });
 
-  // GET /chat/:sessionId/messages - returns recent non-error history and current mode for a browser session.
-  // Authorized by possession of the random UUIDv4 sessionId (same model as /events); never exposes telegram sessions.
+  // GET /chat/:sessionId/messages - returns recent non-error history and current mode for a web session.
+  // Authorized by possession of the random UUIDv4 sessionId (same model as /events); rejects non-web sessions.
   app.get<{ Params: { sessionId: string } }>("/chat/:sessionId/messages", {
     config: { rateLimit: { max: 30, timeWindow: "1 minute" } },
     schema: {
@@ -185,7 +243,7 @@ export async function chatRoutes(app: FastifyInstance) {
   }, async (request, reply) => {
     const id = request.params.sessionId.toLowerCase();
     const session = await getSession(id);
-    if (!session || session.channel === "telegram") {
+    if (!session || session.channel !== "web") {
       return reply.code(404).send({ error: "Unknown chat session" });
     }
     const rows = await listPublicMessages(session.id);
@@ -206,7 +264,7 @@ export async function chatRoutes(app: FastifyInstance) {
     });
   });
 
-  // GET /chat/:sessionId/events - server-sent events for an open chat window:
+  // GET /chat/:sessionId/events - server-sent events for an open web chat window:
   // "mode" (ai / human) on connect and on every change, "message" for each agent reply.
   // Agent replies carry their id, so a reconnect (Last-Event-ID, or ?after= on a fresh page) gets the ones it missed.
   app.get<{ Params: { sessionId: string }; Querystring: { after?: number } }>("/chat/:sessionId/events", {
@@ -215,9 +273,12 @@ export async function chatRoutes(app: FastifyInstance) {
       querystring: { type: "object", properties: { after: { type: "integer", minimum: 0 } } },
     },
   }, async (request, reply) => {
+    if (closing) return reply.code(503).send({ error: "Server is shutting down" });
     const id = request.params.sessionId.toLowerCase();
     let lastSeen = Number(request.headers["last-event-id"]) || request.query.after || 0;
+    let streamClosedFlag = false;
     const send = (e: ChatEvent) => {
+      if (streamClosedFlag || reply.raw.destroyed || reply.raw.writableEnded) return;
       if (e.type === "message") {
         if (e.id <= lastSeen) return;
         reply.raw.write(`id: ${e.id}\nevent: message\ndata: ${JSON.stringify({ content: e.content })}\n\n`);
@@ -238,18 +299,39 @@ export async function chatRoutes(app: FastifyInstance) {
       unsubscribe();
       throw error;
     }
-    if (!session) {
+    if (closing) {
+      unsubscribe();
+      return reply.code(503).send({ error: "Server is shutting down" });
+    }
+    if (!session || session.channel !== "web") {
       unsubscribe();
       return reply.code(404).send({ error: "Unknown chat session" });
     }
     if (reply.raw.destroyed) return reply;
     openEventStream(reply);
     streamOpened(session.id);
-    const heartbeat = setInterval(() => reply.raw.write(": ping\n\n"), HEARTBEAT_MS);
-    reply.raw.on("close", () => {
+    const heartbeat = setInterval(() => {
+      if (!streamClosedFlag && !reply.raw.destroyed && !reply.raw.writableEnded) {
+        reply.raw.write(": ping\n\n");
+      }
+    }, HEARTBEAT_MS);
+    const cleanup = () => {
+      if (streamClosedFlag) return;
+      streamClosedFlag = true;
+      instanceStreams.delete(closeStream);
       clearInterval(heartbeat);
+      unsubscribe();
       streamClosed(session.id);
-    });
+    };
+    const closeStream = () => {
+      cleanup();
+      if (!reply.raw.destroyed && !reply.raw.writableEnded) {
+        reply.raw.end();
+      }
+    };
+    instanceStreams.add(closeStream);
+    reply.raw.off("close", unsubscribe);
+    reply.raw.once("close", cleanup);
     if (session.mode === "human") send({ type: "mode", mode: "human" });
     let missed;
     try {
@@ -257,10 +339,10 @@ export async function chatRoutes(app: FastifyInstance) {
     } catch (error) {
       // An open connection with an incomplete backlog would queue live replies forever.
       request.log.error(error);
-      reply.raw.end();
+      closeStream();
       return;
     }
-    if (reply.raw.destroyed) return;
+    if (streamClosedFlag || reply.raw.destroyed || reply.raw.writableEnded) return;
     // A later committed row can be in the snapshot but not yet published.
     // Replay the offline prefix, queued events, then the unpublished tail in ID order.
     const firstLive = pending.find((event) => event.type === "message")?.id ?? Infinity;

@@ -77,6 +77,7 @@ export type CoreChatSettings = {
 
 export type RateLimitOptions = { prefix: string; timezoneOffsetMs: number };
 export type RateLimitRejection = { window: "minute" | "day"; retryAfter: number };
+export type LimitNotice = { code: string; message: string };
 export type PhoneNormalizer = (raw: string) => { display: string; key: string } | null;
 export type ContactRules = {
   normalizePhone?: PhoneNormalizer;
@@ -101,7 +102,7 @@ export type TurnInput = {
   session: TurnSession;
   siteLocale: string;
   language: string;
-  // the conversation as the client sent it, the customer's message last
+  // recent server-stored history followed by the current customer message
   messages: ChatMessage[];
   lastContent: string;
   // the customer's message as it is stored (with its shared location, see SitePlugin.formatStored)
@@ -165,11 +166,13 @@ export interface TurnPlugin {
     withoutHandoffAnnouncement(text: string, locale: string): string;
   };
   rateLimit: RateLimitOptions;
-  limitNotice(locale: string, rejection: RateLimitRejection, settings: CoreChatSettings): unknown;
+  limitNotice(locale: string, rejection: RateLimitRejection, settings: CoreChatSettings): LimitNotice;
   contact: ContactRules;
 
   // Answers the turn without the model (or fails it), or returns the state the later hooks of this turn get.
-  beforeModel(turn: TurnInput): Promise<{ result: TurnResult } | { state: unknown }>;
+  // When returning a short-circuit result after storing the customer message, include userMessageId so external
+  // takeover handling can skip duplicate forwarding if handoff() already posted that message in its summary.
+  beforeModel(turn: TurnInput): Promise<{ result: TurnResult; userMessageId?: number } | { state: unknown }>;
   // whether storing this turn's customer message keeps chat_sessions.pending_action
   keepsPendingAction(turn: TurnInput, state: unknown): boolean;
   modelRequest(turn: TurnInput, state: unknown): Promise<Omit<ModelRequest, "messages">>;
