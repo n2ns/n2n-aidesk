@@ -153,10 +153,6 @@ async function* streamEvents(body: ReadableStream<Uint8Array>, handoffTool?: str
       const delta = choice?.delta;
       if (delta?.content) yield { type: "text", text: delta.content };
       const fragments = (delta?.tool_calls ?? []) as ToolCallFragment[];
-      if (handoffTool && !handoff && fragments.some((fragment) => fragment.function?.name === handoffTool)) {
-        handoff = true;
-        yield { type: "handoff" };
-      }
       for (const fragment of fragments) {
         const call = calls.get(fragment.index) ?? { name: "", args: "" };
         call.name += fragment.function?.name ?? "";
@@ -164,7 +160,12 @@ async function* streamEvents(body: ReadableStream<Uint8Array>, handoffTool?: str
         calls.set(fragment.index, call);
       }
       if (choice?.finish_reason === "tool_calls") {
-        const batch = [...calls.values()].filter((call) => call.name !== handoffTool);
+        const complete = [...calls.values()];
+        if (handoffTool && !handoff && complete.some(call => call.name === handoffTool)) {
+          handoff = true;
+          yield { type: "handoff" };
+        }
+        const batch = complete.filter((call) => call.name !== handoffTool);
         if (batch.length > 0) yield { type: "tools", calls: batch };
         calls.clear();
       }

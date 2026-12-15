@@ -109,7 +109,7 @@ export async function addAgentReply(
   sessionId: string,
   content: string,
 ): Promise<{ id: number | null; channel: Channel; reopened: boolean; hasThread: boolean } | null> {
-  const { rows } = await chatRuntime().db.query<{ id: number | null; channel: Channel; reopened: boolean; has_thread: boolean }>(
+  const { rows } = await chatRuntime().db.query<{ id: string | null; channel: Channel; reopened: boolean; has_thread: boolean }>(
     `WITH target AS (
        SELECT id, channel, mode, handoff_thread FROM chat_sessions WHERE id = $1 FOR UPDATE
      ), m AS (
@@ -128,7 +128,7 @@ export async function addAgentReply(
            away_notice = CASE WHEN mode = 'ai' THEN NULL ELSE away_notice END
        WHERE id = $1 AND EXISTS (SELECT 1 FROM m)
      )
-     SELECT (SELECT id::int FROM m) AS id,
+     SELECT (SELECT id::bigint FROM m) AS id,
             target.channel,
             (target.mode = 'ai') AS reopened,
             (target.handoff_thread IS NOT NULL) AS has_thread
@@ -138,7 +138,7 @@ export async function addAgentReply(
   const row = rows[0];
   if (!row) return null;
   if (row.id !== null && row.reopened) bumpSessionEpoch(sessionId);
-  return { id: row.id, channel: row.channel, reopened: row.reopened, hasThread: row.has_thread };
+  return { id: row.id === null ? null : Number(row.id), channel: row.channel, reopened: row.reopened, hasThread: row.has_thread };
 }
 
 // Conditionally inserts an assistant reply only if the session is still in AI mode and last_message_id still matches
@@ -150,7 +150,7 @@ export async function addAssistantMessageIfAi(
   content: string,
   reply: { status: "complete" | "aborted" | "error"; model: string; promptTokens?: number; completionTokens?: number; staffNote?: string },
 ): Promise<number | null> {
-  const { rows } = await chatRuntime().db.query<{ id: number }>(
+  const { rows } = await chatRuntime().db.query<{ id: string }>(
     `WITH s AS (
        SELECT id FROM chat_sessions
        WHERE id = $1 AND mode = 'ai' AND last_message_id = $8
@@ -166,10 +166,10 @@ export async function addAssistantMessageIfAi(
            last_message_id = GREATEST(COALESCE(last_message_id, 0), (SELECT id FROM m))
        WHERE id = $1 AND EXISTS (SELECT 1 FROM m)
      )
-     SELECT id::int AS id FROM m`,
+     SELECT id::bigint AS id FROM m`,
     [sessionId, content, reply.status, reply.model, reply.promptTokens ?? null, reply.completionTokens ?? null, reply.staffNote ?? null, afterMessageId],
   );
-  return rows[0]?.id ?? null;
+  return rows[0] ? Number(rows[0].id) : null;
 }
 
 // Checks whether a session has left AI mode or recorded any newer message after an in-flight turn's user message.
@@ -253,47 +253,84 @@ export async function addMessage(
   reply?: { status: "complete" | "aborted" | "error"; model: string; promptTokens?: number; completionTokens?: number; staffNote?: string },
   clearAction = false,
   place?: Place,
+  clientMessageId?: string,
 ) {
-  const { rows } = await chatRuntime().db.query<{ id: number }>(
+  const { rows } = await chatRuntime().db.query<{ id: string }>(
     `WITH m AS (
-       INSERT INTO chat_messages (session_id, role, content, status, model, prompt_tokens, completion_tokens, staff_note)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $9) RETURNING id
+       INSERT INTO chat_messages (session_id, role, content, status, model, prompt_tokens, completion_tokens, staff_note, client_message_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $9, $11) RETURNING id
      ), s AS (UPDATE chat_sessions SET last_message_at = now(),
          last_message_id = GREATEST(COALESCE(last_message_id, 0), (SELECT id FROM m)),
          shared_location = COALESCE($10::jsonb, shared_location),
          pending_action = CASE WHEN $8 THEN NULL ELSE pending_action END WHERE id = $1)
-     SELECT id::int AS id FROM m`,
-    [sessionId, role, content, reply?.status ?? null, reply?.model ?? null, reply?.promptTokens ?? null, reply?.completionTokens ?? null, clearAction, reply?.staffNote ?? null, place ?? null],
+     SELECT id::bigint AS id FROM m`,
+    [sessionId, role, content, reply?.status ?? null, reply?.model ?? null, reply?.promptTokens ?? null, reply?.completionTokens ?? null, clearAction, reply?.staffNote ?? null, place ?? null, clientMessageId ?? null],
   );
-  return rows[0].id;
+  return Number(rows[0].id);
 }
 
-export async function listMessages(sessionId: string) {
-  const { rows } = await chatRuntime().db.query<StoredMessage & { staff_note: string | null }>(
-    "SELECT id::int AS id, role, content, staff_note FROM chat_messages WHERE session_id = $1 ORDER BY id",
-    [sessionId],
+// Per-session serialization protects the lookup, and the unique index backs
+// it up. Never resend a keyed message with an unknown delivery outcome.
+export async function priorForward(sessionId: string, clientId: string) {
+  const { rows } = await chatRuntime().db.query<{ delivered: boolean }>(
+    "SELECT forwarded_at IS NOT NULL AS delivered FROM chat_messages WHERE session_id = $1 AND client_message_id = $2",
+    [sessionId, clientId],
   );
-  return rows;
+  return rows[0]?.delivered;
+}
+
+// An AI turn already has a stored user message when it switches to human mode.
+export async function bindForward(sessionId: string, id: number, clientId: string) {
+  const { rows } = await chatRuntime().db.query(
+    "UPDATE chat_messages SET client_message_id = $3 WHERE session_id = $1 AND id = $2 AND role = 'user' RETURNING id",
+    [sessionId, id, clientId],
+  );
+  if (!rows.length) throw new Error("Missing customer message for handoff");
+}
+
+export async function confirmForward(id: number) {
+  await chatRuntime().db.query("UPDATE chat_messages SET forwarded_at = now() WHERE id = $1", [id]);
+}
+
+type MessageRow = Omit<StoredMessage, "id"> & { id: string };
+
+function numericId<T extends MessageRow>(row: T) {
+  const { id, ...rest } = row;
+  return { ...rest, id: Number(id) };
+}
+
+export function listHandoffMessages(sessionId: string) {
+  return listMessages(sessionId, 100);
+}
+
+export async function listMessages(sessionId: string, limit?: number) {
+  const { rows } = await chatRuntime().db.query<MessageRow & { staff_note: string | null }>(
+    `SELECT id::bigint AS id, role, content, staff_note FROM (
+       SELECT id, role, content, staff_note FROM chat_messages WHERE session_id = $1 ORDER BY id DESC LIMIT $2
+     ) recent ORDER BY id`,
+    [sessionId, limit ?? null],
+  );
+  return rows.map(numericId);
 }
 
 // Returns the newest N stored messages in chronological order (for supplying context to the model),
 // excluding failed or aborted assistant rows (such as "(no text)").
 export async function listRecentMessages(sessionId: string, limit: number) {
-  const { rows } = await chatRuntime().db.query<StoredMessage>(
-    `SELECT id::int AS id, role, content FROM (
+  const { rows } = await chatRuntime().db.query<MessageRow>(
+    `SELECT id::bigint AS id, role, content FROM (
        SELECT id, role, content FROM chat_messages
        WHERE session_id = $1 AND (role <> 'assistant' OR status = 'complete')
        ORDER BY id DESC LIMIT $2
      ) recent ORDER BY id ASC`,
     [sessionId, limit],
   );
-  return rows;
+  return rows.map(numericId);
 }
 
 // Returns up to the newest `limit` non-error messages (user, complete assistant, agent) in chronological order.
 export async function listPublicMessages(sessionId: string, limit = 200) {
-  const { rows } = await chatRuntime().db.query<StoredMessage & { created_at: Date }>(
-    `SELECT id::int AS id, role, content, created_at FROM (
+  const { rows } = await chatRuntime().db.query<MessageRow & { created_at: Date }>(
+    `SELECT id::bigint AS id, role, content, created_at FROM (
        SELECT id, role, content, created_at
        FROM chat_messages
        WHERE session_id = $1 AND (role <> 'assistant' OR status = 'complete')
@@ -303,7 +340,7 @@ export async function listPublicMessages(sessionId: string, limit = 200) {
      ORDER BY id ASC`,
     [sessionId, limit],
   );
-  return rows;
+  return rows.map(numericId);
 }
 
 type ReplyQuery = { query: (statement: string, values: string[]) => Promise<{ rows: { content: string | null }[] }> };
@@ -317,12 +354,14 @@ export async function lastCompletedReply(sessionId: string, db: ReplyQuery = cha
   return rows[0]?.content ?? null;
 }
 
+export const AGENT_PAGE_SIZE = 100;
+
 export async function agentMessagesAfter(sessionId: string, afterId: number) {
-  const { rows } = await chatRuntime().db.query<StoredMessage>(
-    "SELECT id::int AS id, role, content FROM chat_messages WHERE session_id = $1 AND role = 'agent' AND id > $2 ORDER BY id",
-    [sessionId, afterId],
+  const { rows } = await chatRuntime().db.query<MessageRow>(
+    "SELECT id::bigint AS id, role, content FROM chat_messages WHERE session_id = $1 AND role = 'agent' AND id > $2 ORDER BY id LIMIT $3",
+    [sessionId, afterId, AGENT_PAGE_SIZE],
   );
-  return rows;
+  return rows.map(numericId);
 }
 
 type PurgeDb = Pick<ChatDb, "query">;

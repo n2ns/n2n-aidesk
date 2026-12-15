@@ -4,14 +4,14 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import Fastify from "fastify";
 import pg from "pg";
-import { subscribe, type ChatEvent } from "../dist/events.js";
+import { publish, subscribe, type ChatEvent } from "../dist/events.js";
 import { closeHumanMode, forwardToAgent, handoff, recordAgentReply } from "../dist/handoff.js";
 import { createOpenAiClient } from "../dist/llm.js";
 import { stopPresence } from "../dist/presence.js";
 import { runSerially } from "../dist/queue.js";
 import { chatRoutes, closeChatStreams } from "../dist/routes.js";
 import { setChatRuntime } from "../dist/runtime.js";
-import { addAssistantMessageIfAi, addMessage, ensureSession, getSession, listMessages, listPublicMessages, setCustomerContact, setMode, setThread } from "../dist/store.js";
+import { agentMessagesAfter, listRecentMessages, addAssistantMessageIfAi, addMessage, ensureSession, getSession, listMessages, listPublicMessages, setCustomerContact, setMode, setThread } from "../dist/store.js";
 import { runAiTurn } from "../dist/turn.js";
 import type {
   ChatDb,
@@ -37,12 +37,13 @@ const SETTINGS: CoreChatSettings = {
   idleMinutes: 30,
 };
 
-function createFakeRedis(): ChatRedis {
+function createFakeRedis(onKeys?: (keys: string[]) => void): ChatRedis {
   return {
     isReady: true,
     withCommandOptions() {
       return {
-        async eval() {
+        async eval(_script, { keys }) {
+          onKeys?.(keys);
           return [0, 0];
         },
       };
@@ -128,6 +129,12 @@ function createBaseTurnPlugin(overrides?: Partial<TurnPlugin>): TurnPlugin {
   };
 }
 
+// Each test file runs in its own process with one runtime and sequential fixtures.
+const fixture = {} as Parameters<typeof setChatRuntime>[0];
+function useFixture(runtime: typeof fixture) {
+  setChatRuntime(Object.assign(fixture, runtime));
+}
+
 test("runSerially enforces FIFO order per session (case-insensitive) while allowing parallel sessions", async () => {
   const order: string[] = [];
   const gate1 = Promise.withResolvers<void>();
@@ -187,7 +194,7 @@ test("runAiTurn closes the upstream LLM generator if addMessage fails after the 
   };
 
   const { channel } = createMemoryChannel();
-  setChatRuntime({
+  useFixture({
     db: failingDb,
     redis: createFakeRedis(),
     llm: fakeLlm,
@@ -252,7 +259,7 @@ test("closeChatStreams rejects an in-flight GET /events blocked in getSession so
   const sid = randomUUID();
   const { channel } = createMemoryChannel();
 
-  setChatRuntime({
+  useFixture({
     db: {
       async query(sql: string) {
         if (sql.includes("FROM chat_sessions WHERE id = $1")) {
@@ -315,7 +322,7 @@ test("closeChatStreams rejects an in-flight GET /events blocked in getSession so
   }
 });
 
-test("core routes harden ordering, mid-turn takeover, channel isolation, server history, and SSE shutdown", { skip: !dbUrl }, async () => {
+test("core routes harden ordering, mid-turn takeover, channel isolation, server history, and SSE shutdown", { skip: !dbUrl }, async (t) => {
   const schema = `test_${randomUUID().replace(/-/g, "")}`;
   const admin = new pg.Client({ connectionString: dbUrl });
   await admin.connect();
@@ -371,15 +378,32 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
     },
   });
 
+  let rateKeys: string[] = [];
+  const blockedClosed = Promise.withResolvers<void>();
   const app = Fastify();
-  setChatRuntime({
+  app.addHook("onRequest", async (req, reply) => {
+    if (req.headers["x-test-drain"]) {
+      const write = reply.raw.write.bind(reply.raw);
+      reply.raw.write = function (chunk) {
+        reply.raw.write = write;
+        write(chunk);
+        setTimeout(() => reply.raw.emit("drain"), 10);
+        return false;
+      };
+    }
+    if (req.headers["x-test-block"]) {
+      reply.raw.write = () => false;
+      reply.raw.once("close", blockedClosed.resolve);
+    }
+  });
+  useFixture({
     db: {
       async query(text, values) {
         if (beforeQueryHook) await beforeQueryHook(text, values);
         return pool.query(text, values);
       },
     },
-    redis: createFakeRedis(),
+    redis: createFakeRedis(keys => { rateKeys = keys; }),
     llm: fakeLlm,
     turn: turnPlugin,
     handoff: createMinimalHandoff(),
@@ -1179,8 +1203,170 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
       ],
     );
 
+    const postUser = (sessionId: string, clientMessageId?: string, location?: object) =>
+      app.inject({ method: "POST", url: "/chat", payload: {
+        sessionId, locale: "en", clientMessageId, messages: [{ role: "user", content: "test message", location }],
+      } });
+    await t.test("AI locations reserve both daily counters", async () => {
+      assert.equal((await postUser(randomUUID(), undefined, { latitude: 1, longitude: 2 })).statusCode, 200);
+      assert.equal(rateKeys.length, 3);
+    });
+    await t.test("human messages persist before forwarding and retry once per session", async () => {
+      const key = randomUUID();
+      for (const thread of ["first", "second"]) {
+        const id = randomUUID();
+        await ensureSession(id, "en", "127.0.0.1");
+        await setThread(id, thread);
+        await setMode(id, "human");
+        const count = posts.length;
+        beforeQueryHook = async sql => { if (sql.includes("INSERT INTO chat_messages")) throw Error("storage down"); };
+        const failed = await postUser(id, key);
+        beforeQueryHook = null;
+        assert.equal(posts.length, count);
+        assert.equal(failed.statusCode, 502);
+        assert.equal((await postUser(id, key)).statusCode, 200);
+        assert.equal((await postUser(id, key)).statusCode, 200);
+        assert.equal(posts.length, count + 1);
+        assert.equal((await listMessages(id)).length, 1);
+        assert.equal((await postUser(id)).statusCode, 200);
+        assert.equal(posts.length, count + 2);
+        const failedKey = randomUUID();
+        failChannelPost = true;
+        const failure = await postUser(id, failedKey);
+        failChannelPost = false;
+        assert.equal(failure.statusCode, 502);
+        assert.equal((await postUser(id, failedKey)).statusCode, 502);
+        assert.equal(posts.length, count + 2);
+      }
+    });
+    await t.test("self-handoff assistant storage errors reach the caller", async () => {
+      const id = randomUUID();
+      await ensureSession(id, "en", "127.0.0.1");
+      await setCustomerContact(id, "+33612345678");
+      streamHook = async function* () {
+        yield { type: "text", text: "Connecting now" };
+        yield { type: "handoff" };
+      };
+      beforeQueryHook = async (sql, args) => {
+        if (sql.includes("INSERT INTO chat_messages") && args?.[1] === "assistant") throw Error("storage down");
+      };
+      const key = randomUUID();
+      const result = await postUser(id, key);
+      beforeQueryHook = streamHook = null;
+      assert.equal(result.statusCode, 502);
+      assert.equal(result.json().error, "The reply could not be saved");
+      const count = posts.length;
+      assert.equal((await postUser(id, key)).statusCode, 200);
+      assert.equal(posts.length, count);
+      assert.equal((await listMessages(id)).length, 1);
+    });
+    await t.test("a keyed short-circuit takeover without a stored message forwards once", async () => {
+      const id = randomUUID();
+      const key = randomUUID();
+      const count = posts.length;
+      beforeModelHook = async () => {
+        await setThread(id, "keyed-takeover");
+        await setMode(id, "human");
+        return { result: { kind: "reply", text: "Superseded" } };
+      };
+      const result = await postUser(id, key);
+      beforeModelHook = null;
+      assert.equal(result.statusCode, 200);
+      assert.equal((await postUser(id, key)).statusCode, 200);
+      assert.equal(posts.length, count + 1);
+      assert.equal((await listMessages(id)).length, 1);
+    });
+    await t.test("pending handoff stores the keyed response before posting a summary", async () => {
+      const id = randomUUID();
+      const key = randomUUID();
+      await app.inject({ method: "POST", url: "/chat/handoff", payload: { sessionId: id, locale: "en" } });
+      const count = posts.length;
+      beforeQueryHook = async sql => { if (sql.includes("INSERT INTO chat_messages")) throw Error("storage down"); };
+      const result = await postUser(id, key);
+      beforeQueryHook = null;
+      assert.equal(posts.length, count);
+      assert.equal(result.statusCode, 502);
+      assert.equal((await postUser(id, key)).statusCode, 200);
+      assert.equal((await postUser(id, key)).statusCode, 200);
+      assert.equal(posts.length, count + 1);
+      assert.equal(posts.at(-1)!.text.split("test message").length, 2);
+    });
+    await t.test("handoff passes only the last 100 messages in order", async () => {
+      const id = randomUUID();
+      await ensureSession(id, "en", "127.0.0.1");
+      await pool.query("INSERT INTO chat_messages(session_id,role,content) SELECT $1,'user','row-'||i FROM generate_series(1,101) i", [id]);
+      await handoff(id);
+      assert.doesNotMatch(posts.at(-1)!.text, /row-1\b/);
+      assert.match(posts.at(-1)!.text, /row-2[\s\S]*row-101/);
+    });
+    await t.test("message IDs above int32 remain numbers on all store paths", async () => {
+      const id = randomUUID();
+      await ensureSession(id, "en", "127.0.0.1");
+      await pool.query("ALTER TABLE chat_messages ALTER COLUMN id RESTART WITH 2147483648");
+      await setThread(id, "bigint-thread");
+      const first = await addMessage(id, "user", "Hello");
+      assert.equal(first, 2147483648);
+      assert.equal(await addAssistantMessageIfAi(id, first, "Hi", { status: "complete", model: "fake" }), first + 1);
+      await recordAgentReply(id, "Staff");
+      for (const rows of [await listMessages(id), await listRecentMessages(id, 3), await listPublicMessages(id), await agentMessagesAfter(id, first)]) {
+        assert.equal(rows.at(-1)?.id, first + 2);
+      }
+    });
+
     // 7. Graceful shutdown with a live SSE connection: closeChatStreams() -> await app.close() -> stopPresence().
     const address = await app.listen({ port: 0, host: "127.0.0.1" });
+    await t.test("SSE pages through agent history in order", async () => {
+      const id = randomUUID();
+      await ensureSession(id, "en", "127.0.0.1");
+      await pool.query("INSERT INTO chat_messages(session_id,role,content) SELECT $1,'agent',i::text FROM generate_series(1,205) i", [id]);
+      assert.equal((await agentMessagesAfter(id, 0)).length, 100);
+      const response = await fetch(`${address}/chat/${id}/events`, { signal: AbortSignal.timeout(3000) });
+      const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+      let text = "";
+      while (!text.includes('"content":"205"')) {
+        const chunk = await reader.read();
+        assert.ok(!chunk.done);
+        text += chunk.value;
+      }
+      await reader.cancel();
+      assert.deepEqual([...text.matchAll(/"content":"(\d+)"/g)].map(m => Number(m[1])), Array.from({length:205}, (_, i) => i+1));
+    });
+    await t.test("catch-up waits for drain before replaying a queued mode change", async () => {
+      const id = randomUUID();
+      await ensureSession(id, "en", "127.0.0.1");
+      await addMessage(id, "agent", "offline");
+      const next = await addMessage(id, "agent", "live");
+      beforeQueryHook = async sql => {
+        if (!sql.includes("role = 'agent'")) return;
+        publish(id, { type: "mode", mode: "human" });
+        publish(id, { type: "message", id: next, content: "live" });
+      };
+      const response = await fetch(`${address}/chat/${id}/events`, {
+        headers: { "x-test-drain": "1" }, signal: AbortSignal.timeout(3000),
+      });
+      beforeQueryHook = null;
+      const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+      let text = "";
+      while (!text.includes('"live"')) {
+        const chunk = await reader.read();
+        assert.ok(!chunk.done);
+        text += chunk.value;
+      }
+      await reader.cancel();
+      assert.match(text, /"offline"[\s\S]*"ai"[\s\S]*"human"[\s\S]*"live"/);
+    });
+    await t.test("SSE rejects a fourth concurrent stream", async () => {
+      const url = `${address}/chat/${seqSessionId}/events`;
+      const responses = await Promise.all(Array.from({length:4}, () => fetch(url)));
+      await Promise.all(responses.map(r => r.body!.cancel()));
+      assert.deepEqual(responses.map(r => r.status).sort(), [200, 200, 200, 429]);
+    });
+    await t.test("SSE disconnects a socket that never drains", async () => {
+      const signal = AbortSignal.timeout(3000);
+      await fetch(`${address}/chat/${histId}/events`, { headers: { "x-test-block": "1" }, signal }).catch(() => {});
+      await Promise.race([blockedClosed.promise, new Promise((_, reject) => setTimeout(reject, 1000, Error("socket still open")))]);
+      assert.ok(!signal.aborted);
+    });
     const sseResponse = await fetch(`${address}/chat/${histId}/events`);
     assert.equal(sseResponse.status, 200);
     const reader = sseResponse.body!.getReader();
@@ -1204,5 +1390,24 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
     await pool.end();
     await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});
     await admin.end().catch(() => {});
+  }
+});
+
+test("a process accepts only its first runtime object", () => {
+  setChatRuntime(fixture);
+  assert.throws(() => setChatRuntime({ ...fixture }), /already registered/);
+});
+
+test("tool names are assembled per index before emitting a single handoff and remaining calls", async t => {
+  const choices = [
+    { delta: { tool_calls: [{ index: 0, function: { name: "hand" } }, { index: 1, function: { name: "handoff" } }] } },
+    { delta: { tool_calls: [{ index: 0, function: { name: "off" } }, { index: 1, function: { name: "_info", arguments: "{}" } }] }, finish_reason: "tool_calls" },
+  ];
+  const client = createOpenAiClient({ baseUrl: "https://example.invalid", apiKey: "test", model: "test", maxTokens: 10 });
+  for (const withOther of [false, true]) {
+    const data = choices.map(c => "data: " + JSON.stringify({ choices: [{ ...c, delta: { tool_calls: c.delta.tool_calls.slice(0, withOther ? 2 : 1) } }] }));
+    t.mock.method(globalThis, "fetch", async () => new Response([...data, "data: [DONE]", ""].join("\n")));
+    const stream = await client.stream({ system: "", messages: [], handoffTool: "handoff" }, new AbortController().signal);
+    assert.deepEqual(await Array.fromAsync(stream), [{ type: "handoff" }, ...(withOther ? [{ type: "tools", calls: [{ name: "handoff_info", args: "{}" }] }] : [])]);
   }
 });

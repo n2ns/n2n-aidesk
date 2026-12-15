@@ -27,6 +27,8 @@ CREATE INDEX chat_sessions_last_message_idx ON chat_sessions (last_message_at DE
 CREATE TABLE chat_messages (
   id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   session_id uuid NOT NULL REFERENCES chat_sessions (id) ON DELETE CASCADE,
+  client_message_id text,
+  forwarded_at timestamptz,
   role text NOT NULL CONSTRAINT chat_messages_role_check CHECK (role IN ('user', 'assistant', 'agent')),
   content text NOT NULL,
   status text CONSTRAINT chat_messages_status_check CHECK (status IN ('complete', 'aborted', 'error')),
@@ -42,3 +44,5 @@ CREATE TABLE chat_messages (
 );
 
 CREATE INDEX chat_messages_session_id_id_idx ON chat_messages (session_id, id);
+CREATE UNIQUE INDEX chat_messages_client_id_idx ON chat_messages (session_id, client_message_id)
+  WHERE client_message_id IS NOT NULL;

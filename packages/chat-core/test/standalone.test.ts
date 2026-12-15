@@ -23,6 +23,12 @@ import type {
   TurnPlugin,
 } from "../dist/types.js";
 
+// Each test file runs in its own process with one runtime and sequential fixtures.
+const fixture = {} as Parameters<typeof setChatRuntime>[0];
+function useFixture(runtime: typeof fixture) {
+  setChatRuntime(Object.assign(fixture, runtime));
+}
+
 test("chat core compiled utilities run without database or host app", () => {
   assert.equal(chatRateIp("2001:db8:1234:5678::42"), "2001:db8:1234:5678::/64");
   assert.equal(chatRateIp("203.0.113.10"), "203.0.113.10");
@@ -32,7 +38,7 @@ test("chat core compiled utilities run without database or host app", () => {
 test("stopPresence cancels both the idle sweep interval and pending leaving timers", async (t) => {
   let dbQueries = 0;
   let posts = 0;
-  setChatRuntime({
+  useFixture({
     db: {
       async query(text: string) {
         dbQueries++;
@@ -86,7 +92,7 @@ test("stopPresence cancels both the idle sweep interval and pending leaving time
 test("startPresence keeps the existing sweep interval when a later start fails on SELECT", async (t) => {
   let idleUpdates = 0;
   let failSelect = false;
-  setChatRuntime({
+  useFixture({
     db: {
       async query(text: string) {
         if (text.includes("SELECT id FROM chat_sessions")) {
@@ -291,7 +297,7 @@ test("chat core runs standalone against core.sql with a minimal plugin, in-memor
     query: (text, values) => pool.query(text, values),
   };
 
-  setChatRuntime({
+  useFixture({
     db: queryOnlyDb,
     redis: fakeRedis,
     llm: fakeLlm,

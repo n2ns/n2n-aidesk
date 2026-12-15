@@ -7,8 +7,8 @@ import { runSerially } from "./queue.js";
 import { admitChatRequest } from "./rate-limit.js";
 import { chatRuntime } from "./runtime.js";
 import {
-  addMessage, agentMessagesAfter, claimPendingHandoff, ensureSession, getSession, isPendingHandoffActive,
-  listMessages, listPublicMessages, listRecentMessages, setCustomerContact, type Place,
+  addMessage, AGENT_PAGE_SIZE, agentMessagesAfter, claimPendingHandoff, confirmForward, ensureSession, getSession, isPendingHandoffActive,
+  listHandoffMessages, listPublicMessages, listRecentMessages, priorForward, setCustomerContact, type Place,
 } from "./store.js";
 import { runAiTurn } from "./turn.js";
 import type { ChatMessage } from "./types.js";
@@ -16,10 +16,13 @@ import type { ChatMessage } from "./types.js";
 const MAX_MESSAGES = 20;
 const MAX_HISTORY = 19;
 const MAX_CHARS = 1000;
+const MAX_STREAMS = 3;
+const streamsBySession = new Map<string, number>();
+const DRAIN_TIMEOUT_MS = 1_000;
 const HEARTBEAT_MS = 25_000;
 
 // where the customer is, from the browser; accuracy in metres
-type Body = { sessionId: string; locale: string; messages: (ChatMessage & { location?: Place })[] };
+type Body = { sessionId: string; clientMessageId?: string; locale: string; messages: (ChatMessage & { location?: Place })[] };
 
 const sessionId = { type: "string", format: "uuid" } as const;
 const activeClosers = new Set<() => void>();
@@ -66,6 +69,7 @@ export async function chatRoutes(app: FastifyInstance) {
         properties: {
           sessionId,
           locale,
+          clientMessageId: { type: "string", minLength: 1, maxLength: 128 },
           messages: {
             type: "array",
             minItems: 1,
@@ -124,7 +128,7 @@ export async function chatRoutes(app: FastifyInstance) {
       }
       const settings = await turn.settings();
       const language = turn.languageOf(last.content, lang);
-      const countDaily = session?.mode !== "human" && !place && !isPendingHandoffActive(session, settings.idleMinutes);
+      const countDaily = session?.mode !== "human" && !isPendingHandoffActive(session, settings.idleMinutes);
       const limited = await admitChatRequest({ ip: request.ip, session: id, action: "message", countDaily },
         settings, turn.rateLimit, (message) => request.log.warn(message));
       if (limited) return reply.code(429).header("Retry-After", limited.retryAfter).send(turn.limitNotice(language, limited, settings));
@@ -133,15 +137,21 @@ export async function chatRoutes(app: FastifyInstance) {
         if (!session) return reply.code(404).send({ error: "Unknown chat session" });
       }
 
-      // the visitor's message is stored only once it was passed on, so a retry after an error is not stored twice
+      const key = request.body.clientMessageId;
+      if (key) {
+        const delivered = await priorForward(id, key);
+        if (delivered === false) return reply.code(502).send({ error: "The message could not be passed on" });
+        if (delivered) return reply.send({ mode: session.mode });
+      }
       if (session.mode === "human") {
         try {
+          const messageId = await addMessage(id, "user", stored, undefined, false, undefined, key);
           await forwardToAgent(session.handoff_thread, place ? { place } : { text: last.content });
+          if (key) await confirmForward(messageId);
         } catch (err) {
           request.log.error(err);
           return reply.code(502).send({ error: "The message could not be passed on" });
         }
-        await addMessage(id, "user", stored);
         return reply.send({ mode: "human" });
       }
 
@@ -164,6 +174,7 @@ export async function chatRoutes(app: FastifyInstance) {
         language,
         messages,
         clientPreviousReply,
+        clientMessageId: key,
         lastContent: last.content,
         stored,
         place,
@@ -202,7 +213,7 @@ export async function chatRoutes(app: FastifyInstance) {
       if (session.mode === "human") return reply.send({ mode: "human" });
       const activePending = isPendingHandoffActive(session, settings.idleMinutes) ? session.pending_handoff : null;
       if (!activePending) {
-        const history = await listMessages(id);
+        const history = await listHandoffMessages(id);
         const userMessages = history.filter((m) => m.role === "user").map((m) => m.content);
         const contact = extractCustomerContact(userMessages, session.customer_contact, turn.contact);
         if (contact) {
@@ -282,18 +293,37 @@ export async function chatRoutes(app: FastifyInstance) {
     const id = request.params.sessionId.toLowerCase();
     let lastSeen = Number(request.headers["last-event-id"]) || request.query.after || 0;
     let streamClosedFlag = false;
-    const send = (e: ChatEvent) => {
+    let draining: Promise<void> | undefined;
+    let releaseDrain: (() => void) | undefined;
+    const write = (chunk: string) => {
       if (streamClosedFlag || reply.raw.destroyed || reply.raw.writableEnded) return;
+      // Live publishers cannot pause. Disconnect rather than grow an unbounded queue.
+      if (draining) return reply.raw.destroy();
+      if (reply.raw.write(chunk)) return;
+      draining = new Promise<void>(resolve => {
+        const timer = setTimeout(() => reply.raw.destroy(), DRAIN_TIMEOUT_MS);
+        const release = () => {
+          clearTimeout(timer);
+          reply.raw.off("drain", release);
+          draining = releaseDrain = undefined;
+          resolve();
+        };
+        releaseDrain = release;
+        reply.raw.once("drain", release);
+      });
+    };
+    const send = (e: ChatEvent) => {
       if (e.type === "message") {
         if (e.id <= lastSeen) return;
-        reply.raw.write(`id: ${e.id}\nevent: message\ndata: ${JSON.stringify({ content: e.content })}\n\n`);
+        write(`id: ${e.id}\nevent: message\ndata: ${JSON.stringify({ content: e.content })}\n\n`);
         lastSeen = e.id;
-      } else reply.raw.write(`event: mode\ndata: ${JSON.stringify({ mode: e.mode })}\n\n`);
+      } else write(`event: mode\ndata: ${JSON.stringify({ mode: e.mode })}\n\n`);
     };
     // Subscribe before the first snapshot so mode changes during lookup are not lost.
     let pending: ChatEvent[] | null = [];
     const unsubscribe = subscribe(id, (event) => {
-      if (pending) pending.push(event);
+      if (pending && pending.length >= AGENT_PAGE_SIZE) reply.raw.destroy();
+      else if (pending) pending.push(event);
       else send(event);
     });
     reply.raw.once("close", unsubscribe);
@@ -313,16 +343,26 @@ export async function chatRoutes(app: FastifyInstance) {
       return reply.code(404).send({ error: "Unknown chat session" });
     }
     if (reply.raw.destroyed) return reply;
+    const count = streamsBySession.get(id) ?? 0;
+    if (count >= MAX_STREAMS) {
+      unsubscribe();
+      return reply.code(429).send({ error: "Too many open chat streams" });
+    }
     openEventStream(reply);
+    streamsBySession.set(id, count + 1);
     streamOpened(session.id);
     const heartbeat = setInterval(() => {
       if (!streamClosedFlag && !reply.raw.destroyed && !reply.raw.writableEnded) {
-        reply.raw.write(": ping\n\n");
+        if (!draining) write(": ping\n\n");
       }
     }, HEARTBEAT_MS);
     const cleanup = () => {
       if (streamClosedFlag) return;
       streamClosedFlag = true;
+      releaseDrain?.();
+      const remaining = streamsBySession.get(id)! - 1;
+      if (remaining) streamsBySession.set(id, remaining);
+      else streamsBySession.delete(id);
       instanceStreams.delete(closeStream);
       clearInterval(heartbeat);
       unsubscribe();
@@ -338,26 +378,41 @@ export async function chatRoutes(app: FastifyInstance) {
     reply.raw.off("close", unsubscribe);
     reply.raw.once("close", cleanup);
     if (session.mode === "human") send({ type: "mode", mode: "human" });
-    let missed;
+    // Merge live events into the paged backlog without advancing the cursor
+    // past an unread page. Announce AI mode after offline agent messages.
+    let announceAi = session.mode === "ai";
     try {
-      missed = await agentMessagesAfter(session.id, lastSeen);
+      while (!streamClosedFlag && !reply.raw.destroyed) {
+        const page = await agentMessagesAfter(session.id, lastSeen);
+        for (const m of page) {
+          if (streamClosedFlag || reply.raw.destroyed) return;
+          const firstLive = pending.find(event => event.type === "message");
+          if (firstLive && firstLive.id <= m.id) {
+            if (draining) await draining;
+            if (announceAi) send({ type: "mode", mode: "ai" });
+            announceAi = false;
+            while (pending.length) {
+              const event = pending[0];
+              if (event.type === "message" && event.id > m.id) break;
+              if (draining) await draining;
+              send(pending.shift()!);
+            }
+          }
+          if (draining) await draining;
+          send({ type: "message", id: m.id, content: m.content });
+        }
+        if (page.length < AGENT_PAGE_SIZE) break;
+      }
+      if (draining) await draining;
+      if (announceAi) send({ type: "mode", mode: "ai" });
+      for (const event of pending) {
+        if (draining) await draining;
+        send(event);
+      }
     } catch (error) {
-      // An open connection with an incomplete backlog would queue live replies forever.
       request.log.error(error);
       closeStream();
       return;
-    }
-    if (streamClosedFlag || reply.raw.destroyed || reply.raw.writableEnded) return;
-    // A later committed row can be in the snapshot but not yet published.
-    // Replay the offline prefix, queued events, then the unpublished tail in ID order.
-    const firstLive = pending.find((event) => event.type === "message")?.id ?? Infinity;
-    for (const m of missed) {
-      if (m.id < firstLive) send({ type: "message", id: m.id, content: m.content });
-    }
-    if (session.mode === "ai") send({ type: "mode", mode: "ai" });
-    for (const event of pending) send(event);
-    for (const m of missed) {
-      if (m.id > lastSeen) send({ type: "message", id: m.id, content: m.content });
     }
     pending = null;
   });

@@ -3,7 +3,7 @@ import { publish } from "./events.js";
 import { agentReplied, watch } from "./presence.js";
 import { chatRuntime } from "./runtime.js";
 import {
-  addAgentReply, closeHumanSession, getSession, listMessages, setCustomerContact, setMode, setThread,
+  addAgentReply, closeHumanSession, getSession, listHandoffMessages, setCustomerContact, setMode, setThread,
   type Channel, type Place, type StoredMessage,
 } from "./store.js";
 
@@ -44,7 +44,7 @@ export function handoffSummaryMaxMessageId(sessionId: string): number {
   return summaryMaxMessageId.get(sessionId.toLowerCase()) ?? 0;
 }
 
-// Hands the conversation to a person: opens (or reuses) its handoff thread, posts the history so far and stops the AI.
+// Hands the conversation to a person: opens (or reuses) its handoff thread, posts recent history and stops the AI.
 // Returns true if this invocation actually transitioned the session and sent the opening summary (false if already human or joined an in-flight handoff).
 export function handoff(
   sessionId: string,
@@ -78,7 +78,7 @@ async function run(
   const { channel, handoff: plugin, turn } = chatRuntime();
   const { staff } = plugin;
   const isTelegram = session.channel === "telegram";
-  const history = await listMessages(sessionId);
+  const history = await listHandoffMessages(sessionId);
   const userTexts = [
     ...history.filter((m) => m.role === "user").map((m) => m.content),
     ...(pendingUserMessage ? [pendingUserMessage] : []),

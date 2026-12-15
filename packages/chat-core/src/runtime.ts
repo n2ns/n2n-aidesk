@@ -4,6 +4,7 @@ import type { ChatRuntime } from "./types.js";
 let current: ChatRuntime | undefined;
 
 export function setChatRuntime(runtime: ChatRuntime) {
+  if (current && current !== runtime) throw new Error("The chat runtime is already registered");
   current = runtime;
 }
 

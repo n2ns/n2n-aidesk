@@ -3,8 +3,8 @@ import { forwardToAgent, handoff, handoffSummaryMaxMessageId } from "./handoff.j
 import { sessionEpoch } from "./queue.js";
 import { chatRuntime } from "./runtime.js";
 import {
-  addAssistantMessageIfAi, addMessage, clearExpiredPendingHandoff, getSession, hasSessionMovedPast,
-  isPendingHandoffActive, lastCompletedReply, listMessages, setCustomerContact, setPendingHandoff,
+  addAssistantMessageIfAi, addMessage, bindForward, clearExpiredPendingHandoff, confirmForward, getSession, hasSessionMovedPast,
+  isPendingHandoffActive, lastCompletedReply, listHandoffMessages, setCustomerContact, setPendingHandoff,
   type Place, type Session,
 } from "./store.js";
 import type { ChatLogger, ChatMessage, CoreChatSettings, StreamEvent, ToolCall, TurnInput, TurnResult } from "./types.js";
@@ -24,25 +24,32 @@ type RelayOutcome =
 // if the session is currently in human mode, forwards this turn's customer message unless handoff()
 // already included userMessageId in its posted summary. Missing handoff_thread fails explicitly with 502.
 async function resolveExternalTakeover(
-  id: string,
-  lastContent: string,
-  place: Place | undefined,
-  log: ChatLogger,
+  turn: TurnInput,
   userMessageId?: number,
+  clientMessageId?: string,
 ): Promise<AiTurnResult> {
+  const { lastContent, stored, place, log, session: { id } } = turn;
   const live = await getSession(id);
   if (live?.mode === "human") {
     if (!live.handoff_thread) {
       log.error(new Error(`Cannot forward message for externally taken over session ${id}: missing handoff_thread`));
       return { kind: "error", statusCode: 502, error: "The message could not be passed on" };
     }
-    if (userMessageId === undefined || userMessageId > handoffSummaryMaxMessageId(id)) {
-      try {
-        await forwardToAgent(live.handoff_thread, place ? { place } : { text: lastContent });
-      } catch (err) {
-        log.error(err);
-        return { kind: "error", statusCode: 502, error: "The message could not be passed on" };
+    try {
+      if (clientMessageId) {
+        if (userMessageId === undefined) {
+          userMessageId = await addMessage(id, "user", stored, undefined, false, undefined, clientMessageId);
+        } else {
+          await bindForward(id, userMessageId, clientMessageId);
+        }
       }
+      if (userMessageId === undefined || userMessageId > handoffSummaryMaxMessageId(id)) {
+        await forwardToAgent(live.handoff_thread, place ? { place } : { text: lastContent });
+      }
+      if (clientMessageId && userMessageId !== undefined) await confirmForward(userMessageId);
+    } catch (err) {
+      log.error(err);
+      return { kind: "error", statusCode: 502, error: "The message could not be passed on" };
     }
     return { kind: "forwarded" };
   }
@@ -56,6 +63,7 @@ export async function runAiTurn(params: {
   language: string;
   messages: ChatMessage[];
   clientPreviousReply?: string;
+  clientMessageId?: string;
   lastContent: string;
   stored: string;
   place?: Place;
@@ -63,14 +71,14 @@ export async function runAiTurn(params: {
   signal: AbortSignal;
   log: ChatLogger;
 }): Promise<AiTurnResult> {
-  const { session, siteLocale, language, messages, clientPreviousReply, lastContent, stored, place, settings, signal, log } = params;
+  const { session, siteLocale, language, messages, clientPreviousReply, clientMessageId, lastContent, stored, place, settings, signal, log } = params;
   const { llm, turn: plugin, handoff: handoffPlugin } = chatRuntime();
   const id = session.id;
   const startEpoch = sessionEpoch(id);
 
   // Complete a paused website handoff once the customer replies to askContact (whether they gave contact info or declined).
   // Expire stale pending handoffs after idleMinutes so returning visitors start normal AI chat cleanly.
-  // Persist the reply only after the handoff channel accepts the handoff/forward so 502 retries never duplicate messages.
+  // Store first so the handoff summary includes the reply exactly once.
   if (session.pending_handoff && session.channel !== "telegram") {
     if (!isPendingHandoffActive(session, settings.idleMinutes)) {
       await clearExpiredPendingHandoff(id, settings.idleMinutes).catch((e) => log.error(e));
@@ -79,22 +87,28 @@ export async function runAiTurn(params: {
       const handoffLang = pending.locale;
       const connecting = plugin.text.connecting[handoffLang];
       let startedHandoff: boolean;
+      let messageId: number;
       try {
+        messageId = await addMessage(id, "user", stored, undefined, true, undefined, clientMessageId);
         startedHandoff = await handoff(
           id,
           pending.note,
           connecting,
           pending.label,
           pending.source === "button" ? handoffPlugin.staff.source.button : handoffPlugin.staff.source.system,
-          stored,
         );
       } catch (err) {
         log.error(err);
         return { kind: "error", statusCode: 502, error: "No agent could be reached" };
       }
       if (startedHandoff) {
-        await addMessage(id, "user", stored, undefined, true);
-        await addMessage(id, "assistant", connecting, { status: "complete", model: "server" });
+        try {
+          if (clientMessageId) await confirmForward(messageId);
+          await addMessage(id, "assistant", connecting, { status: "complete", model: "server" });
+        } catch (err) {
+          log.error(err);
+          return { kind: "error", statusCode: 502, error: "The reply could not be saved" };
+        }
         return { kind: "reply", text: connecting };
       }
       // Another request already initiated this handoff concurrently; forward this message to the live topic instead of dropping it.
@@ -105,12 +119,14 @@ export async function runAiTurn(params: {
           await setCustomerContact(id, mergedContact).catch((e) => log.error(e));
         }
         try {
-          await forwardToAgent(live.handoff_thread, place ? { place } : { text: lastContent });
+          if (messageId > handoffSummaryMaxMessageId(id)) {
+            await forwardToAgent(live.handoff_thread, place ? { place } : { text: lastContent });
+          }
+          if (clientMessageId) await confirmForward(messageId);
         } catch (err) {
           log.error(err);
           return { kind: "error", statusCode: 502, error: "The message could not be passed on" };
         }
-        await addMessage(id, "user", stored, undefined, true);
         return { kind: "forwarded" };
       }
       return { kind: "error", statusCode: 502, error: "No agent could be reached" };
@@ -128,7 +144,7 @@ export async function runAiTurn(params: {
     if (before.result.kind === "reply") {
       const live = await getSession(id);
       if (!live || live.mode !== "ai" || sessionEpoch(id) !== startEpoch) {
-        return resolveExternalTakeover(id, lastContent, place, log, before.userMessageId);
+        return resolveExternalTakeover(turn, before.userMessageId, clientMessageId);
       }
     }
     return before.result;
@@ -167,9 +183,9 @@ export async function runAiTurn(params: {
     }
   })();
 
-  const outcome = await relay(session, turn, state, stream, userMessageId, startEpoch);
+  const outcome = await relay(session, turn, state, stream, userMessageId, startEpoch, clientMessageId);
   if (outcome.kind === "superseded") {
-    return resolveExternalTakeover(id, lastContent, place, log, userMessageId);
+    return resolveExternalTakeover(turn, userMessageId, clientMessageId);
   }
   if (outcome.kind === "self-handoff-empty") {
     return { kind: "forwarded" };
@@ -209,6 +225,7 @@ async function relay(
   stream: AsyncGenerator<StreamEvent>,
   userMessageId: number,
   startEpoch: number,
+  clientMessageId?: string,
 ): Promise<RelayOutcome> {
   const { llm, turn: plugin } = chatRuntime();
   const { signal, log } = turn;
@@ -306,8 +323,8 @@ async function relay(
   if (wantsPerson && !signal.aborted && !superseded) {
     let deferForContact = false;
     if (session.channel !== "telegram") {
-      const allMessages = await listMessages(id).catch(() => []);
-      const dbUserMessages = allMessages.filter((m) => m.role === "user").map((m) => m.content);
+      const history = await listHandoffMessages(id).catch(() => []);
+      const dbUserMessages = history.filter((m) => m.role === "user").map((m) => m.content);
       const contact = extractCustomerContact(
         dbUserMessages.length ? dbUserMessages : [turn.lastContent],
         session.customer_contact,
@@ -341,8 +358,10 @@ async function relay(
     if (!deferForContact) {
       try {
         const pendingReply = text?.trim() ? text : undefined;
+        if (clientMessageId) await bindForward(id, userMessageId, clientMessageId);
         const started = await handoff(id, note, pendingReply, label);
         if (started) {
+          if (clientMessageId) await confirmForward(userMessageId);
           selfHandedOff = true;
         } else {
           // Another path already switched this session to human mode before our handoff ran.
@@ -368,7 +387,12 @@ async function relay(
   // Self-initiated handoff already switched mode to human: persist directly (skip dummy row if tool-only with no text).
   if (selfHandedOff) {
     if (text && text.trim()) {
-      await addMessage(id, "assistant", text, { ...replyMeta, status }).catch((e) => log.error(e));
+      try {
+        await addMessage(id, "assistant", text, { ...replyMeta, status });
+      } catch (err) {
+        log.error(err);
+        return { kind: "save-error" };
+      }
       return { kind: "reply", text, ...(action ? { action } : {}) };
     }
     return { kind: "self-handoff-empty" };
