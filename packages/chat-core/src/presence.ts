@@ -76,9 +76,12 @@ function deletePendingWrite(sessionId: string, expected?: PendingWrite) {
 }
 
 function enqueue(sessionId: string, work: () => Promise<void>): Promise<void> {
-  const job = (last.get(sessionId) ?? Promise.resolve()).then(work).finally(() => {
-    if (last.get(sessionId) === job) last.delete(sessionId);
-  });
+  const job = (last.get(sessionId) ?? Promise.resolve())
+    .then(work, work)
+    .catch(() => {})
+    .finally(() => {
+      if (last.get(sessionId) === job) last.delete(sessionId);
+    });
   last.set(sessionId, job);
   return job;
 }
@@ -189,10 +192,8 @@ function notice(
       } else if (kind === "back" && streams.has(sessionId)) {
         setPendingPost(sessionId, "back", rowHumanSince, triggerEpoch);
       }
-    } finally {
-      releasePin();
     }
-  });
+  }).finally(releasePin);
 }
 
 // A chat window connected.

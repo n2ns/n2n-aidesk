@@ -1,6 +1,6 @@
 import { extractCustomerContact } from "./contact.js";
 import { forwardToAgent, handoff, handoffSummaryMaxMessageId } from "./handoff.js";
-import { sessionEpoch } from "./queue.js";
+import { pinSessionEpoch, sessionEpoch } from "./queue.js";
 import { chatRuntime } from "./runtime.js";
 import {
   addAssistantMessageIfAi, addMessage, bindForward, clearExpiredPendingHandoff, confirmForward, getSession, hasSessionMovedPast,
@@ -56,8 +56,7 @@ async function resolveExternalTakeover(
   return { kind: "error", statusCode: 409, error: "The session mode changed" };
 }
 
-// Runs one AI turn for both website chat and customer-facing messaging adapters using the same rules.
-export async function runAiTurn(params: {
+type RunAiTurnParams = {
   session: Session;
   siteLocale: string;
   language: string;
@@ -70,7 +69,19 @@ export async function runAiTurn(params: {
   settings: CoreChatSettings;
   signal: AbortSignal;
   log: ChatLogger;
-}): Promise<AiTurnResult> {
+};
+
+// Runs one AI turn for both website chat and customer-facing messaging adapters using the same rules.
+export async function runAiTurn(params: RunAiTurnParams): Promise<AiTurnResult> {
+  const releasePin = pinSessionEpoch(params.session.id);
+  try {
+    return await executeAiTurn(params);
+  } finally {
+    releasePin();
+  }
+}
+
+async function executeAiTurn(params: RunAiTurnParams): Promise<AiTurnResult> {
   const { session, siteLocale, language, messages, clientPreviousReply, clientMessageId, lastContent, stored, place, settings, signal, log } = params;
   const { llm, turn: plugin, handoff: handoffPlugin } = chatRuntime();
   const id = session.id;

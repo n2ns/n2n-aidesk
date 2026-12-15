@@ -7,6 +7,7 @@ import { closeHumanMode, handoff, recordAgentReply } from "../dist/handoff.js";
 import { agentReplied, returnIdle, startPresence, stopPresence, streamClosed, streamOpened, watch } from "../dist/presence.js";
 import { bumpSessionEpoch, runSerially, sessionEpoch } from "../dist/queue.js";
 import { admitChatRequest, nextDayBoundary, type ChatRateOptions, type ChatRateRejection } from "../dist/rate-limit.js";
+import { runAiTurn } from "../dist/turn.js";
 import { useFixture } from "./runtime-fixture.ts";
 import type { ChatRedis, ChatRuntime, HandoffPlugin, RateLimitOptions, RateLimitRejection, TurnPlugin } from "../dist/types.js";
 
@@ -1276,4 +1277,191 @@ test("runSerially pins its session epoch across 10000+ unrelated bumps while sti
     bumpSessionEpoch(`other-serial-after-${i}`);
   }
   assert.equal(sessionEpoch(sid), 0);
+});
+
+test("direct runAiTurn pins its session epoch across 10001 unrelated bumps and releases the pin afterward", async () => {
+  const sid = randomUUID();
+  const initialEpoch = bumpSessionEpoch(sid);
+  assert.ok(initialEpoch > 0);
+
+  useFixture({
+    db: {
+      async query(sql: string) {
+        if (sql.includes("FROM chat_messages") && sql.includes("role = 'assistant'")) {
+          return { rows: [], rowCount: 0 };
+        }
+        if (sql.includes("INSERT INTO chat_messages") && !sql.includes("WITH s AS")) {
+          return { rows: [{ id: "101" }], rowCount: 1 };
+        }
+        if (sql.includes("WITH s AS")) {
+          return { rows: [{ id: "102" }], rowCount: 1 };
+        }
+        if (sql.includes("FROM chat_sessions")) {
+          return {
+            rows: [{
+              id: sid,
+              channel: "telegram",
+              locale: "en",
+              mode: "ai",
+              handoff_thread: null,
+              last_message_id: "101",
+              pending_action: null,
+              shared_location: null,
+              customer_contact: null,
+              pending_handoff: null,
+              human_since: null,
+              away_notice: null,
+            }],
+            rowCount: 1,
+          };
+        }
+        return { rows: [], rowCount: 0 };
+      },
+    },
+    redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
+    llm: {
+      model: "fake-llm",
+      async stream() {
+        return (async function* () {
+          // 10,001 unrelated session bumps occur mid-turn while nothing changes on sid.
+          for (let i = 0; i < 10_001; i++) {
+            bumpSessionEpoch(`direct-turn-other-${i}`);
+          }
+          yield { type: "text", text: "Hello back!" };
+          yield { type: "usage", prompt: 5, completion: 5 };
+        })();
+      },
+      async json() { return { content: "{}", promptTokens: 0, completionTokens: 0 }; },
+    },
+    turn: {
+      locales: ["en"],
+      async settings() { return { ipDaily: 20, sessionDaily: 20, messageMinute: 10, handoffMinute: 5, idleMinutes: 30 }; },
+      languageOf: () => "en",
+      askedForPlace: () => false,
+      formatStored: (c: string) => c,
+      text: { connecting: { en: "Connecting..." }, askContact: { en: "Contact?" }, withoutHandoffAnnouncement: (t: string) => t },
+      rateLimit: { prefix: "p:", timezoneOffsetMs: 0 },
+      limitNotice: () => ({ code: "limit", message: "Slow down" }),
+      contact: {},
+      async beforeModel() { return { state: {} }; },
+      keepsPendingAction: () => false,
+      async modelRequest() { return { system: "Test", tools: [] }; },
+      selectCalls: (_s, calls) => calls,
+      async finalize(_turn, _state, draft) { return { text: draft.text, status: "complete", handoff: false }; },
+      failureNote: () => "Failed",
+    } as TurnPlugin,
+    handoff: {
+      async handoffLabel() { return null; },
+      staff: {
+        languageName: { en: "English" },
+        historyLine: (r: string, c: string) => `${r}: ${c}`,
+        client: () => "telegram",
+        heading: () => "Handoff",
+        source: { button: "Button", system: "System", customerRequest: "Req" },
+        replyHint: "Reply",
+        contact: (c: string) => c,
+        label: (l: string) => l,
+        noteHasLabel: () => false,
+        history: "History",
+        noHistory: "None",
+        customer: (t: string) => t,
+        customerLocation: () => "loc",
+        presence: { left: "Left", back: "Back", notThere: "Offline", idle: (m: number) => `Idle ${m}m` },
+      },
+    } as HandoffPlugin,
+    channel: {
+      maxTitleLength: 80,
+      openThread: async () => "t1",
+      renameThread: async () => {},
+      post: async () => {},
+      postLocation: async () => {},
+    },
+  } as ChatRuntime);
+
+  const result = await runAiTurn({
+    session: {
+      id: sid,
+      channel: "telegram",
+      locale: "en",
+      mode: "ai",
+      handoff_thread: null,
+      pending_action: null,
+      shared_location: null,
+      customer_contact: null,
+      pending_handoff: null,
+      human_since: null,
+      away_notice: null,
+    },
+    siteLocale: "en",
+    language: "en",
+    messages: [{ role: "user", content: "Hi" }],
+    lastContent: "Hi",
+    stored: "Hi",
+    settings: { ipDaily: 20, sessionDaily: 20, messageMinute: 10, handoffMinute: 5, idleMinutes: 30 },
+    signal: new AbortController().signal,
+    log: { error() {} },
+  });
+
+  assert.deepEqual(result, { kind: "reply", text: "Hello back!" });
+
+  // After runAiTurn finishes, the pin is released so unpinned epochs remain bounded.
+  for (let i = 0; i < 10_050; i++) {
+    bumpSessionEpoch(`direct-turn-after-${i}`);
+  }
+  assert.equal(sessionEpoch(sid), 0);
+});
+
+test("presence enqueue does not leak notice epoch pin or break queue when a prior job rejects", async () => {
+  const sid = `enqueue-reject-${randomUUID()}`;
+  const sessions = new Map<string, { mode: "ai" | "human"; away_notice: string | null; handoff_thread: string | null }>([
+    [sid, { mode: "human", away_notice: "left", handoff_thread: "thread-rej" }],
+  ]);
+  const posted: string[] = [];
+  let releaseFirstPost!: () => void;
+  const firstPostGate = new Promise<void>((r) => { releaseFirstPost = r; });
+  let firstPostStartedResolve!: () => void;
+  const firstPostStarted = new Promise<void>((r) => { firstPostStartedResolve = r; });
+  let failFirst = true;
+
+  useFixture(makePresenceRuntime({
+    sessions,
+    post: async (_thread, text) => {
+      if (failFirst) {
+        failFirst = false;
+        firstPostStartedResolve();
+        await firstPostGate;
+        throw new Error("First post failed");
+      }
+      posted.push(text);
+    },
+  }));
+
+  try {
+    // Configure a logger whose error() throws, forcing the first queued job in presence.ts to reject if unguarded.
+    await startPresence({
+      error: () => { throw new Error("Logger failure"); },
+    });
+    const initialEpoch = bumpSessionEpoch(sid);
+    assert.ok(initialEpoch > 0);
+
+    // Job 1 (agentReplied) blocks in channel.post, then fails and throws inside log.error.
+    const firstJob = agentReplied(sid).catch(() => {});
+    await firstPostStarted;
+
+    // Job 2 (agentReplied) queues behind Job 1; it must still run and release its epoch pin even if Job 1 rejects.
+    const secondJob = agentReplied(sid);
+    releaseFirstPost();
+    await Promise.all([firstJob, secondJob]);
+
+    assert.deepEqual(posted, ["Customer offline."]);
+
+    // After both jobs complete, no epoch pin may remain leaked on sid.
+    for (let i = 0; i < 10_050; i++) {
+      bumpSessionEpoch(`enqueue-reject-after-${i}`);
+    }
+    assert.equal(sessionEpoch(sid), 0, "queued notice pin must be released even when a prior job rejects");
+  } finally {
+    releaseFirstPost();
+    await stopPresence();
+  }
 });
