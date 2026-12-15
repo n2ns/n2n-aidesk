@@ -23,6 +23,14 @@ const NOTICE_SQL: Record<NoticeKind, { set: string; when: string }> = {
 
 let log: { error: (e: unknown) => void } = console;
 
+function logError(err: unknown) {
+  try {
+    log.error(err);
+  } catch {
+    // Never allow a throwing logger to drop retry bookkeeping or reject a presence queue promise.
+  }
+}
+
 const streams = new Map<string, number>(); // open event streams per session
 const leaving = new Map<string, NodeJS.Timeout>(); // sessions whose last stream closed less than a minute ago
 const pendingPost = new Map<string, PendingPost>(); // notices whose post failed and should retry on the next sweep
@@ -179,19 +187,18 @@ function notice(
         [sessionId, ...updateGuard.params],
       );
     } catch (err) {
-      log.error(err);
       if (sessionEpoch(sessionId) !== triggerEpoch) {
         clearPendingPost(sessionId, kind, triggerEpoch);
-        return;
+      } else if (runGen === generation) {
+        if (posted) {
+          setPendingWrite(sessionId, kind, rowHumanSince ?? null, triggerEpoch);
+        } else if (kind === "left" && !streams.has(sessionId)) {
+          setPendingPost(sessionId, "left", rowHumanSince, triggerEpoch);
+        } else if (kind === "back" && streams.has(sessionId)) {
+          setPendingPost(sessionId, "back", rowHumanSince, triggerEpoch);
+        }
       }
-      if (runGen !== generation) return;
-      if (posted) {
-        setPendingWrite(sessionId, kind, rowHumanSince ?? null, triggerEpoch);
-      } else if (kind === "left" && !streams.has(sessionId)) {
-        setPendingPost(sessionId, "left", rowHumanSince, triggerEpoch);
-      } else if (kind === "back" && streams.has(sessionId)) {
-        setPendingPost(sessionId, "back", rowHumanSince, triggerEpoch);
-      }
+      logError(err);
     }
   }).finally(releasePin);
 }
@@ -263,7 +270,7 @@ export function returnIdle(): Promise<void> {
             try {
               await channel.post(thread, staff.presence.idle(idleMinutes));
             } catch (err) {
-              log.error(err);
+              logError(err);
             }
           });
         }
@@ -277,7 +284,7 @@ export function returnIdle(): Promise<void> {
           try {
             await flushPendingWrite(sessionId);
           } catch (err) {
-            log.error(err);
+            logError(err);
           }
         });
       }
@@ -295,7 +302,7 @@ export function returnIdle(): Promise<void> {
         }
       }
     } catch (err) {
-      log.error(err);
+      logError(err);
     }
   })();
   activeSweep = run;

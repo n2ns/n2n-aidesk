@@ -1465,3 +1465,58 @@ test("presence enqueue does not leak notice epoch pin or break queue when a prio
     await stopPresence();
   }
 });
+
+test("throwing logger.error does not prevent registering pendingPost or pendingWrite retries", async (t) => {
+  const sPost = `log-throw-post-${randomUUID()}`;
+  const sWrite = `log-throw-write-${randomUUID()}`;
+  const sessions = new Map<string, { mode: "ai" | "human"; away_notice: string | null; handoff_thread: string | null }>([
+    [sPost, { mode: "human", away_notice: null, handoff_thread: "thread-log-post" }],
+    [sWrite, { mode: "human", away_notice: null, handoff_thread: "thread-log-write" }],
+  ]);
+  const posted: Array<{ thread: string; text: string }> = [];
+  let failPost = true;
+  let failUpdate = true;
+
+  useFixture(makePresenceRuntime({
+    sessions,
+    post: async (thread, text) => {
+      if (thread === "thread-log-post" && failPost) {
+        failPost = false;
+        throw new Error("Simulated post failure");
+      }
+      posted.push({ thread, text });
+    },
+    beforeAwayUpdate: (_sql, values) => {
+      if (String(values[0]) === sWrite && failUpdate) {
+        failUpdate = false;
+        throw new Error("Simulated DB update failure");
+      }
+    },
+  }));
+
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  try {
+    await startPresence({
+      error: () => { throw new Error("Simulated logger failure"); },
+    });
+
+    // 60s elapses: sPost fails on channel.post (and logger.error throws); sWrite posts and fails on DB UPDATE (and logger.error throws).
+    t.mock.timers.tick(60_000);
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(posted, [{ thread: "thread-log-write", text: "Customer left." }]);
+    assert.equal(sessions.get(sPost)?.away_notice, null);
+    assert.equal(sessions.get(sWrite)?.away_notice, null);
+
+    // Next sweep must retry sPost's left post and flush sWrite's DB update without duplicate post.
+    await returnIdle();
+    assert.deepEqual(posted, [
+      { thread: "thread-log-write", text: "Customer left." },
+      { thread: "thread-log-post", text: "Customer left." },
+    ]);
+    assert.equal(sessions.get(sPost)?.away_notice, "left");
+    assert.equal(sessions.get(sWrite)?.away_notice, "left");
+  } finally {
+    await stopPresence();
+    t.mock.timers.reset();
+  }
+});
