@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import Fastify from "fastify";
 import pg from "pg";
+import { subscribe, type ChatEvent } from "@n2ns/chat-core/events";
 import { setChatRuntime } from "@n2ns/chat-core/runtime";
 import type { ChatRuntime, CoreChatSettings, HandoffPlugin, LlmClient, TurnPlugin } from "@n2ns/chat-core/types";
 import { createTelegramBot, DEFAULT_TELEGRAM_TIMEOUT_MS } from "../dist/bot.js";
@@ -977,7 +978,7 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
         text: "Staff reply one",
       },
     });
-    assert.equal(agentFirst.statusCode, 200);
+    assert.equal(agentFirst.statusCode, 500);
     assert.ok(sentToTopic.some((m) => m.threadId === threadId && m.text === DEFAULT_TELEGRAM_NOTICES.deliveryFailed));
 
     const agentRetry = await postUpdate({
@@ -990,6 +991,7 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
       },
     });
     assert.equal(agentRetry.statusCode, 200);
+    assert.deepEqual(sentToChat.at(-1), { chatId: 1001, text: "Staff reply one" });
 
     // 6. Private Telegram history passes through turn.historyContent so stored map links do not re-enter the model.
     capturedLlmMessages.length = 0;
@@ -1576,7 +1578,7 @@ test("defects 1, 2, and 5: atomic user message binding, /human handoff stage rec
           text: longStaffText,
         },
       });
-      assert.equal(partFail.statusCode, 200);
+      assert.equal(partFail.statusCode, 500);
       assert.deepEqual(sentToChat, [{ chatId: 4001, text: p1 }]);
       assert.ok(sentToTopic.some((m) => m.text === DEFAULT_TELEGRAM_NOTICES.deliveryFailed));
 
@@ -1602,6 +1604,399 @@ test("defects 1, 2, and 5: atomic user message binding, /human handoff stage rec
         },
       });
       assert.equal(partDone.statusCode, 200);
+      assert.equal(sentToChat.length, 2);
+    });
+  } finally {
+    await app.close();
+    resetTelegramChat();
+    await scopedPool.end();
+    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});
+    await admin.end().catch(() => {});
+  }
+});
+
+test("re-review defects 1-4: handoff completion, lost note delivery, web recovery mode, and non-2xx staff retry", { skip: !testDbUrl }, async (t) => {
+  const schema = `tg_rereview_${Date.now()}`;
+  const admin = new pg.Client({ connectionString: testDbUrl });
+  await admin.connect();
+  await admin.query(`CREATE SCHEMA ${schema}`);
+  const scopedPool = new pg.Pool({ connectionString: testDbUrl, options: `-c search_path=${schema}` });
+  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8");
+  const mig0001 = readFileSync(new URL("../migrations/0001_telegram.sql", import.meta.url), "utf8");
+
+  let failNextReplySave = false;
+  let failNextAgentComplete = false;
+  let failChatTextRemaining = 0;
+  let failChatTextTarget: string | null = null;
+  let nextTopicId = 850;
+  const sentToChat: Array<{ chatId: number | string; text: string }> = [];
+  const sentToTopic: Array<{ threadId: number; text: string }> = [];
+
+  t.mock.method(globalThis, "fetch", async (url: string | URL | Request, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as { chat_id?: number | string; message_thread_id?: number; text?: string };
+    if (String(url).endsWith("/createForumTopic")) {
+      return new Response(JSON.stringify({ ok: true, result: { message_thread_id: nextTopicId++ } }), { status: 200 });
+    }
+    const text = String(body.text ?? "");
+    if (body.message_thread_id === undefined && failChatTextRemaining > 0 && text === failChatTextTarget) {
+      failChatTextRemaining--;
+      return new Response(JSON.stringify({ ok: false, description: "Simulated Telegram send failure" }), { status: 500 });
+    }
+    if (body.message_thread_id !== undefined) {
+      sentToTopic.push({ threadId: body.message_thread_id, text });
+    } else {
+      sentToChat.push({ chatId: body.chat_id!, text });
+    }
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+  });
+
+  const dbProxy = {
+    async query(sql: string, values?: unknown[]) {
+      if (failNextReplySave && sql.includes("UPDATE chat_telegram_customer_updates") && sql.includes("SET reply =")) {
+        failNextReplySave = false;
+        throw new Error("Simulated saveCustomerTelegramReply failure");
+      }
+      if (failNextAgentComplete && sql.includes("UPDATE chat_telegram_agent_updates") && sql.includes("delivery_status = 'sent'")) {
+        failNextAgentComplete = false;
+        throw new Error("Simulated completeAgentTelegramUpdate failure");
+      }
+      return scopedPool.query(sql, values);
+    },
+  };
+
+  const realBot = createTelegramBot({ token: "test-token", chatId: "-100850" });
+  const app = Fastify();
+  try {
+    await scopedPool.query(coreSql);
+    await scopedPool.query(mig0001);
+
+    const turnPlugin: TurnPlugin = {
+      locales: ["en"],
+      async settings() { return { ipDaily: 20, sessionDaily: 20, messageMinute: 10, handoffMinute: 5, idleMinutes: 30 }; },
+      languageOf(_text, siteLocale) { return siteLocale; },
+      askedForPlace() { return false; },
+      formatStored(content) { return content; },
+      text: {
+        connecting: { en: "Connecting you to support." },
+        askContact: { en: "Phone?" },
+        withoutHandoffAnnouncement: (text) => text,
+      },
+      rateLimit: { prefix: "tg-rereview-test", timezoneOffsetMs: 0 },
+      limitNotice: () => ({ code: "chat_rate_limit", message: "Slow down" }),
+      contact: {},
+      async beforeModel() { return { state: {} }; },
+      keepsPendingAction() { return false; },
+      async modelRequest() { return { system: "Test", tools: [] }; },
+      selectCalls(_state, calls) { return calls; },
+      async finalize(_turn, _state, draft) { return { text: draft.text, status: "complete", handoff: false }; },
+      failureNote: () => "Failed",
+    };
+
+    const handoffPlugin: HandoffPlugin = {
+      async handoffLabel() { return null; },
+      staff: {
+        languageName: { en: "English" },
+        historyLine: (role, content) => `${role}: ${content}`,
+        client: (channel) => channel ?? "web",
+        heading: () => "Support handoff",
+        source: { button: "Button", system: "System", customerRequest: "Customer request" },
+        replyHint: "Reply here.",
+        contact: (c) => `Contact: ${c}`,
+        label: (l) => `Label: ${l}`,
+        noteHasLabel: () => false,
+        history: "History",
+        noHistory: "(empty)",
+        customer: (text) => `Customer: ${text}`,
+        customerLocation: (p) => `Location: ${p.latitude},${p.longitude}`,
+        presence: { left: "Left", back: "Back", notThere: "Offline", idle: (m) => `Idle ${m}m` },
+      },
+    };
+
+    useChatRuntime({
+      db: dbProxy,
+      redis: { isReady: true, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
+      llm: {
+        model: "fake-llm",
+        async stream() {
+          return (async function* () {
+            yield { type: "text", text: "AI reply" };
+            yield { type: "usage", prompt: 5, completion: 5 };
+          })();
+        },
+        async json() { return { content: "{}", promptTokens: 0, completionTokens: 0 }; },
+      },
+      turn: turnPlugin,
+      handoff: handoffPlugin,
+      channel: telegramChannel,
+    });
+    resetTelegramChat();
+    setTelegramChat({
+      bot: realBot,
+      webhookSecret: "rereview-secret",
+      supportChatId: "-100850",
+      botTexts: {
+        welcome: { en: "Welcome" },
+        unsupported: { en: "Unsupported" },
+        unavailable: { en: "Unavailable" },
+        humanActive: { en: "Human active" },
+        myLocation: { en: "My location" },
+      },
+    });
+    await app.register(telegramWebhook);
+
+    const post = (payload: Record<string, unknown>) => app.inject({
+      method: "POST",
+      url: "/telegram/webhook",
+      headers: { "x-telegram-bot-api-secret-token": "rereview-secret" },
+      payload,
+    });
+
+    let tgSessionId = "";
+    let tgThreadId = 0;
+
+    // Re-review defect 1: AI receives "/human again", handoff succeeds, saving reply fails,
+    // staff runs /close, then old command is redelivered -> must NOT repost summary or reopen session.
+    await t.test("re-review defect 1: redelivered /human after handoff and /close does not repost summary or reopen session", async () => {
+      sentToChat.length = 0;
+      sentToTopic.length = 0;
+      failNextReplySave = true;
+      const first = await post({
+        update_id: 8101,
+        message: { chat: { id: 5001, type: "private" }, from: { id: 5001, is_bot: false }, text: "/human again" },
+      });
+      assert.equal(first.statusCode, 500);
+      assert.equal(sentToTopic.length, 1);
+      assert.match(sentToTopic[0].text, /user: again/);
+
+      const { rows: [sess] } = await scopedPool.query<{ id: string; handoff_thread: string; mode: string }>(
+        `SELECT s.id, s.handoff_thread, s.mode FROM chat_sessions s
+         JOIN chat_telegram_customers tc ON tc.session_id = s.id
+         WHERE tc.telegram_chat_id = 5001`,
+      );
+      tgSessionId = sess.id;
+      tgThreadId = Number(sess.handoff_thread);
+      assert.equal(sess.mode, "human");
+
+      // Staff closes the session back to AI before Telegram redelivers update 8101.
+      const closeRes = await post({
+        update_id: 8102,
+        message: {
+          chat: { id: -100850, type: "supergroup" },
+          message_thread_id: tgThreadId,
+          from: { id: 99, is_bot: false },
+          text: "/close",
+        },
+      });
+      assert.equal(closeRes.statusCode, 200);
+      const topicCountAfterClose = sentToTopic.length;
+      const { rows: [closedSess] } = await scopedPool.query<{ mode: string }>(
+        "SELECT mode FROM chat_sessions WHERE id = $1",
+        [tgSessionId],
+      );
+      assert.equal(closedSess.mode, "ai");
+
+      // Redeliver old "/human again" command: must NOT post a second summary and must NOT reopen to human.
+      const retry = await post({
+        update_id: 8101,
+        message: { chat: { id: 5001, type: "private" }, from: { id: 5001, is_bot: false }, text: "/human again" },
+      });
+      assert.equal(retry.statusCode, 200);
+      assert.equal(sentToTopic.length, topicCountAfterClose, "redelivered /human after /close must not post another summary");
+      const { rows: [afterRetrySess] } = await scopedPool.query<{ mode: string }>(
+        "SELECT mode FROM chat_sessions WHERE id = $1",
+        [tgSessionId],
+      );
+      assert.equal(afterRetrySess.mode, "ai", "redelivered /human after /close must not reopen the session");
+      assert.deepEqual(sentToChat, [{ chatId: 5001, text: "Connecting you to support." }]);
+    });
+
+    // Re-review defect 2: SET kind='handoff' committed, then crash before note is posted; session already has a thread;
+    // staff reply switches it to human; redelivery of "/human lostNote" must deliver lostNote to the thread.
+    await t.test("re-review defect 2: redelivered /human with note delivers note even if staff switched session to human", async () => {
+      sentToChat.length = 0;
+      sentToTopic.length = 0;
+
+      // Simulate crash right after SET kind='handoff' committed (before storing/posting lostNote).
+      await scopedPool.query(
+        "INSERT INTO chat_telegram_customer_updates (telegram_update_id, session_id, status, kind) VALUES (8103, $1, 'processing', 'handoff')",
+        [tgSessionId],
+      );
+
+      // Staff sends a reply in the existing topic, switching session from ai -> human.
+      const staffReopen = await post({
+        update_id: 8104,
+        message: {
+          chat: { id: -100850, type: "supergroup" },
+          message_thread_id: tgThreadId,
+          from: { id: 99, is_bot: false },
+          text: "Staff reopened",
+        },
+      });
+      assert.equal(staffReopen.statusCode, 200);
+      sentToChat.length = 0;
+      sentToTopic.length = 0;
+
+      // Redeliver "/human lostNote": must store lostNote AND post it to the support topic.
+      const redeliver = await post({
+        update_id: 8103,
+        message: { chat: { id: 5001, type: "private" }, from: { id: 5001, is_bot: false }, text: "/human lostNote" },
+      });
+      assert.equal(redeliver.statusCode, 200);
+      assert.deepEqual(
+        sentToTopic.map((m) => m.text),
+        ["Customer: lostNote"],
+        "redelivered /human note must be posted to staff topic when handoff did not post a summary",
+      );
+      assert.deepEqual(sentToChat, [{ chatId: 5001, text: "Connecting you to support." }]);
+      const { rows: noteRows } = await scopedPool.query(
+        "SELECT id FROM chat_messages WHERE session_id = $1 AND role = 'user' AND content = 'lostNote'",
+        [tgSessionId],
+      );
+      assert.equal(noteRows.length, 1);
+
+      // Subsequent redelivery must be a no-op.
+      const again = await post({
+        update_id: 8103,
+        message: { chat: { id: 5001, type: "private" }, from: { id: 5001, is_bot: false }, text: "/human lostNote" },
+      });
+      assert.equal(again.statusCode, 200);
+      assert.equal(sentToTopic.length, 1);
+      assert.equal(sentToChat.length, 1);
+    });
+
+    // Re-review defect 3: web session in AI mode, staff sends message, SSE published, completeAgentTelegramUpdate fails,
+    // then /close; redelivery of the old staff reply must NOT replay stale mode=human event.
+    await t.test("re-review defect 3: web staff reply recovery after /close never replays stale mode=human event", async () => {
+      const webSessionId = "33333333-3333-4333-8333-333333333333";
+      const webThreadId = 950;
+      await scopedPool.query(
+        "INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread) VALUES ($1, 'web', 'en', 'ai', $2)",
+        [webSessionId, String(webThreadId)],
+      );
+
+      const events: ChatEvent[] = [];
+      const unsub = subscribe(webSessionId, (e) => events.push(e));
+      try {
+        failNextAgentComplete = true;
+        const first = await post({
+          update_id: 8201,
+          message: {
+            chat: { id: -100850, type: "supergroup" },
+            message_thread_id: webThreadId,
+            from: { id: 99, is_bot: false },
+            text: "Web staff reply",
+          },
+        });
+        assert.equal(first.statusCode, 500);
+
+        const closeRes = await post({
+          update_id: 8202,
+          message: {
+            chat: { id: -100850, type: "supergroup" },
+            message_thread_id: webThreadId,
+            from: { id: 99, is_bot: false },
+            text: "/close",
+          },
+        });
+        assert.equal(closeRes.statusCode, 200);
+
+        const redeliver = await post({
+          update_id: 8201,
+          message: {
+            chat: { id: -100850, type: "supergroup" },
+            message_thread_id: webThreadId,
+            from: { id: 99, is_bot: false },
+            text: "Web staff reply",
+          },
+        });
+        assert.equal(redeliver.statusCode, 200);
+
+        const { rows: [webSess] } = await scopedPool.query<{ mode: string }>(
+          "SELECT mode FROM chat_sessions WHERE id = $1",
+          [webSessionId],
+        );
+        assert.equal(webSess.mode, "ai");
+        const modeEvents = events.filter((e) => e.type === "mode").map((e) => e.mode);
+        assert.deepEqual(modeEvents, ["human", "ai"], "recovery after /close must not replay a stale mode=human event");
+      } finally {
+        unsub();
+      }
+    });
+
+    // Re-review defect 4: multi-part staff message to Telegram customer failing on part 2 must return non-2xx
+    // so Telegram retries, notify staff only once per update, and resume remaining parts on redelivery.
+    await t.test("re-review defect 4: pending staff Telegram delivery returns 500, notifies staff once, and resumes on retry", async () => {
+      const p1 = "p".repeat(3000);
+      const p2 = "q".repeat(2000);
+      const longStaffText = `${p1}\n${p2}`;
+      sentToChat.length = 0;
+      sentToTopic.length = 0;
+      failChatTextTarget = p2;
+      failChatTextRemaining = 2;
+
+      const attempt1 = await post({
+        update_id: 8301,
+        message: {
+          chat: { id: -100850, type: "supergroup" },
+          message_thread_id: tgThreadId,
+          from: { id: 99, is_bot: false },
+          text: longStaffText,
+        },
+      });
+      assert.ok(attempt1.statusCode >= 500, `expected non-2xx while delivery is pending, got ${attempt1.statusCode}`);
+      assert.deepEqual(sentToChat, [{ chatId: 5001, text: p1 }]);
+      assert.equal(
+        sentToTopic.filter((m) => m.text === DEFAULT_TELEGRAM_NOTICES.deliveryFailed).length,
+        1,
+        "staff should be notified on the first delivery failure",
+      );
+
+      // Second attempt fails again: must still return non-2xx, must NOT resend p1, and must NOT notify staff a second time.
+      const attempt2 = await post({
+        update_id: 8301,
+        message: {
+          chat: { id: -100850, type: "supergroup" },
+          message_thread_id: tgThreadId,
+          from: { id: 99, is_bot: false },
+          text: longStaffText,
+        },
+      });
+      assert.ok(attempt2.statusCode >= 500, `expected non-2xx on repeated failure, got ${attempt2.statusCode}`);
+      assert.deepEqual(sentToChat, [{ chatId: 5001, text: p1 }], "retry must skip already-sent part 1");
+      assert.equal(
+        sentToTopic.filter((m) => m.text === DEFAULT_TELEGRAM_NOTICES.deliveryFailed).length,
+        1,
+        "staff failure notice must be sent only once per update",
+      );
+
+      // Third attempt succeeds: sends only p2, marks sent, returns 200.
+      const attempt3 = await post({
+        update_id: 8301,
+        message: {
+          chat: { id: -100850, type: "supergroup" },
+          message_thread_id: tgThreadId,
+          from: { id: 99, is_bot: false },
+          text: longStaffText,
+        },
+      });
+      assert.equal(attempt3.statusCode, 200);
+      assert.deepEqual(sentToChat, [{ chatId: 5001, text: p1 }, { chatId: 5001, text: p2 }]);
+      const { rows: [agentRow] } = await scopedPool.query<{ delivery_status: string; sent_parts: number }>(
+        "SELECT delivery_status, sent_parts FROM chat_telegram_agent_updates WHERE telegram_update_id = 8301",
+      );
+      assert.deepEqual(agentRow, { delivery_status: "sent", sent_parts: 2 });
+
+      // Fourth attempt after sent is a 200 no-op.
+      const attempt4 = await post({
+        update_id: 8301,
+        message: {
+          chat: { id: -100850, type: "supergroup" },
+          message_thread_id: tgThreadId,
+          from: { id: 99, is_bot: false },
+          text: longStaffText,
+        },
+      });
+      assert.equal(attempt4.statusCode, 200);
       assert.equal(sentToChat.length, 2);
     });
   } finally {

@@ -13,7 +13,8 @@ CREATE TABLE chat_telegram_agent_updates (
   delivery_status text NOT NULL DEFAULT 'pending'
     CONSTRAINT chat_telegram_agent_updates_delivery_status_check CHECK (delivery_status IN ('pending', 'sent')),
   sent_parts integer NOT NULL DEFAULT 0
-    CONSTRAINT chat_telegram_agent_updates_sent_parts_check CHECK (sent_parts >= 0)
+    CONSTRAINT chat_telegram_agent_updates_sent_parts_check CHECK (sent_parts >= 0),
+  failure_notified boolean NOT NULL DEFAULT false
 );
 
 CREATE INDEX chat_telegram_agent_updates_message_id_idx ON chat_telegram_agent_updates (message_id);
@@ -38,7 +39,7 @@ CREATE TABLE chat_telegram_customer_updates (
   status text NOT NULL DEFAULT 'processing'
     CONSTRAINT chat_telegram_customer_updates_status_check CHECK (status IN ('processing', 'done')),
   kind text
-    CONSTRAINT chat_telegram_customer_updates_kind_check CHECK (kind IN ('ai', 'forward', 'handoff')),
+    CONSTRAINT chat_telegram_customer_updates_kind_check CHECK (kind IN ('ai', 'forward', 'handoff', 'handoff_done')),
   reply text,
   sent_parts integer NOT NULL DEFAULT 0
     CONSTRAINT chat_telegram_customer_updates_sent_parts_check CHECK (sent_parts >= 0),

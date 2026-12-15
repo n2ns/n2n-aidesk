@@ -12,9 +12,10 @@ import { telegramChannel } from "./channel.js";
 import { telegramChat, validateTelegramBotTextsForRuntime } from "./settings.js";
 import type { ChatLogger, ChatMessage } from "@n2ns/chat-core/types";
 import {
-  addAgentMessage, addCustomerTelegramUserMessage, claimCustomerTelegramUpdate, closeFromTelegram,
-  completeAgentTelegramUpdate, completeCustomerTelegramUpdate, ensureTelegramSession,
-  getCustomerTelegramUpdate, getPendingAgentTelegramUpdate, getSessionByTelegramChat,
+  addAgentMessage, addCustomerTelegramUserMessage, claimAgentTelegramFailureNotice,
+  claimCustomerTelegramUpdate, closeFromTelegram, completeAgentTelegramUpdate,
+  completeCustomerTelegramUpdate, ensureTelegramSession, getCustomerTelegramUpdate,
+  getPendingAgentTelegramUpdate, getSessionByTelegramChat, markCustomerTelegramHandoffDone,
   recordAgentTelegramSentParts, recordCustomerTelegramSentParts, saveCustomerTelegramReply,
   sessionByThread, setCustomerTelegramUpdateKind,
 } from "./store.js";
@@ -203,6 +204,7 @@ async function handleSupportTopic(msg: TelegramMessage, updateId: number, log: C
   // lookup must wait its turn before releasing the next writer.
   const [, snapshot] = await Promise.allSettled([previous, sessionByThread(String(threadId))]);
   const notices: (() => Promise<void>)[] = [];
+  let deliveryError: unknown;
   try {
     if (snapshot.status === "rejected") throw snapshot.reason;
     // If a queued update arrived while the session was in AI mode and an earlier queued reply in this
@@ -222,10 +224,14 @@ async function handleSupportTopic(msg: TelegramMessage, updateId: number, log: C
       notices.push(() => sendToTopic(threadId, session.mode === "human" ? msgNotices.humanNonText : msgNotices.closedNonText));
     } else {
       const saved = await addAgentMessage(session, text, updateId);
+      const isRecovery = saved === null;
       const pending = saved
         ? { id: saved.id, content: text, reopened: saved.reopened, sentParts: 0 }
         : await getPendingAgentTelegramUpdate(session.id, updateId);
       if (pending) {
+        // On recovery, inspect the live DB session mode so a redelivered staff update never replays
+        // a stale mode='human' switch or reopen notice after a later /close.
+        const liveMode = isRecovery ? (await sessionByThread(String(threadId)))?.mode : "human";
         let delivered = false;
         if (session.channel === "telegram" && session.telegram_chat_id !== null && session.telegram_chat_id !== undefined) {
           // Deliver to the customer's Telegram chat inside the topic lock so replies and /close stay strictly ordered.
@@ -241,23 +247,31 @@ async function handleSupportTopic(msg: TelegramMessage, updateId: number, log: C
             delivered = true;
           } catch (err) {
             log.error(err);
-            notices.push(() => sendToTopic(threadId, pending.reopened ? msgNotices.reopenedDeliveryFailed : msgNotices.deliveryFailed));
+            deliveryError = err;
+            if (await claimAgentTelegramFailureNotice(updateId)) {
+              notices.push(() =>
+                sendToTopic(threadId, pending.reopened ? msgNotices.reopenedDeliveryFailed : msgNotices.deliveryFailed)
+                  .catch((noticeErr) => log.error(noticeErr)),
+              );
+            }
           }
           if (delivered) {
             await completeAgentTelegramUpdate(updateId);
-            if (pending.reopened) {
+            if (pending.reopened && liveMode === "human") {
               notices.push(() => sendToTopic(threadId, msgNotices.reopenedTelegram));
             }
           }
         } else {
-          if (pending.reopened) {
+          if (pending.reopened && liveMode === "human") {
             publish(session.id, { type: "mode", mode: "human" });
             watch(session.id);
           }
           publish(session.id, { type: "message", id: pending.id, content: pending.content });
           await completeAgentTelegramUpdate(updateId);
           delivered = true;
-          notices.push(pending.reopened ? () => sendToTopic(threadId, msgNotices.reopenedWeb) : () => agentReplied(session.id));
+          if (liveMode === "human") {
+            notices.push(pending.reopened ? () => sendToTopic(threadId, msgNotices.reopenedWeb) : () => agentReplied(session.id));
+          }
         }
         if (delivered && isAnonymousAdmin && shouldRemindAnon(threadId)) {
           notices.push(() => sendToTopic(threadId, msgNotices.anonymousAdminReminder).catch((err) => log.error(err)));
@@ -269,6 +283,7 @@ async function handleSupportTopic(msg: TelegramMessage, updateId: number, log: C
     if (topicPending.get(threadId) === turn.promise) topicPending.delete(threadId);
   }
   for (const sendNotice of notices) await sendNotice();
+  if (deliveryError) throw deliveryError;
 }
 
 async function handlePrivateCustomer(msg: TelegramMessage, updateId: number, log: ChatLogger) {
@@ -332,14 +347,9 @@ async function handlePrivateCustomer(msg: TelegramMessage, updateId: number, log
       await deliverSavedReply(replyText, sentParts);
     };
 
-    const forwardAndComplete = async (payload: { text: string } | { place: Place }, storedText: string) => {
+    const forwardPayloadToStaff = async (payload: { text: string } | { place: Place }) => {
       const thread = session.handoff_thread;
       if (!thread) throw new Error("Cannot forward message: session has no handoff thread");
-      // Atomically store the user message and bind user_message_id before forwarding so a storage failure
-      // never forwards twice and never leaves an unbound duplicate row on retry.
-      if (userMessageId === null) {
-        userMessageId = await addCustomerTelegramUserMessage(session.id, updateId, storedText);
-      }
       const runtime = chatRuntime();
       if (runtime.channel === telegramChannel) {
         const threadId = Number(thread);
@@ -376,25 +386,44 @@ async function handlePrivateCustomer(msg: TelegramMessage, updateId: number, log
         sentParts = 1;
         await recordCustomerTelegramSentParts(updateId, sentParts);
       }
+    };
+
+    const forwardAndComplete = async (payload: { text: string } | { place: Place }, storedText: string) => {
+      if (!session.handoff_thread) throw new Error("Cannot forward message: session has no handoff thread");
+      // Atomically store the user message and bind user_message_id before forwarding so a storage failure
+      // never forwards twice and never leaves an unbound duplicate row on retry.
+      if (userMessageId === null) {
+        userMessageId = await addCustomerTelegramUserMessage(session.id, updateId, storedText);
+      }
+      await forwardPayloadToStaff(payload);
       await completeCustomerTelegramUpdate(updateId);
     };
 
     const runHandoffCommand = async () => {
+      if (humanNote && userMessageId === null) {
+        userMessageId = await addCustomerTelegramUserMessage(session.id, updateId, humanNote.slice(0, MAX_CHARS));
+      }
+      let transitioned = false;
       let handoffFailed = false;
       try {
-        if (humanNote && userMessageId === null) {
-          userMessageId = await addCustomerTelegramUserMessage(session.id, updateId, humanNote.slice(0, MAX_CHARS));
-        }
-        // If session is already in human mode (for example, handoff() succeeded on a prior attempt before
-        // saving the reply failed), do not re-run handoff() or forward the note a second time.
-        if (session.mode !== "human") {
-          await handoff(session.id);
-        }
+        transitioned = await handoff(session.id);
       } catch (err) {
         log.error(err);
         handoffFailed = true;
       }
-      await sendReplyAndComplete(handoffFailed ? botTexts.unavailable[language] : turnPlugin.text.connecting[language]);
+      if (handoffFailed) {
+        await sendReplyAndComplete(botTexts.unavailable[language]);
+        return;
+      }
+      // If another path (such as a staff reply in an existing topic) already switched the session to human
+      // before this update ran handoff(), handoff() returned false without posting a summary containing humanNote.
+      // Forward humanNote explicitly with sent_parts tracking so it is never lost.
+      if (!transitioned && humanNote) {
+        await forwardPayloadToStaff({ text: humanNote });
+      }
+      await markCustomerTelegramHandoffDone(updateId);
+      sentParts = 0;
+      await sendReplyAndComplete(turnPlugin.text.connecting[language]);
     };
 
     // Recovery path when a previous attempt already chose a processing kind but failed before
@@ -402,6 +431,11 @@ async function handlePrivateCustomer(msg: TelegramMessage, updateId: number, log
     // of whether session.mode has since changed.
     if (record.kind === "ai") {
       await sendReplyAndComplete(botTexts.unavailable[language]);
+      return;
+    }
+    if (record.kind === "handoff_done") {
+      // Handoff and note delivery already completed for this update: never re-run handoff() or reopen a closed session.
+      await sendReplyAndComplete(turnPlugin.text.connecting[language]);
       return;
     }
     if (record.kind === "handoff") {

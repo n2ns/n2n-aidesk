@@ -73,7 +73,7 @@ export async function getSessionByTelegramChat(telegramChatId: number): Promise<
 }
 
 export type CustomerTelegramUpdateStatus = "processing" | "done";
-export type CustomerTelegramUpdateKind = "ai" | "forward" | "handoff";
+export type CustomerTelegramUpdateKind = "ai" | "forward" | "handoff" | "handoff_done";
 
 export type CustomerTelegramUpdate = {
   telegram_update_id: number;
@@ -139,6 +139,16 @@ export async function setCustomerTelegramUpdateKind(updateId: number, kind: Cust
      SET kind = $2
      WHERE telegram_update_id = $1 AND kind IS NULL`,
     [updateId, kind],
+  );
+}
+
+export async function markCustomerTelegramHandoffDone(updateId: number) {
+  await chatRuntime().db.query(
+    `UPDATE chat_telegram_customer_updates
+     SET kind = 'handoff_done',
+         sent_parts = 0
+     WHERE telegram_update_id = $1 AND kind = 'handoff'`,
+    [updateId],
   );
 }
 
@@ -330,6 +340,16 @@ export async function recordAgentTelegramSentParts(updateId: number, sentParts: 
      WHERE telegram_update_id = $1 AND delivery_status = 'pending'`,
     [updateId, sentParts],
   );
+}
+
+export async function claimAgentTelegramFailureNotice(updateId: number): Promise<boolean> {
+  const { rowCount } = await chatRuntime().db.query(
+    `UPDATE chat_telegram_agent_updates
+     SET failure_notified = true
+     WHERE telegram_update_id = $1 AND delivery_status = 'pending' AND failure_notified = false`,
+    [updateId],
+  );
+  return rowCount === 1;
 }
 
 export async function completeAgentTelegramUpdate(updateId: number) {

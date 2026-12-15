@@ -24,7 +24,7 @@ Compiled output is emitted to `dist/` (`.js` and `.d.ts`). Host application depe
 
 ## Database Migrations
 
-Apply `@n2ns/chat-core` migrations first, then apply [`migrations/0001_telegram.sql`](./migrations/0001_telegram.sql) on a fresh database (creates `chat_telegram_customers`, `chat_telegram_agent_updates` with `reopened`, `delivery_status`, and `sent_parts`, `chat_telegram_closes`, `chat_telegram_rejections`, and `chat_telegram_customer_updates` with `status`, `kind`, `reply`, `sent_parts`, and `user_message_id`).
+Apply `@n2ns/chat-core` migrations first, then apply [`migrations/0001_telegram.sql`](./migrations/0001_telegram.sql) on a fresh database (creates `chat_telegram_customers`, `chat_telegram_agent_updates` with `reopened`, `delivery_status`, `sent_parts`, and `failure_notified`, `chat_telegram_closes`, `chat_telegram_rejections`, and `chat_telegram_customer_updates` with `status`, `kind`, `reply`, `sent_parts`, and `user_message_id`).
 
 ## Deployment Requirements
 
@@ -50,7 +50,7 @@ Apply `@n2ns/chat-core` migrations first, then apply [`migrations/0001_telegram.
 
 ### Private Customer Updates
 
-Inbound private customer updates are tracked in `chat_telegram_customer_updates` with `status` (`processing` or `done`), `kind` (`ai`, `forward`, `handoff`, or `NULL`), `reply`, `sent_parts`, and `user_message_id`:
+Inbound private customer updates are tracked in `chat_telegram_customer_updates` with `status` (`processing` or `done`), `kind` (`ai`, `forward`, `handoff`, `handoff_done`, or `NULL`), `reply`, `sent_parts`, and `user_message_id`:
 
 - Malformed webhook update bodies (missing or non-integer `update_id`, invalid `message` or `message.chat.id`, invalid field types, out-of-range coordinates outside lat `-90..90` / lon `-180..180`, negative or non-finite accuracy, or NUL `U+0000` characters in `message.text`) are logged as warnings and acknowledged with HTTP 200 without touching the database or sending replies so Telegram does not redeliver them.
 - On first receipt, the update is recorded with `status = 'processing'`, `kind = NULL`, and `sent_parts = 0`. Once first-time admission passes rate limiting and selects a processing path, `kind` is persisted as `'ai'`, `'forward'`, or `'handoff'`.
@@ -61,7 +61,8 @@ Inbound private customer updates are tracked in `chat_telegram_customer_updates`
   - `status = 'processing'` with non-null `reply`: resumes sending from `sent_parts` and marks the row `'done'` without re-running the model, applying rate limits, resending earlier chunks, or writing duplicate messages, regardless of the session's current mode (including if the session has switched to human mode). Note that a redelivered reply may arrive late and its content may already be stale.
   - `status = 'processing'` with null `reply`: skips rate limiting when `kind` is already set and routes by the persisted `kind` rather than the session's current mode:
     - `kind = 'ai'` (for example, the model finished but saving `reply` failed): does not infer a reply from other turns and does not re-run the model; saves and sends `botTexts.unavailable` and marks `'done'`.
-    - `kind = 'handoff'` (AI-mode `/human` command failed before saving its reply): reuses any bound `user_message_id`, runs `handoff()` only if the session is not already in human mode (never falling back to a duplicate human-mode forward of the note), saves and sends the connecting or unavailable reply, and marks `'done'`.
+    - `kind = 'handoff'` (AI-mode `/human` command had not yet completed handoff/note delivery): atomically stores and binds any note if `user_message_id` is still null, runs `handoff()`, forwards the note with `sent_parts` tracking if `handoff()` did not post a summary because another path already switched the session to human mode, transitions `kind` to `'handoff_done'`, then saves and sends the connecting reply and marks `'done'`.
+    - `kind = 'handoff_done'` (handoff and note delivery already completed for this update, but saving the connecting reply failed): never re-runs `handoff()` and never reopens a session that was closed after the handoff; saves and sends the connecting reply and marks `'done'`.
     - `kind = 'forward'` (human-mode storage or forwarding failed): atomically stores and binds the user message if `user_message_id` is still null, resumes forwarding remaining parts from `sent_parts`, then marks `'done'`; storage or forwarding failures propagate as HTTP 500 so Telegram retries.
     - `kind IS NULL` (failed before deciding a path): treated as a first-time delivery.
 - **At-least-once delivery (not exactly-once)**: This adapter does **not** guarantee exactly-once delivery. At-least-once recovery relies on Telegram redelivering failed webhook requests and does not guarantee that the original AI answer will always be delivered (for example, if saving `reply` fails, redelivery falls back to `botTexts.unavailable`). For an ordinary outbound `sendToChat()` or `sendToTopic()` failure on a later chunk, redelivery skips already-recorded chunks without re-running the model or writing duplicate rows. However, if the process crashes or a database write fails right after an external Telegram send succeeds (before `sent_parts` or `status = 'done'` is persisted), redelivery is at-least-once: the customer or support group may receive a duplicate chunk.
@@ -69,11 +70,11 @@ Inbound private customer updates are tracked in `chat_telegram_customer_updates`
 
 ### Support Group Staff Replies
 
-In support forum topics, `addAgentMessage()` atomically inserts the agent message into `chat_messages` and records `telegram_update_id`, `reopened`, `delivery_status = 'pending'`, and `sent_parts = 0` in `chat_telegram_agent_updates` before delivering the reply to the customer. As each chunk is sent to a Telegram customer, `sent_parts` is updated, and once delivery succeeds (to Telegram or via SSE for web sessions) `delivery_status` is updated to `'sent'`.
+In support forum topics, `addAgentMessage()` atomically inserts the agent message into `chat_messages` and records `telegram_update_id`, `reopened`, `delivery_status = 'pending'`, `sent_parts = 0`, and `failure_notified = false` in `chat_telegram_agent_updates` before delivering the reply to the customer. As each chunk is sent to a Telegram customer, `sent_parts` is updated, and once delivery succeeds (to Telegram or via SSE for web sessions) `delivery_status` is updated to `'sent'`.
 
-- If outbound Telegram delivery fails on an attempt, the webhook posts a failure notice in the support topic so staff are informed and leaves `delivery_status = 'pending'`.
-- If the process crashes after `addAgentMessage()` commits (or an earlier delivery did not finish) and Telegram redelivers the same staff `update_id`, `chat_telegram_agent_updates` prevents duplicate `chat_messages` inserts and duplicate reopens while resuming delivery from `sent_parts` until `delivery_status` reaches `'sent'`.
-- Once `delivery_status = 'sent'`, any further redelivery of the same staff `update_id` is an idempotent no-op and never sends the reply twice.
+- If outbound Telegram delivery fails on an attempt, the webhook claims `failure_notified` once per update to post a failure notice in the support topic, leaves `delivery_status = 'pending'`, and returns HTTP 500 (non-2xx) so Telegram redelivers the update and resumes remaining chunks from `sent_parts`. Repeated failures for the same `update_id` keep returning HTTP 500 without posting duplicate failure notices to staff.
+- If the process crashes after `addAgentMessage()` commits (or an earlier delivery did not finish) and Telegram redelivers the same staff `update_id`, `chat_telegram_agent_updates` prevents duplicate `chat_messages` inserts and duplicate reopens while resuming delivery from `sent_parts` until `delivery_status` reaches `'sent'`. On recovery, the webhook inspects the live database session mode and never replays a stale `mode = 'human'` SSE switch or reopen notice after a later `/close` (republishing the message event itself is safe because clients deduplicate by message ID).
+- Once `delivery_status = 'sent'`, any further redelivery of the same staff `update_id` returns HTTP 200 as an idempotent no-op and never sends the reply twice.
 
 ## Exports
 
