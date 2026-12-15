@@ -72,14 +72,99 @@ export async function getSessionByTelegramChat(telegramChatId: number): Promise<
   return parseTelegramSession(rows[0]);
 }
 
-// Claims an inbound customer Telegram update_id once so webhook retries do not double-process a message.
-export async function claimCustomerTelegramUpdate(sessionId: string, updateId: number) {
-  const { rowCount } = await chatRuntime().db.query(
-    `INSERT INTO chat_telegram_customer_updates (telegram_update_id, session_id) VALUES ($1, $2)
-     ON CONFLICT (telegram_update_id) DO NOTHING`,
+export type CustomerTelegramUpdateStatus = "processing" | "done";
+export type CustomerTelegramUpdateKind = "ai" | "forward";
+
+export type CustomerTelegramUpdate = {
+  telegram_update_id: number;
+  session_id: string;
+  status: CustomerTelegramUpdateStatus;
+  kind: CustomerTelegramUpdateKind | null;
+  reply: string | null;
+  user_message_id: number | null;
+};
+
+type RawCustomerTelegramUpdate = {
+  telegram_update_id: string | number;
+  session_id: string;
+  status: CustomerTelegramUpdateStatus;
+  kind: CustomerTelegramUpdateKind | null;
+  reply: string | null;
+  user_message_id: string | number | null;
+};
+
+function parseCustomerTelegramUpdate(row: RawCustomerTelegramUpdate | undefined): CustomerTelegramUpdate | undefined {
+  if (!row) return undefined;
+  return {
+    telegram_update_id: Number(row.telegram_update_id),
+    session_id: row.session_id,
+    status: row.status,
+    kind: row.kind ?? null,
+    reply: row.reply,
+    user_message_id: row.user_message_id === null || row.user_message_id === undefined ? null : Number(row.user_message_id),
+  };
+}
+
+export async function getCustomerTelegramUpdate(updateId: number): Promise<CustomerTelegramUpdate | undefined> {
+  const { rows } = await chatRuntime().db.query<RawCustomerTelegramUpdate>(
+    `SELECT telegram_update_id, session_id, status, kind, reply, user_message_id
+     FROM chat_telegram_customer_updates
+     WHERE telegram_update_id = $1`,
+    [updateId],
+  );
+  return parseCustomerTelegramUpdate(rows[0]);
+}
+
+// Records an inbound customer Telegram update_id as "processing" on first sight, or returns the existing state on retry.
+export async function claimCustomerTelegramUpdate(sessionId: string, updateId: number): Promise<CustomerTelegramUpdate> {
+  const { rows } = await chatRuntime().db.query<RawCustomerTelegramUpdate>(
+    `INSERT INTO chat_telegram_customer_updates (telegram_update_id, session_id, status)
+     VALUES ($1, $2, 'processing')
+     ON CONFLICT (telegram_update_id) DO NOTHING
+     RETURNING telegram_update_id, session_id, status, kind, reply, user_message_id`,
     [updateId, sessionId],
   );
-  return rowCount === 1;
+  if (rows[0]) return parseCustomerTelegramUpdate(rows[0])!;
+  const existing = await getCustomerTelegramUpdate(updateId);
+  if (!existing) throw new Error(`Customer Telegram update ${updateId} not found after insert conflict`);
+  return existing;
+}
+
+export async function setCustomerTelegramUpdateKind(updateId: number, kind: CustomerTelegramUpdateKind) {
+  await chatRuntime().db.query(
+    `UPDATE chat_telegram_customer_updates
+     SET kind = $2
+     WHERE telegram_update_id = $1 AND kind IS NULL`,
+    [updateId, kind],
+  );
+}
+
+export async function saveCustomerTelegramReply(updateId: number, reply: string, userMessageId?: number | null) {
+  await chatRuntime().db.query(
+    `UPDATE chat_telegram_customer_updates
+     SET reply = $2,
+         user_message_id = COALESCE(user_message_id, $3)
+     WHERE telegram_update_id = $1 AND status = 'processing'`,
+    [updateId, reply, userMessageId ?? null],
+  );
+}
+
+export async function recordCustomerTelegramUserMessage(updateId: number, userMessageId: number) {
+  await chatRuntime().db.query(
+    `UPDATE chat_telegram_customer_updates
+     SET user_message_id = $2
+     WHERE telegram_update_id = $1 AND user_message_id IS NULL`,
+    [updateId, userMessageId],
+  );
+}
+
+export async function completeCustomerTelegramUpdate(updateId: number) {
+  await chatRuntime().db.query(
+    `UPDATE chat_telegram_customer_updates
+     SET status = 'done'
+     WHERE telegram_update_id = $1`,
+    [updateId],
+  );
 }
 
 export async function sessionByThread(thread: string) {

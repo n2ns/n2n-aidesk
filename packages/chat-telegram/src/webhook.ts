@@ -7,11 +7,13 @@ import { admitChatRequest } from "@n2ns/chat-core/rate-limit";
 import { chatRuntime } from "@n2ns/chat-core/runtime";
 import { addMessage, lastCompletedReply, listRecentMessages, type Place } from "@n2ns/chat-core/store";
 import { runAiTurn } from "@n2ns/chat-core/turn";
-import { telegramChat } from "./settings.js";
+import { telegramChat, validateTelegramBotTextsForRuntime } from "./settings.js";
 import type { ChatLogger, ChatMessage } from "@n2ns/chat-core/types";
 import {
-  addAgentMessage, claimCustomerTelegramUpdate, closeFromTelegram, ensureTelegramSession,
-  getSessionByTelegramChat, sessionByThread,
+  addAgentMessage, claimCustomerTelegramUpdate, closeFromTelegram, completeCustomerTelegramUpdate,
+  ensureTelegramSession, getCustomerTelegramUpdate, getSessionByTelegramChat,
+  recordCustomerTelegramUserMessage, saveCustomerTelegramReply, sessionByThread,
+  setCustomerTelegramUpdateKind,
 } from "./store.js";
 
 type TelegramLocation = {
@@ -176,16 +178,19 @@ async function handlePrivateCustomer(msg: TelegramMessage, updateId: number, log
   privatePending.set(chatId, turn.promise);
   try {
     if (previous) await previous.catch(() => {});
+    const existingUpdate = await getCustomerTelegramUpdate(updateId);
+    if (existingUpdate?.status === "done") return;
+    if (existingUpdate && existingUpdate.reply !== null) {
+      await sendToChat(chatId, existingUpdate.reply);
+      await completeCustomerTelegramUpdate(updateId);
+      return;
+    }
+
     const { turn: turnPlugin } = chatRuntime();
     const { botTexts } = telegramChat();
     const rawText = msg.text?.trim();
     const place = parseTelegramLocation(msg.location, msg.date);
     const existing = await getSessionByTelegramChat(chatId);
-    // Deduplicate retries before mutating session locale so an older redelivered update cannot roll back language.
-    if (existing) {
-      const claimed = await claimCustomerTelegramUpdate(existing.id, updateId);
-      if (!claimed) return;
-    }
 
     const startMatch = rawText?.match(/^\/start(?:@\w+)?(?:\s|$)/i);
     const humanMatch = rawText?.match(/^\/(human|agent|staff)(?:@\w+)?(?:\s+([\s\S]+))?$/i);
@@ -202,13 +207,50 @@ async function handlePrivateCustomer(msg: TelegramMessage, updateId: number, log
     }
     const session = await ensureTelegramSession(chatId, language);
 
-    if (!existing) {
-      const claimed = await claimCustomerTelegramUpdate(session.id, updateId);
-      if (!claimed) return;
+    const record = existingUpdate ?? await claimCustomerTelegramUpdate(session.id, updateId);
+    if (record.status === "done") return;
+    if (record.reply !== null) {
+      await sendToChat(chatId, record.reply);
+      await completeCustomerTelegramUpdate(updateId);
+      return;
+    }
+    let userMessageId = record.user_message_id;
+
+    const sendReplyAndComplete = async (replyText: string) => {
+      await saveCustomerTelegramReply(updateId, replyText, userMessageId);
+      await sendToChat(chatId, replyText);
+      await completeCustomerTelegramUpdate(updateId);
+    };
+
+    const forwardAndComplete = async (payload: { text: string } | { place: Place }, storedText: string) => {
+      if (userMessageId === null) {
+        await forwardToAgent(session.handoff_thread, payload);
+        userMessageId = await addMessage(session.id, "user", storedText);
+        await recordCustomerTelegramUserMessage(updateId, userMessageId);
+      }
+      await completeCustomerTelegramUpdate(updateId);
+    };
+
+    // Recovery path when a previous attempt already chose a processing kind but failed before
+    // saving a reply or finishing: bypass rate limits and follow the persisted kind regardless
+    // of whether session.mode has since changed.
+    if (record.kind === "ai") {
+      await sendReplyAndComplete(botTexts.unavailable[language]);
+      return;
+    }
+    if (record.kind === "forward") {
+      if (humanMatch && humanNote) {
+        await forwardAndComplete({ text: humanNote }, humanNote.slice(0, MAX_CHARS));
+        return;
+      }
+      const content = place ? botTexts.myLocation[language] : rawText!.slice(0, MAX_CHARS);
+      const stored = turnPlugin.formatStored(place ? content : rawText!, place, language);
+      await forwardAndComplete(place ? { place } : { text: rawText! }, stored);
+      return;
     }
 
     if (startMatch) {
-      await sendToChat(chatId, session.mode === "human" ? botTexts.humanActive[language] : botTexts.welcome[language]);
+      await sendReplyAndComplete(session.mode === "human" ? botTexts.humanActive[language] : botTexts.welcome[language]);
       return;
     }
 
@@ -226,44 +268,45 @@ async function handlePrivateCustomer(msg: TelegramMessage, updateId: number, log
             (warning) => log.warn(warning),
           );
           if (limited) {
-            await sendToChat(chatId, limitMessage(limited));
+            await sendReplyAndComplete(limitMessage(limited));
             return;
           }
-          try {
-            await forwardToAgent(session.handoff_thread, { text: humanNote });
-            await addMessage(session.id, "user", humanNote.slice(0, MAX_CHARS));
-          } catch (err) {
-            log.error(err);
-            await sendToChat(chatId, botTexts.unavailable[language]);
-          }
+          await setCustomerTelegramUpdateKind(updateId, "forward");
+          await forwardAndComplete({ text: humanNote }, humanNote.slice(0, MAX_CHARS));
           return;
         }
-        await sendToChat(chatId, botTexts.humanActive[language]);
+        await sendReplyAndComplete(botTexts.humanActive[language]);
         return;
       }
-      const limited = await admitChatRequest(
-        { ip: `tg:${chatId}`, session: session.id, action: "handoff", countDaily: false },
-        settings,
-        turnPlugin.rateLimit,
-        (warning) => log.warn(warning),
-      );
-      if (limited) {
-        await sendToChat(chatId, limitMessage(limited));
-        return;
+      if (userMessageId === null) {
+        const limited = await admitChatRequest(
+          { ip: `tg:${chatId}`, session: session.id, action: "handoff", countDaily: false },
+          settings,
+          turnPlugin.rateLimit,
+          (warning) => log.warn(warning),
+        );
+        if (limited) {
+          await sendReplyAndComplete(limitMessage(limited));
+          return;
+        }
       }
+      let handoffFailed = false;
       try {
-        if (humanNote) await addMessage(session.id, "user", humanNote.slice(0, MAX_CHARS));
+        if (humanNote && userMessageId === null) {
+          userMessageId = await addMessage(session.id, "user", humanNote.slice(0, MAX_CHARS));
+          await recordCustomerTelegramUserMessage(updateId, userMessageId);
+        }
         await handoff(session.id);
-        await sendToChat(chatId, turnPlugin.text.connecting[language]);
       } catch (err) {
         log.error(err);
-        await sendToChat(chatId, botTexts.unavailable[language]);
+        handoffFailed = true;
       }
+      await sendReplyAndComplete(handoffFailed ? botTexts.unavailable[language] : turnPlugin.text.connecting[language]);
       return;
     }
 
     if (!rawText && !place) {
-      await sendToChat(chatId, botTexts.unsupported[language]);
+      await sendReplyAndComplete(botTexts.unsupported[language]);
       return;
     }
 
@@ -274,7 +317,7 @@ async function handlePrivateCustomer(msg: TelegramMessage, updateId: number, log
       (warning) => log.warn(warning),
     );
     if (limited) {
-      await sendToChat(chatId, limitMessage(limited));
+      await sendReplyAndComplete(limitMessage(limited));
       return;
     }
 
@@ -282,15 +325,12 @@ async function handlePrivateCustomer(msg: TelegramMessage, updateId: number, log
     const stored = turnPlugin.formatStored(place ? content : rawText!, place, language);
 
     if (session.mode === "human") {
-      try {
-        await forwardToAgent(session.handoff_thread, place ? { place } : { text: rawText! });
-        await addMessage(session.id, "user", stored);
-      } catch (err) {
-        log.error(err);
-        await sendToChat(chatId, botTexts.unavailable[language]);
-      }
+      await setCustomerTelegramUpdateKind(updateId, "forward");
+      await forwardAndComplete(place ? { place } : { text: rawText! }, stored);
       return;
     }
+
+    await setCustomerTelegramUpdateKind(updateId, "ai");
 
     const recent = place ? [] : await listRecentMessages(session.id, MAX_HISTORY);
     const messages: ChatMessage[] = [
@@ -313,12 +353,15 @@ async function handlePrivateCustomer(msg: TelegramMessage, updateId: number, log
       signal: AbortSignal.timeout(45_000),
       log,
     });
-    if (result.kind === "forwarded") return;
-    if (result.kind === "error" || !result.text.trim()) {
-      await sendToChat(chatId, botTexts.unavailable[language]);
+    if (result.kind === "forwarded") {
+      await completeCustomerTelegramUpdate(updateId);
       return;
     }
-    await sendToChat(chatId, result.text);
+    if (result.kind === "error" || !result.text.trim()) {
+      await sendReplyAndComplete(botTexts.unavailable[language]);
+      return;
+    }
+    await sendReplyAndComplete(result.text);
   } finally {
     turn.resolve();
     if (privatePending.get(chatId) === turn.promise) privatePending.delete(chatId);
@@ -329,6 +372,10 @@ async function handlePrivateCustomer(msg: TelegramMessage, updateId: number, log
 // 1) private customer messages to the bot (same AI rules as website chat, plus location sharing and /human), and
 // 2) support staff replies and /close in forum topics of the support supergroup.
 export async function telegramWebhook(app: FastifyInstance) {
+  app.addHook("onReady", async () => {
+    validateTelegramBotTextsForRuntime();
+  });
+
   app.post<{ Body: Update }>("/telegram/webhook", async (request, reply) => {
     if (!isSecret(request.headers["x-telegram-bot-api-secret-token"])) return reply.code(401).send();
 

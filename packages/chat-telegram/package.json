@@ -9,7 +9,7 @@
   },
   "files": [
     "dist",
-    "schema",
+    "migrations",
     "README.md"
   ],
   "exports": {
@@ -33,7 +33,7 @@
       "types": "./dist/webhook.d.ts",
       "import": "./dist/webhook.js"
     },
-    "./schema/telegram.sql": "./schema/telegram.sql"
+    "./migrations/0001_telegram.sql": "./migrations/0001_telegram.sql"
   },
   "scripts": {
     "build": "tsc",

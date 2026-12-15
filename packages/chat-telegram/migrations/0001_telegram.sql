@@ -1,5 +1,5 @@
--- Standalone schema for the Telegram chat channel adapter.
--- Apply after @n2ns/chat-core schema/core.sql.
+-- Schema migration for @n2ns/chat-telegram.
+-- Apply after @n2ns/chat-core migrations on a fresh database.
 
 CREATE TABLE chat_telegram_customers (
   session_id uuid PRIMARY KEY REFERENCES chat_sessions (id) ON DELETE CASCADE,
@@ -30,7 +30,17 @@ CREATE INDEX chat_telegram_rejections_session_idx ON chat_telegram_rejections (s
 CREATE TABLE chat_telegram_customer_updates (
   telegram_update_id bigint PRIMARY KEY,
   session_id uuid NOT NULL REFERENCES chat_sessions (id) ON DELETE CASCADE,
+  status text NOT NULL DEFAULT 'processing'
+    CONSTRAINT chat_telegram_customer_updates_status_check CHECK (status IN ('processing', 'done')),
+  kind text
+    CONSTRAINT chat_telegram_customer_updates_kind_check CHECK (kind IN ('ai', 'forward')),
+  reply text,
+  user_message_id bigint REFERENCES chat_messages (id) ON DELETE SET NULL,
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
 CREATE INDEX chat_telegram_customer_updates_session_idx ON chat_telegram_customer_updates (session_id);
+
+CREATE INDEX chat_telegram_customer_updates_user_message_idx
+  ON chat_telegram_customer_updates (user_message_id)
+  WHERE user_message_id IS NOT NULL;

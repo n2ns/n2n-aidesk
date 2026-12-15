@@ -9,7 +9,7 @@ Site-agnostic AI customer support chat building blocks split into three standalo
 | Package | Path | Purpose | Dependencies |
 | --- | --- | --- | --- |
 | `@n2ns/chat-core` | [`packages/chat-core`](./packages/chat-core) | Session and message storage, OpenAI-compatible LLM client, single-turn AI orchestration, human handoff orchestration, web presence and idle handback, Redis rate limiting, contact extraction, Fastify HTTP/SSE routes, and `schema/core.sql` | Peer: `fastify` (`^5.0.0`), `pg` (`^8.0.0`) |
-| `@n2ns/chat-telegram` | [`packages/chat-telegram`](./packages/chat-telegram) | Telegram Bot API client, support supergroup forum-topic handoff channel (`HandoffChannel`), Telegram mapping and idempotency store, Fastify webhook route (both support group and private customer bot), and `schema/telegram.sql` | `@n2ns/chat-core` (`file:../chat-core`); Peer: `fastify` (`^5.0.0`), `pg` (`^8.0.0`) |
+| `@n2ns/chat-telegram` | [`packages/chat-telegram`](./packages/chat-telegram) | Telegram Bot API client, support supergroup forum-topic handoff channel (`HandoffChannel`), Telegram mapping and idempotency store, Fastify webhook route (both support group and private customer bot), and `migrations/0001_telegram.sql` | `@n2ns/chat-core` (`file:../chat-core`); Peer: `fastify` (`^5.0.0`), `pg` (`^8.0.0`) |
 | `@n2ns/chat-widget` | [`packages/chat-widget`](./packages/chat-widget) | Framework-agnostic React chat widget (`ChatWidget`) and overridable CSS variables (`styles.css`) targeting `@n2ns/chat-core` routes | Peer: `react` (`^19.0.0`), `react-dom` (`^19.0.0`) |
 
 Each package manages its own `package.json`, `package-lock.json`, `tsconfig.json`, `npm run build`, and `npm test` (no workspace manager is used; `@n2ns/chat-telegram` references `@n2ns/chat-core` via `file:../chat-core`).
@@ -24,7 +24,7 @@ Each package manages its own `package.json`, `package-lock.json`, `tsconfig.json
 
 1. **Initialize PostgreSQL schema**:
    - Run `packages/chat-core/schema/core.sql` first (`chat_sessions`, `chat_messages`).
-   - If using Telegram, run `packages/chat-telegram/schema/telegram.sql` next (`chat_telegram_customers`, `chat_telegram_agent_updates`, `chat_telegram_closes`, `chat_telegram_rejections`, `chat_telegram_customer_updates`).
+   - If using Telegram, run `packages/chat-telegram/migrations/0001_telegram.sql` next (`chat_telegram_customers`, `chat_telegram_agent_updates`, `chat_telegram_closes`, `chat_telegram_rejections`, `chat_telegram_customer_updates`).
 2. **Register the core runtime once at startup**:
    - Call `setChatRuntime({ db, redis, llm, turn, handoff, channel })` from `@n2ns/chat-core/runtime` with:
      - `db` (`ChatDb`): PostgreSQL pool/client implementing `query(text, values)`.

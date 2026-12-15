@@ -2,17 +2,29 @@
 // The token and the group id are passed in; nothing here reads the application's configuration.
 
 const MAX_TEXT = 4096; // Telegram's limit per message
+const MAX_TIMEOUT_MS = 2_147_483_647;
+export const DEFAULT_TELEGRAM_TIMEOUT_MS = 10_000;
 
-export type TelegramBotOptions = { token: string; chatId: string | number };
+export type TelegramBotOptions = {
+  token: string;
+  chatId: string | number;
+  timeoutMs?: number;
+};
 
-export function createTelegramBot({ token, chatId }: TelegramBotOptions) {
-  // Calls a Bot API method; throws on any error reported by Telegram.
+export function createTelegramBot({ token, chatId, timeoutMs = DEFAULT_TELEGRAM_TIMEOUT_MS }: TelegramBotOptions) {
+  if (!Number.isInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > MAX_TIMEOUT_MS) {
+    throw new RangeError(`Telegram bot timeoutMs must be a positive integer <= ${MAX_TIMEOUT_MS}`);
+  }
+
+  // Calls a Bot API method with a per-request timeout; throws on any error reported by Telegram.
   async function call<T>(method: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const requestSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
     const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(params),
-      signal,
+      signal: requestSignal,
     });
     const body = (await res.json()) as { ok: boolean; result?: T; description?: string };
     if (!body.ok) throw new Error(`Telegram ${method} failed: ${body.description ?? res.status}`);

@@ -1,13 +1,23 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import Fastify from "fastify";
+import pg from "pg";
 import { setChatRuntime } from "@n2ns/chat-core/runtime";
-import type { ChatRuntime } from "@n2ns/chat-core/types";
-import { createTelegramBot } from "../dist/bot.js";
+import type { ChatRuntime, CoreChatSettings, HandoffPlugin, LlmClient, TurnPlugin } from "@n2ns/chat-core/types";
+import { createTelegramBot, DEFAULT_TELEGRAM_TIMEOUT_MS } from "../dist/bot.js";
 import { telegramChannel } from "../dist/channel.js";
 import { DEFAULT_TELEGRAM_NOTICES, setTelegramChat, telegramChat, type TelegramBotTexts } from "../dist/settings.js";
 import { purgeTelegramUpdates } from "../dist/store.js";
 import { resetWebhookReminders, telegramWebhook } from "../dist/webhook.js";
+
+const BASE_BOT_TEXTS: TelegramBotTexts = {
+  welcome: { en: "Welcome!", fr: "Welcome (fr)!" },
+  unsupported: { en: "Text or location only.", fr: "Text or location only (fr)." },
+  unavailable: { en: "Temporarily unavailable.", fr: "Temporarily unavailable (fr)." },
+  humanActive: { en: "Connected to staff.", fr: "Connected to an adviser (fr)." },
+  myLocation: { en: "My location", fr: "My location (fr)" },
+};
 
 test("createTelegramBot splits long messages and omits rough location accuracy", async (t) => {
   const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
@@ -31,6 +41,116 @@ test("createTelegramBot splits long messages and omits rough location accuracy",
   await bot.sendLocationToTopic(77, 48.8566, 2.3522, 2000);
   assert.equal(calls[3].body.horizontal_accuracy, 50);
   assert.equal("horizontal_accuracy" in calls[4].body, false);
+});
+
+test("createTelegramBot enforces call timeout and validates timeoutMs", async (t) => {
+  assert.equal(DEFAULT_TELEGRAM_TIMEOUT_MS, 10_000);
+  assert.throws(() => createTelegramBot({ token: "t", chatId: "-1", timeoutMs: 0 }), RangeError);
+  assert.throws(() => createTelegramBot({ token: "t", chatId: "-1", timeoutMs: -5 }), RangeError);
+  assert.throws(() => createTelegramBot({ token: "t", chatId: "-1", timeoutMs: 1.5 }), RangeError);
+  assert.throws(() => createTelegramBot({ token: "t", chatId: "-1", timeoutMs: 2_147_483_648 }), RangeError);
+  assert.throws(() => createTelegramBot({ token: "t", chatId: "-1", timeoutMs: Number.NaN }), RangeError);
+  assert.ok(createTelegramBot({ token: "t", chatId: "-1", timeoutMs: 2_147_483_647 }));
+
+  t.mock.method(globalThis, "fetch", async (_url: string | URL | Request, init?: RequestInit) => {
+    return await new Promise<Response>((_resolve, reject) => {
+      const signal = init?.signal;
+      if (signal?.aborted) {
+        reject(signal.reason);
+        return;
+      }
+      signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+  });
+
+  const fastBot = createTelegramBot({ token: "test-token", chatId: "-100123456", timeoutMs: 30 });
+  await assert.rejects(() => fastBot.sendToChat(123, "Hello"), (err: unknown) => {
+    assert.ok(err instanceof Error);
+    assert.equal(err.name, "TimeoutError");
+    return true;
+  });
+
+  const slowBot = createTelegramBot({ token: "test-token", chatId: "-100123456", timeoutMs: 5_000 });
+  const caller = new AbortController();
+  setTimeout(() => caller.abort(new Error("caller-aborted")), 20);
+  await assert.rejects(() => slowBot.call("sendMessage", { chat_id: 1, text: "hi" }, caller.signal), /caller-aborted/);
+});
+
+test("setTelegramChat validates bot methods, webhookSecret, supportChatId, and botTexts locale coverage", async () => {
+  const bot = createTelegramBot({ token: "t", chatId: "-1001" });
+  assert.throws(
+    () => setTelegramChat({ bot: {} as typeof bot, webhookSecret: "secret", supportChatId: "-1001", botTexts: BASE_BOT_TEXTS }),
+    /bot\.call/,
+  );
+  assert.throws(
+    () => setTelegramChat({
+      bot: { ...bot, sendToChat: undefined } as unknown as typeof bot,
+      webhookSecret: "secret",
+      supportChatId: "-1001",
+      botTexts: BASE_BOT_TEXTS,
+    }),
+    /bot\.sendToChat/,
+  );
+  assert.throws(
+    () => setTelegramChat({ bot, webhookSecret: "", supportChatId: "-1001", botTexts: BASE_BOT_TEXTS }),
+    /webhookSecret/,
+  );
+  assert.throws(
+    () => setTelegramChat({ bot, webhookSecret: "   ", supportChatId: "-1001", botTexts: BASE_BOT_TEXTS }),
+    /webhookSecret/,
+  );
+  assert.throws(
+    () => setTelegramChat({ bot, webhookSecret: "secret", supportChatId: "", botTexts: BASE_BOT_TEXTS }),
+    /supportChatId/,
+  );
+  assert.throws(
+    () => setTelegramChat({ bot, webhookSecret: "secret", supportChatId: "  ", botTexts: BASE_BOT_TEXTS }),
+    /supportChatId/,
+  );
+  assert.throws(
+    () => setTelegramChat({
+      bot,
+      webhookSecret: "secret",
+      supportChatId: "-1001",
+      botTexts: { ...BASE_BOT_TEXTS, welcome: {} },
+    }),
+    /botTexts\.welcome/,
+  );
+  assert.throws(
+    () => setTelegramChat({
+      bot,
+      webhookSecret: "secret",
+      supportChatId: "-1001",
+      botTexts: { ...BASE_BOT_TEXTS, unavailable: { en: "   " } },
+    }),
+    /botTexts\.unavailable\.en/,
+  );
+
+  // When runtime is already registered, setTelegramChat validates botTexts against turn.locales immediately.
+  setChatRuntime({
+    turn: { locales: ["en", "fr", "es"] },
+  } as unknown as ChatRuntime);
+  assert.throws(
+    () => setTelegramChat({ bot, webhookSecret: "secret", supportChatId: "-1001", botTexts: BASE_BOT_TEXTS }),
+    /locale "es"/,
+  );
+
+  // When Telegram is configured and registered before core runtime (with a missing locale), app.ready() throws immediately.
+  setChatRuntime({
+    turn: { locales: ["en", "fr"] },
+  } as unknown as ChatRuntime);
+  setTelegramChat({ bot, webhookSecret: "secret-check", supportChatId: "-1001", botTexts: BASE_BOT_TEXTS });
+  const app = Fastify();
+  await app.register(telegramWebhook);
+  setChatRuntime({
+    turn: { locales: ["en", "fr", "de"] },
+  } as unknown as ChatRuntime);
+  try {
+    await assert.rejects(() => app.ready(), /locale "de"/);
+  } finally {
+    await app.close();
+    setChatRuntime({ turn: { locales: ["en", "fr"] } } as unknown as ChatRuntime);
+  }
 });
 
 test("setTelegramChat merges custom notices and webhook uses overridden notice text", async () => {
@@ -62,7 +182,7 @@ test("setTelegramChat merges custom notices and webhook uses overridden notice t
   assert.deepEqual(telegramChat().notices, DEFAULT_TELEGRAM_NOTICES);
   assert.deepEqual(telegramChat().botTexts, customBotTexts);
   for (const text of Object.values(DEFAULT_TELEGRAM_NOTICES)) {
-    assert.equal(/[\u4e00-\u9fff\u1780-\u17ff]/.test(text), false, `default notice must be neutral English: ${text}`);
+    assert.equal(/[^\x20-\x7e]/.test(text), false, `default notice must be plain ASCII English: ${text}`);
   }
   assert.equal(await telegramChannel.openThread("Topic"), "42");
   await telegramChannel.post("42", "Hello");
@@ -81,9 +201,33 @@ test("setTelegramChat merges custom notices and webhook uses overridden notice t
   assert.equal(telegramChat().botTexts.welcome.en, "Welcome from custom Telegram settings!");
   assert.equal(telegramChat().botTexts.unsupported.fr, "Text or location only (fr).");
 
+  const updates = new Map<number, { telegram_update_id: number; session_id: string; status: "processing" | "done"; reply: string | null; user_message_id: number | null }>();
   setChatRuntime({
     db: {
-      async query(sql: string) {
+      async query(sql: string, params: unknown[] = []) {
+        if (sql.includes("FROM chat_telegram_customer_updates")) {
+          const row = updates.get(Number(params[0]));
+          return { rows: row ? [row] : [], rowCount: row ? 1 : 0, command: "", oid: 0, fields: [] };
+        }
+        if (sql.includes("INSERT INTO chat_telegram_customer_updates")) {
+          const id = Number(params[0]);
+          if (updates.has(id)) return { rows: [], rowCount: 0, command: "", oid: 0, fields: [] };
+          const row = { telegram_update_id: id, session_id: String(params[1]), status: "processing" as const, reply: null, user_message_id: null };
+          updates.set(id, row);
+          return { rows: [row], rowCount: 1, command: "", oid: 0, fields: [] };
+        }
+        if (sql.includes("UPDATE chat_telegram_customer_updates")) {
+          const row = updates.get(Number(params[0]));
+          if (row) {
+            if (sql.includes("SET reply =")) {
+              row.reply = String(params[1]);
+              if (row.user_message_id === null && params[2] != null) row.user_message_id = Number(params[2]);
+            } else if (sql.includes("SET status = 'done'")) {
+              row.status = "done";
+            }
+          }
+          return { rows: [], rowCount: row ? 1 : 0, command: "", oid: 0, fields: [] };
+        }
         if (sql.includes("FROM chat_sessions s JOIN chat_telegram_customers")) {
           return { rows: [], rowCount: 0, command: "", oid: 0, fields: [] };
         }
@@ -110,9 +254,6 @@ test("setTelegramChat merges custom notices and webhook uses overridden notice t
             oid: 0,
             fields: [],
           };
-        }
-        if (sql.includes("INSERT INTO chat_telegram_customer_updates")) {
-          return { rows: [], rowCount: 1, command: "", oid: 0, fields: [] };
         }
         return { rows: [], rowCount: 0, command: "", oid: 0, fields: [] };
       },
@@ -176,6 +317,7 @@ test("setTelegramChat merges custom notices and webhook uses overridden notice t
     assert.deepEqual(sentToChat[2], { chatId: 777, text: "Text or location only." });
   } finally {
     await app.close();
+    setChatRuntime({ turn: { locales: ["en", "fr"] } } as unknown as ChatRuntime);
   }
 });
 
@@ -188,15 +330,32 @@ test("a first private /start picks the site language that matches the Telegram l
     botTexts: { welcome: texts, unsupported: texts, unavailable: texts, humanActive: texts, myLocation: texts },
   });
   const empty = { rows: [], rowCount: 0, command: "", oid: 0, fields: [] };
+  const updates = new Map<number, { telegram_update_id: number; session_id: string; status: "processing" | "done"; reply: string | null; user_message_id: number | null }>();
   setChatRuntime({
     db: {
-      async query(sql: string) {
+      async query(sql: string, params: unknown[] = []) {
+        if (sql.includes("FROM chat_telegram_customer_updates")) {
+          const row = updates.get(Number(params[0]));
+          return { ...empty, rowCount: row ? 1 : 0, rows: row ? [row] : [] };
+        }
+        if (sql.includes("INSERT INTO chat_telegram_customer_updates")) {
+          const row = { telegram_update_id: Number(params[0]), session_id: String(params[1]), status: "processing" as const, reply: null, user_message_id: null };
+          updates.set(row.telegram_update_id, row);
+          return { ...empty, rowCount: 1, rows: [row] };
+        }
+        if (sql.includes("UPDATE chat_telegram_customer_updates")) {
+          const row = updates.get(Number(params[0]));
+          if (row) {
+            if (sql.includes("SET reply =")) row.reply = String(params[1]);
+            else if (sql.includes("SET status = 'done'")) row.status = "done";
+          }
+          return { ...empty, rowCount: row ? 1 : 0 };
+        }
         if (sql.includes("INSERT INTO chat_sessions")) {
           return { ...empty, rowCount: 1, rows: [{ id: "22222222-2222-4222-8222-222222222222", channel: "telegram", locale: "fr", mode: "ai",
             handoff_thread: null, telegram_chat_id: 888, shared_location: null, draft_version: null, customer_contact: null,
             pending_handoff: null, last_message_at: new Date() }] };
         }
-        if (sql.includes("INSERT INTO chat_telegram_customer_updates")) return { ...empty, rowCount: 1 };
         return empty;
       },
     },
@@ -220,6 +379,7 @@ test("a first private /start picks the site language that matches the Telegram l
     assert.deepEqual(sent.map((m) => m.text), ["Hi (fr)", "Hello", "Hello"]);
   } finally {
     await app.close();
+    setChatRuntime({ turn: { locales: ["en", "fr"] } } as unknown as ChatRuntime);
   }
 });
 
@@ -237,4 +397,475 @@ test("telegram store reads the shared @n2ns/chat-core runtime singleton", async 
   await purgeTelegramUpdates();
   assert.equal(queries.length, 1);
   assert.match(queries[0], /chat_telegram_customer_updates/);
+});
+
+const testDbUrl = process.env.CHAT_TELEGRAM_TEST_DATABASE_URL;
+
+test("private delivery retries, mid-processing recovery, concurrent duplicates, and agent idempotency against PostgreSQL migrations", { skip: !testDbUrl }, async () => {
+  const pool = new pg.Pool({ connectionString: testDbUrl });
+  const coreSql = readFileSync(new URL("../../chat-core/schema/core.sql", import.meta.url), "utf8");
+  const mig0001 = readFileSync(new URL("../migrations/0001_telegram.sql", import.meta.url), "utf8");
+
+  const coreSettings: CoreChatSettings = {
+    ipDaily: 20,
+    sessionDaily: 20,
+    messageMinute: 10,
+    handoffMinute: 5,
+    idleMinutes: 30,
+  };
+
+  let failNextChatSend = false;
+  let failNextTopicSend = false;
+  let failNextReplySave = false;
+  let failNextUserMessageInsert = false;
+  let rateLimited = false;
+  let rateLimitChecks = 0;
+  let llmCalls = 0;
+  let nextTopicId = 500;
+  let failNextTopicOpen = false;
+  let releaseSlowLlm: (() => void) | null = null;
+  let slowLlmStarted: (() => void) | null = null;
+  const sentToChat: Array<{ chatId: number | string; text: string }> = [];
+  const sentToTopic: Array<{ threadId: number; text: string }> = [];
+
+  const dbProxy = {
+    async query(sql: string, values?: unknown[]) {
+      if (failNextReplySave && sql.includes("UPDATE chat_telegram_customer_updates") && sql.includes("SET reply =")) {
+        failNextReplySave = false;
+        throw new Error("Simulated saveCustomerTelegramReply failure");
+      }
+      if (failNextUserMessageInsert && sql.includes("INSERT INTO chat_messages") && values?.[1] === "user") {
+        failNextUserMessageInsert = false;
+        throw new Error("Simulated addMessage failure");
+      }
+      return pool.query(sql, values);
+    },
+  };
+
+  const fakeBot = {
+    call: async () => { throw new Error("not used"); },
+    createTopic: async () => {
+      if (failNextTopicOpen) {
+        failNextTopicOpen = false;
+        throw new Error("Simulated createTopic failure");
+      }
+      return nextTopicId++;
+    },
+    editTopic: async () => {},
+    sendToTopic: async (threadId: number, text: string) => {
+      if (failNextTopicSend) {
+        failNextTopicSend = false;
+        throw new Error("Simulated sendToTopic failure");
+      }
+      sentToTopic.push({ threadId, text });
+    },
+    sendToChat: async (chatId: number | string, text: string) => {
+      if (failNextChatSend) {
+        failNextChatSend = false;
+        throw new Error("Simulated Telegram sendMessage failure");
+      }
+      sentToChat.push({ chatId, text });
+    },
+    sendLocationToTopic: async () => {},
+  };
+
+  const fakeLlm: LlmClient = {
+    model: "fake-llm",
+    async stream(request) {
+      llmCalls++;
+      const last = request.messages.at(-1)?.content ?? "";
+      return (async function* () {
+        if (last === "slow-question") {
+          slowLlmStarted?.();
+          await new Promise<void>((resolve) => { releaseSlowLlm = resolve; });
+        }
+        yield { type: "text", text: `Answer(${last})` };
+        yield { type: "usage", prompt: 10, completion: 5 };
+      })();
+    },
+    async json() {
+      return { content: "{}", promptTokens: 0, completionTokens: 0 };
+    },
+  };
+
+  const minimalTurn: TurnPlugin = {
+    locales: ["en", "fr"],
+    async settings() { return coreSettings; },
+    languageOf(_text, siteLocale) { return siteLocale; },
+    askedForPlace() { return false; },
+    formatStored(content) { return content; },
+    text: {
+      connecting: { en: "Connecting you to support.", fr: "Connecting (fr)." },
+      askContact: { en: "Please share your phone.", fr: "Phone (fr)." },
+      withoutHandoffAnnouncement: (text) => text,
+    },
+    rateLimit: { prefix: "tg-test", timezoneOffsetMs: 0 },
+    limitNotice: () => ({ message: "Slow down" }),
+    contact: {},
+    async beforeModel() { return { state: {} }; },
+    keepsPendingAction() { return false; },
+    async modelRequest() { return { system: "Be concise.", tools: [] }; },
+    selectCalls(_state, calls) { return calls; },
+    async finalize(_turn, _state, draft) {
+      return { text: draft.text, status: "complete", handoff: false };
+    },
+    failureNote: () => "Turn failed",
+  };
+
+  const minimalHandoff: HandoffPlugin = {
+    async handoffLabel() { return null; },
+    staff: {
+      languageName: { en: "English", fr: "French" },
+      historyLine: (role, content) => `${role}: ${content}`,
+      client: (channel) => channel ?? "web",
+      heading: () => "Support handoff",
+      source: { button: "Button", system: "System", customerRequest: "Customer request" },
+      replyHint: "Reply in this topic.",
+      contact: (contact) => `Contact: ${contact}`,
+      label: (label) => `Label: ${label}`,
+      noteHasLabel: () => false,
+      history: "History",
+      noHistory: "(empty)",
+      customer: (text) => `Customer: ${text}`,
+      customerLocation: (place) => `Location: ${place.latitude},${place.longitude}`,
+      presence: { left: "Left", back: "Back", notThere: "Offline", idle: (m) => `Idle ${m}m` },
+    },
+  };
+
+  const app = Fastify();
+  try {
+    await pool.query(coreSql);
+    await pool.query(mig0001);
+
+    setChatRuntime({
+      db: dbProxy,
+      redis: {
+        isReady: true,
+        withCommandOptions: () => ({
+          eval: async () => {
+            rateLimitChecks++;
+            return rateLimited ? [1, 60_000] : [0, 0];
+          },
+        }),
+      },
+      llm: fakeLlm,
+      turn: minimalTurn,
+      handoff: minimalHandoff,
+      channel: telegramChannel,
+    });
+    setTelegramChat({
+      bot: fakeBot,
+      webhookSecret: "pg-secret",
+      supportChatId: "-100555",
+      botTexts: BASE_BOT_TEXTS,
+    });
+    await app.register(telegramWebhook);
+
+    const postUpdate = (payload: Record<string, unknown>) => app.inject({
+      method: "POST",
+      url: "/telegram/webhook",
+      headers: { "x-telegram-bot-api-secret-token": "pg-secret" },
+      payload,
+    });
+
+    // 1. /start fails on first send -> 500 -> redelivery resends saved welcome -> 200 -> 3rd delivery is done no-op.
+    failNextChatSend = true;
+    const startFail = await postUpdate({
+      update_id: 3001,
+      message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false, language_code: "en" }, text: "/start" },
+    });
+    assert.equal(startFail.statusCode, 500);
+    assert.equal(sentToChat.length, 0);
+
+    const { rows: [startPending] } = await pool.query<{ status: string; reply: string | null }>(
+      "SELECT status, reply FROM chat_telegram_customer_updates WHERE telegram_update_id = 3001",
+    );
+    assert.deepEqual(startPending, { status: "processing", reply: "Welcome!" });
+
+    const startRetry = await postUpdate({
+      update_id: 3001,
+      message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false, language_code: "en" }, text: "/start" },
+    });
+    assert.equal(startRetry.statusCode, 200);
+    assert.deepEqual(sentToChat, [{ chatId: 1001, text: "Welcome!" }]);
+
+    const startDone = await postUpdate({
+      update_id: 3001,
+      message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false, language_code: "en" }, text: "/start" },
+    });
+    assert.equal(startDone.statusCode, 200);
+    assert.equal(sentToChat.length, 1);
+
+    // 2. AI turn fails on first send -> 500 -> retry resends saved reply without re-running LLM or duplicating messages -> 200 -> done retry is no-op.
+    failNextChatSend = true;
+    const aiFail = await postUpdate({
+      update_id: 3002,
+      message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "Hello AI" },
+    });
+    assert.equal(aiFail.statusCode, 500);
+    assert.equal(llmCalls, 1);
+    assert.equal(sentToChat.length, 1);
+
+    const aiRetry = await postUpdate({
+      update_id: 3002,
+      message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "Hello AI" },
+    });
+    assert.equal(aiRetry.statusCode, 200);
+    assert.equal(llmCalls, 1, "retry must not re-run the LLM");
+    assert.deepEqual(sentToChat.at(-1), { chatId: 1001, text: "Answer(Hello AI)" });
+
+    const aiDone = await postUpdate({
+      update_id: 3002,
+      message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "Hello AI" },
+    });
+    assert.equal(aiDone.statusCode, 200);
+    assert.equal(llmCalls, 1);
+    assert.equal(sentToChat.length, 2);
+
+    const { rows: aiMsgs } = await pool.query<{ role: string; content: string }>(
+      `SELECT m.role, m.content FROM chat_messages m
+       JOIN chat_telegram_customers tc ON tc.session_id = m.session_id
+       WHERE tc.telegram_chat_id = 1001 ORDER BY m.id`,
+    );
+    assert.deepEqual(aiMsgs, [
+      { role: "user", content: "Hello AI" },
+      { role: "assistant", content: "Answer(Hello AI)" },
+    ]);
+
+    // 3. Concurrent duplicate deliveries of the same update_id execute once and send once.
+    const started = new Promise<void>((resolve) => { slowLlmStarted = resolve; });
+    const req1 = postUpdate({
+      update_id: 3003,
+      message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "slow-question" },
+    });
+    await started;
+    const req2 = postUpdate({
+      update_id: 3003,
+      message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "slow-question" },
+    });
+    releaseSlowLlm?.();
+    const [res1, res2] = await Promise.all([req1, req2]);
+    assert.equal(res1.statusCode, 200);
+    assert.equal(res2.statusCode, 200);
+    assert.equal(llmCalls, 2);
+    assert.equal(sentToChat.filter((m) => m.text === "Answer(slow-question)").length, 1);
+
+    // 3b. Repro #1: Update A finishes LLM but saving reply fails -> Update B completes normally ->
+    //     redelivering A MUST NOT infer B's reply or re-run LLM; it sends botTexts.unavailable and marks done.
+    failNextReplySave = true;
+    const turnAFail = await postUpdate({
+      update_id: 3010,
+      message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "Question A" },
+    });
+    assert.equal(turnAFail.statusCode, 500);
+    const llmAfterA = llmCalls;
+
+    const turnBOk = await postUpdate({
+      update_id: 3011,
+      message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "Question B" },
+    });
+    assert.equal(turnBOk.statusCode, 200);
+    assert.deepEqual(sentToChat.at(-1), { chatId: 1001, text: "Answer(Question B)" });
+    const llmAfterB = llmCalls;
+    assert.equal(llmAfterB, llmAfterA + 1);
+
+    const turnARetry = await postUpdate({
+      update_id: 3010,
+      message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "Question A" },
+    });
+    assert.equal(turnARetry.statusCode, 200);
+    assert.equal(llmCalls, llmAfterB, "redelivering A must not re-run the LLM");
+    assert.deepEqual(sentToChat.at(-1), { chatId: 1001, text: "Temporarily unavailable." });
+    const { rows: [rowA] } = await pool.query<{ status: string }>(
+      "SELECT status FROM chat_telegram_customer_updates WHERE telegram_update_id = 3010",
+    );
+    assert.equal(rowA.status, "done");
+
+    // 3c. Repro: AI update fails saving reply (kind='ai'), then session switches to human -> redelivery still follows kind='ai' (sends unavailable, does not forward to staff or re-run LLM).
+    failNextReplySave = true;
+    const aiBeforeHumanFail = await postUpdate({
+      update_id: 3015,
+      message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "AI then human" },
+    });
+    assert.equal(aiBeforeHumanFail.statusCode, 500);
+    const { rows: [row3015Pending] } = await pool.query<{ status: string; kind: string | null; reply: string | null }>(
+      "SELECT status, kind, reply FROM chat_telegram_customer_updates WHERE telegram_update_id = 3015",
+    );
+    assert.deepEqual(row3015Pending, { status: "processing", kind: "ai", reply: null });
+
+    // 3d. Repro #2: Saved reply with failed send -> session switches to human -> redelivery still sends the saved reply and marks done.
+    failNextChatSend = true;
+    const preHandoffFail = await postUpdate({
+      update_id: 3012,
+      message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "Before handoff" },
+    });
+    assert.equal(preHandoffFail.statusCode, 500);
+
+    const { rows: [sessionRow] } = await pool.query<{ session_id: string }>(
+      "SELECT session_id FROM chat_telegram_customers WHERE telegram_chat_id = 1001",
+    );
+
+    // 4. Mid-processing failure with processing + reply=null and recorded user_message_id reuses the user message on retry without duplicating it.
+    const { rows: [insertedUser] } = await pool.query<{ id: string }>(
+      "INSERT INTO chat_messages (session_id, role, content) VALUES ($1, 'user', 'Need a human') RETURNING id",
+      [sessionRow.session_id],
+    );
+    await pool.query(
+      "INSERT INTO chat_telegram_customer_updates (telegram_update_id, session_id, status, reply, user_message_id) VALUES (3004, $1, 'processing', NULL, $2)",
+      [sessionRow.session_id, insertedUser.id],
+    );
+
+    const recoverHandoff = await postUpdate({
+      update_id: 3004,
+      message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "/human Need a human" },
+    });
+    assert.equal(recoverHandoff.statusCode, 200);
+    assert.deepEqual(sentToChat.at(-1), { chatId: 1001, text: "Connecting you to support." });
+
+    const { rows: needHumanRows } = await pool.query(
+      "SELECT id FROM chat_messages WHERE session_id = $1 AND role = 'user' AND content = 'Need a human'",
+      [sessionRow.session_id],
+    );
+    assert.equal(needHumanRows.length, 1, "reprocessing must reuse the existing user message id");
+
+    // Now session is in human mode; redeliver 3015 (kind='ai', reply=null): must NOT forward to staff or re-run LLM; sends unavailable and marks done.
+    const topicCountBefore3015 = sentToTopic.length;
+    const llmBefore3015Retry = llmCalls;
+    const aiAfterHumanRetry = await postUpdate({
+      update_id: 3015,
+      message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "AI then human" },
+    });
+    assert.equal(aiAfterHumanRetry.statusCode, 200);
+    assert.equal(sentToTopic.length, topicCountBefore3015, "kind='ai' recovery must not forward to staff");
+    assert.equal(llmCalls, llmBefore3015Retry, "kind='ai' recovery must not re-run LLM");
+    assert.deepEqual(sentToChat.at(-1), { chatId: 1001, text: "Temporarily unavailable." });
+    const { rows: [row3015Done] } = await pool.query<{ status: string }>(
+      "SELECT status FROM chat_telegram_customer_updates WHERE telegram_update_id = 3015",
+    );
+    assert.equal(row3015Done.status, "done");
+
+    // Now session is in human mode; redeliver 3012 and confirm its saved AI reply is still delivered and marked done.
+    const preHandoffRetry = await postUpdate({
+      update_id: 3012,
+      message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "Before handoff" },
+    });
+    assert.equal(preHandoffRetry.statusCode, 200);
+    assert.deepEqual(sentToChat.at(-1), { chatId: 1001, text: "Answer(Before handoff)" });
+    const { rows: [row3012] } = await pool.query<{ status: string }>(
+      "SELECT status FROM chat_telegram_customer_updates WHERE telegram_update_id = 3012",
+    );
+    assert.equal(row3012.status, "done");
+
+    // 4b. Repro: Human-mode forwarding fails, then rate limit kicks in -> redelivery bypasses rate limit and completes forwarding.
+    const chatCountBeforeHuman = sentToChat.length;
+    failNextTopicSend = true;
+    const forwardFail = await postUpdate({
+      update_id: 3013,
+      message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "Human msg 1" },
+    });
+    assert.equal(forwardFail.statusCode, 500);
+    assert.equal(sentToChat.length, chatCountBeforeHuman, "must not send unavailable on forwarding failure");
+    const { rows: [row3013Pending] } = await pool.query<{ status: string; kind: string | null; reply: string | null }>(
+      "SELECT status, kind, reply FROM chat_telegram_customer_updates WHERE telegram_update_id = 3013",
+    );
+    assert.deepEqual(row3013Pending, { status: "processing", kind: "forward", reply: null });
+
+    rateLimited = true;
+    const checksBeforeRetry = rateLimitChecks;
+    const forwardRetry = await postUpdate({
+      update_id: 3013,
+      message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "Human msg 1" },
+    });
+    rateLimited = false;
+    assert.equal(forwardRetry.statusCode, 200);
+    assert.equal(rateLimitChecks, checksBeforeRetry, "recovery retry must not check or consume rate limit");
+    assert.equal(sentToChat.length, chatCountBeforeHuman, "recovery retry must not send rate-limit rejection");
+    assert.ok(sentToTopic.some((m) => m.text === "Customer: Human msg 1"));
+    const { rows: [row3013Done] } = await pool.query<{ status: string }>(
+      "SELECT status FROM chat_telegram_customer_updates WHERE telegram_update_id = 3013",
+    );
+    assert.equal(row3013Done.status, "done");
+
+    failNextUserMessageInsert = true;
+    const dbFailAfterForward = await postUpdate({
+      update_id: 3014,
+      message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "Human msg 2" },
+    });
+    assert.equal(dbFailAfterForward.statusCode, 500);
+    const { rows: [row3014Pending] } = await pool.query<{ status: string; kind: string | null }>(
+      "SELECT status, kind FROM chat_telegram_customer_updates WHERE telegram_update_id = 3014",
+    );
+    assert.deepEqual(row3014Pending, { status: "processing", kind: "forward" });
+
+    const dbRetryAfterForward = await postUpdate({
+      update_id: 3014,
+      message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "Human msg 2" },
+    });
+    assert.equal(dbRetryAfterForward.statusCode, 200);
+    const { rows: [row3014Done] } = await pool.query<{ status: string }>(
+      "SELECT status FROM chat_telegram_customer_updates WHERE telegram_update_id = 3014",
+    );
+    assert.equal(row3014Done.status, "done");
+
+    // 4c. Repro: Human-mode forwarding fails (kind='forward'), then session switches back to AI -> redelivery still forwards to staff without running LLM.
+    failNextTopicSend = true;
+    const forwardBeforeAiFail = await postUpdate({
+      update_id: 3016,
+      message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "Human then AI" },
+    });
+    assert.equal(forwardBeforeAiFail.statusCode, 500);
+
+    await pool.query("UPDATE chat_sessions SET mode = 'ai' WHERE id = $1", [sessionRow.session_id]);
+    const llmBefore3016Retry = llmCalls;
+    const forwardAfterAiRetry = await postUpdate({
+      update_id: 3016,
+      message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "Human then AI" },
+    });
+    assert.equal(forwardAfterAiRetry.statusCode, 200);
+    assert.equal(llmCalls, llmBefore3016Retry, "kind='forward' recovery must not run LLM after session returns to AI");
+    assert.ok(sentToTopic.some((m) => m.text === "Customer: Human then AI"));
+    const { rows: [row3016Done] } = await pool.query<{ status: string }>(
+      "SELECT status FROM chat_telegram_customer_updates WHERE telegram_update_id = 3016",
+    );
+    assert.equal(row3016Done.status, "done");
+    await pool.query("UPDATE chat_sessions SET mode = 'human' WHERE id = $1", [sessionRow.session_id]);
+
+    // 5. Support group agent reply redelivery is idempotent even when outbound send fails.
+    const { rows: [threadRow] } = await pool.query<{ handoff_thread: string }>(
+      "SELECT handoff_thread FROM chat_sessions WHERE id = $1",
+      [sessionRow.session_id],
+    );
+    const threadId = Number(threadRow.handoff_thread);
+    failNextChatSend = true;
+    const agentFirst = await postUpdate({
+      update_id: 4001,
+      message: {
+        chat: { id: -100555, type: "supergroup" },
+        message_thread_id: threadId,
+        from: { id: 99, is_bot: false },
+        text: "Staff reply one",
+      },
+    });
+    assert.equal(agentFirst.statusCode, 200);
+    assert.ok(sentToTopic.some((m) => m.threadId === threadId && m.text === DEFAULT_TELEGRAM_NOTICES.deliveryFailed));
+
+    const agentRetry = await postUpdate({
+      update_id: 4001,
+      message: {
+        chat: { id: -100555, type: "supergroup" },
+        message_thread_id: threadId,
+        from: { id: 99, is_bot: false },
+        text: "Staff reply one",
+      },
+    });
+    assert.equal(agentRetry.statusCode, 200);
+    const { rows: agentMsgs } = await pool.query(
+      "SELECT id FROM chat_messages WHERE session_id = $1 AND role = 'agent' AND content = 'Staff reply one'",
+      [sessionRow.session_id],
+    );
+    assert.equal(agentMsgs.length, 1, "redelivered staff update must not insert duplicate agent message");
+  } finally {
+    await app.close();
+    await pool.end();
+  }
 });
