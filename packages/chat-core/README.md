@@ -70,6 +70,7 @@ SQL files live in [`migrations/`](./migrations), starting with [`migrations/0001
   - Maps stored `agent` rows to `role: "assistant"` in the model context.
   - Truncates each historical message `content` to **1000** characters.
   - Attaches `location` (`place`) only to the current message; when a location is sent, prior history is omitted (`[]`) and only the current message is passed.
+  - `TurnInput.clientPreviousReply` is the content of the request's `messages.at(-2)` when its role is `assistant` (unset otherwise). It is a read-only hint for plugins that want stricter validation, for example rejecting a confirmation the visitor clicked under an outdated summary. It never reaches the model context or contact extraction, and plugins must never use it to authorize or bypass a check, because the client controls it.
   - Contact extraction during handoff reads only stored database `user` messages.
 - **Web session security model**:
   - All web routes (`POST /chat`, `POST /chat/handoff`, `GET /chat/:sessionId/messages`, `GET /chat/:sessionId/events`) accept only `channel = 'web'` sessions; any ID belonging to another channel returns `404` without modifying the session row.

@@ -55,6 +55,7 @@ export async function runAiTurn(params: {
   siteLocale: string;
   language: string;
   messages: ChatMessage[];
+  clientPreviousReply?: string;
   lastContent: string;
   stored: string;
   place?: Place;
@@ -62,7 +63,7 @@ export async function runAiTurn(params: {
   signal: AbortSignal;
   log: ChatLogger;
 }): Promise<AiTurnResult> {
-  const { session, siteLocale, language, messages, lastContent, stored, place, settings, signal, log } = params;
+  const { session, siteLocale, language, messages, clientPreviousReply, lastContent, stored, place, settings, signal, log } = params;
   const { llm, turn: plugin, handoff: handoffPlugin } = chatRuntime();
   const id = session.id;
   const startEpoch = sessionEpoch(id);
@@ -117,7 +118,11 @@ export async function runAiTurn(params: {
   }
 
   const previous = await lastCompletedReply(id);
-  const turn: TurnInput = { session, siteLocale, language, messages, lastContent, stored, place, previous, settings, signal, log };
+  const turn: TurnInput = {
+    session, siteLocale, language, messages,
+    ...(clientPreviousReply !== undefined ? { clientPreviousReply } : {}),
+    lastContent, stored, place, previous, settings, signal, log,
+  };
   const before = await plugin.beforeModel(turn);
   if ("result" in before) {
     if (before.result.kind === "reply") {

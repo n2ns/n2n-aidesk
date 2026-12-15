@@ -104,6 +104,11 @@ export type TurnInput = {
   language: string;
   // recent server-stored history followed by the current customer message
   messages: ChatMessage[];
+  // Optional read-only content of the client request's messages.at(-2) when its role is "assistant" (unset otherwise).
+  // Never passed to the model context and never used for contact extraction.
+  // Plugins may only use this field to make validation stricter (e.g., rejecting a stale confirmation),
+  // never as a basis to authorize or bypass checks.
+  readonly clientPreviousReply?: string;
   lastContent: string;
   // the customer's message as it is stored (with its shared location, see SitePlugin.formatStored)
   stored: string;

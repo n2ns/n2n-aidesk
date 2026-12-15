@@ -154,11 +154,15 @@ export async function chatRoutes(app: FastifyInstance) {
         { role: "user", content: last.content },
       ];
 
+      // Read-only hint for plugins that tighten validation (e.g. stale confirmations); never sent to the model.
+      const previousClientMessage = request.body.messages.at(-2);
+      const clientPreviousReply = previousClientMessage?.role === "assistant" ? previousClientMessage.content : undefined;
       const turnResult = await runAiTurn({
         session,
         siteLocale: lang,
         language,
         messages,
+        clientPreviousReply,
         lastContent: last.content,
         stored,
         place,
