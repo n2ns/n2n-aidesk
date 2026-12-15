@@ -5,6 +5,7 @@ import { test } from "node:test";
 import pg from "pg";
 import { closeHumanMode, handoff, recordAgentReply } from "../dist/handoff.js";
 import { agentReplied, returnIdle, startPresence, stopPresence, streamClosed, streamOpened, watch } from "../dist/presence.js";
+import { bumpSessionEpoch, runSerially, sessionEpoch } from "../dist/queue.js";
 import { admitChatRequest, nextDayBoundary, type ChatRateOptions, type ChatRateRejection } from "../dist/rate-limit.js";
 import { useFixture } from "./runtime-fixture.ts";
 import type { ChatRedis, ChatRuntime, HandoffPlugin, RateLimitOptions, RateLimitRejection, TurnPlugin } from "../dist/types.js";
@@ -1158,4 +1159,121 @@ test("re-review 2: failed back retry aborts before channel.post when session clo
     await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
     await admin.end();
   }
+});
+
+test("epoch eviction of 10000 other sessions does not drop a pending left post or pending away_notice write", { skip: !dbUrl }, async (t) => {
+  const schema = `presence_epoch_evict_${randomUUID().replace(/-/g, "")}`;
+  const admin = new pg.Client({ connectionString: dbUrl });
+  await admin.connect();
+  await admin.query(`CREATE SCHEMA ${schema}`);
+  const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
+  const migrationSql = readFileSync(new URL("../migrations/0001_core.sql", import.meta.url), "utf8");
+  const sPost = randomUUID();
+  const sWrite = randomUUID();
+  const posted: Array<{ thread: string; text: string }> = [];
+  let failFirstLeftPost = true;
+  let failAwayWrite = true;
+  let postErrResolve!: () => void;
+  const postErr = new Promise<void>((r) => { postErrResolve = r; });
+  let writeErrResolve!: () => void;
+  const writeErr = new Promise<void>((r) => { writeErrResolve = r; });
+
+  try {
+    await pool.query(migrationSql);
+    await pool.query(
+      "INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread) VALUES ($1, 'web', 'en', 'ai', 'pg-evict-post'), ($2, 'web', 'en', 'ai', 'pg-evict-write')",
+      [sPost, sWrite],
+    );
+
+    useFixture(makePgHandoffRuntime(pool, {
+      shouldFailAwayWrite: () => failAwayWrite,
+      onAwayWriteError: () => { writeErrResolve(); },
+      post: async (thread, text) => {
+        if (thread === "pg-evict-post" && failFirstLeftPost && text === "Customer left.") {
+          failFirstLeftPost = false;
+          queueMicrotask(() => postErrResolve());
+          throw new Error("Simulated transient outage on left post");
+        }
+        posted.push({ thread, text });
+      },
+    }));
+
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    try {
+      // Reopen both sessions via recordAgentReply so both bump sessionEpoch (> 0) and start 60s watch timers.
+      assert.equal((await recordAgentReply(sPost, "Reopening post session"))?.reopened, true);
+      assert.equal((await recordAgentReply(sWrite, "Reopening write session"))?.reopened, true);
+      const postEpochBefore = sessionEpoch(sPost);
+      const writeEpochBefore = sessionEpoch(sWrite);
+      assert.ok(postEpochBefore > 0);
+      assert.ok(writeEpochBefore > 0);
+
+      // 60s elapses: sPost fails on channel.post (queued in pendingPost); sWrite posts and fails on DB UPDATE (queued in pendingWrite).
+      t.mock.timers.tick(60_000);
+      await Promise.all([postErr, writeErr]);
+      await new Promise((r) => setImmediate(r));
+      assert.deepEqual(posted, [{ thread: "pg-evict-write", text: "Customer left." }]);
+
+      // 10,050 unrelated sessions bump epochs, exceeding MAX_TRACKED_EPOCHS (10,000).
+      for (let i = 0; i < 10_050; i++) {
+        bumpSessionEpoch(`unrelated-evict-session-${i}`);
+      }
+      assert.equal(sessionEpoch(sPost), postEpochBefore, "pendingPost session epoch must remain pinned across 10,000+ other bumps");
+      assert.equal(sessionEpoch(sWrite), writeEpochBefore, "pendingWrite session epoch must remain pinned across 10,000+ other bumps");
+
+      // DB recovers; returnIdle must flush sWrite's DB update without duplicate post and deliver sPost's pending left.
+      failAwayWrite = false;
+      await returnIdle();
+      await returnIdle();
+      assert.deepEqual(posted, [
+        { thread: "pg-evict-write", text: "Customer left." },
+        { thread: "pg-evict-post", text: "Customer left." },
+      ]);
+      const { rows } = await pool.query<{ id: string; away_notice: string | null }>(
+        "SELECT id, away_notice FROM chat_sessions WHERE id = ANY($1) ORDER BY id",
+        [[sPost, sWrite]],
+      );
+      for (const r of rows) {
+        assert.equal(r.away_notice, "left", `expected away_notice='left' for ${r.id}`);
+      }
+
+      // After both retries complete and pins are released, unpinned epochs remain bounded at MAX_TRACKED_EPOCHS.
+      for (let i = 0; i < 10_050; i++) {
+        bumpSessionEpoch(`unrelated-post-cleanup-${i}`);
+      }
+      assert.equal(sessionEpoch(sPost), 0, "released session epoch must be evictable once retries finish");
+      assert.equal(sessionEpoch(sWrite), 0, "released session epoch must be evictable once retries finish");
+    } finally {
+      await stopPresence();
+      t.mock.timers.reset();
+    }
+  } finally {
+    await pool.end();
+    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+    await admin.end();
+  }
+});
+
+test("runSerially pins its session epoch across 10000+ unrelated bumps while still observing a real bump", async () => {
+  const sid = `serial-pin-${randomUUID()}`;
+  const initialEpoch = bumpSessionEpoch(sid);
+  assert.ok(initialEpoch > 0);
+
+  await runSerially(sid, async () => {
+    for (let i = 0; i < 10_050; i++) {
+      bumpSessionEpoch(`other-serial-${i}`);
+    }
+    assert.equal(sessionEpoch(sid), initialEpoch, "active runSerially session must not be evicted");
+
+    // A real mode transition on the pinned session is still observed immediately.
+    const nextEpoch = bumpSessionEpoch(sid);
+    assert.ok(nextEpoch > initialEpoch);
+    assert.equal(sessionEpoch(sid), nextEpoch);
+  });
+
+  // After runSerially completes, the pin is released so unpinned cache stays bounded.
+  for (let i = 0; i < 10_050; i++) {
+    bumpSessionEpoch(`other-serial-after-${i}`);
+  }
+  assert.equal(sessionEpoch(sid), 0);
 });
