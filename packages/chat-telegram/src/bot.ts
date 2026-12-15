@@ -1,0 +1,69 @@
+// A Telegram Bot API client for one bot and its support supergroup (forum topics).
+// The token and the group id are passed in; nothing here reads the application's configuration.
+
+const MAX_TEXT = 4096; // Telegram's limit per message
+
+export type TelegramBotOptions = { token: string; chatId: string | number };
+
+export function createTelegramBot({ token, chatId }: TelegramBotOptions) {
+  // Calls a Bot API method; throws on any error reported by Telegram.
+  async function call<T>(method: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
+    const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+      signal,
+    });
+    const body = (await res.json()) as { ok: boolean; result?: T; description?: string };
+    if (!body.ok) throw new Error(`Telegram ${method} failed: ${body.description ?? res.status}`);
+    return body.result as T;
+  }
+
+  return {
+    call,
+    async createTopic(name: string) {
+      const topic = await call<{ message_thread_id: number }>("createForumTopic", { chat_id: chatId, name: name.slice(0, 128) });
+      return topic.message_thread_id;
+    },
+    async editTopic(threadId: number, name: string) {
+      await call("editForumTopic", { chat_id: chatId, message_thread_id: threadId, name: name.slice(0, 128) });
+    },
+    // Sends text to a topic, split into several messages if it is too long.
+    async sendToTopic(threadId: number, text: string) {
+      for (const part of split(text)) {
+        await call("sendMessage", { chat_id: chatId, message_thread_id: threadId, text: part });
+      }
+    },
+    // Sends text to a private Telegram chat, split into several messages if it is too long.
+    async sendToChat(privateChatId: number | string, text: string) {
+      for (const part of split(text)) {
+        await call("sendMessage", { chat_id: privateChatId, text: part });
+      }
+    },
+    // Sends a map point to a topic. Telegram takes an accuracy of up to 1500 m; a rougher one is left out.
+    async sendLocationToTopic(threadId: number, latitude: number, longitude: number, accuracy?: number) {
+      await call("sendLocation", {
+        chat_id: chatId,
+        message_thread_id: threadId,
+        latitude,
+        longitude,
+        ...(accuracy !== undefined && accuracy <= 1500 ? { horizontal_accuracy: accuracy } : {}),
+      });
+    },
+  };
+}
+
+export type TelegramBot = ReturnType<typeof createTelegramBot>;
+
+function split(text: string) {
+  const parts: string[] = [];
+  let rest = text;
+  while (rest.length > MAX_TEXT) {
+    const cut = rest.lastIndexOf("\n", MAX_TEXT);
+    const at = cut > 0 ? cut : MAX_TEXT;
+    parts.push(rest.slice(0, at));
+    rest = rest.slice(at).replace(/^\n/, "");
+  }
+  parts.push(rest);
+  return parts;
+}

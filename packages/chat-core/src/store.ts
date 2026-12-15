@@ -1,0 +1,227 @@
+import { chatRuntime } from "./runtime.js";
+import type { ChatDb, Place } from "./types.js";
+
+export type { Place };
+export type Channel = "web" | "app" | "telegram";
+export type Mode = "ai" | "human";
+export type PendingHandoff = {
+  locale: string;
+  source: "ai" | "button";
+  note?: string;
+  label?: string;
+  leadReply?: string;
+  createdAt?: number;
+};
+export type Session = {
+  id: string;
+  channel?: Channel;
+  locale: string;
+  mode: Mode;
+  handoff_thread: string | null;
+  shared_location: Place | null;
+  draft_version: string | null;
+  customer_contact?: string | null;
+  pending_handoff?: PendingHandoff | null;
+  last_message_at?: Date | null;
+};
+export type StoredMessage = { id: number; role: "user" | "assistant" | "agent"; content: string };
+
+const SESSION = "id, channel, locale, mode, handoff_thread, shared_location, pending_action->>'version' AS draft_version, customer_contact, pending_handoff, last_message_at";
+
+export function isPendingHandoffActive(
+  session: Pick<Session, "channel" | "pending_handoff" | "last_message_at"> | null | undefined,
+  idleMinutes: number,
+  now = Date.now(),
+): boolean {
+  if (!session || session.channel === "telegram" || !session.pending_handoff) return false;
+  const createdAt = typeof session.pending_handoff.createdAt === "number"
+    ? session.pending_handoff.createdAt
+    : session.last_message_at
+      ? new Date(session.last_message_at).getTime()
+      : now;
+  return now - createdAt < idleMinutes * 60_000;
+}
+
+// Creates the session on its first message; the id comes from the client. The visitor's IP address is kept
+// from that first message only: a later message from another address does not change it.
+export async function ensureSession(id: string, locale: string, ip: string) {
+  const { rows } = await chatRuntime().db.query<Session>(
+    `INSERT INTO chat_sessions (id, channel, locale, ip) VALUES ($1, 'web', $2, $3)
+     ON CONFLICT (id) DO UPDATE SET locale = EXCLUDED.locale
+     RETURNING ${SESSION}`,
+    [id, locale, ip],
+  );
+  return rows[0];
+}
+
+export async function getSession(id: string) {
+  const { rows } = await chatRuntime().db.query<Session>(
+    `SELECT ${SESSION} FROM chat_sessions WHERE id = $1`,
+    [id],
+  );
+  return rows[0];
+}
+
+// A correction must invalidate the displayed draft even if the model never answers.
+export async function invalidateDraft(id: string, version: string) {
+  await chatRuntime().db.query("UPDATE chat_sessions SET pending_action=NULL WHERE id=$1 AND pending_action->>'version'=$2", [id, version]);
+}
+
+// human_since and away_notice (see presence.ts) only mean something while a person answers
+export async function setMode(id: string, mode: Mode) {
+  await chatRuntime().db.query(
+    "UPDATE chat_sessions SET mode = $2, shared_location = NULL, pending_action = NULL, pending_handoff = NULL, human_since = CASE WHEN $2 = 'human' THEN now() END, away_notice = NULL WHERE id = $1",
+    [id, mode],
+  );
+}
+
+export async function setPendingHandoff(id: string, pending: PendingHandoff | null): Promise<boolean> {
+  const { db } = chatRuntime();
+  if (pending === null) {
+    await db.query("UPDATE chat_sessions SET pending_handoff = NULL WHERE id = $1", [id]);
+    return true;
+  }
+  const stamped: PendingHandoff = { ...pending, createdAt: pending.createdAt ?? Date.now() };
+  const { rows } = await db.query(
+    `UPDATE chat_sessions
+     SET pending_handoff = $2::jsonb, pending_action = NULL
+     WHERE id = $1 AND mode = 'ai'
+     RETURNING id`,
+    [id, JSON.stringify(stamped)],
+  );
+  return rows.length > 0;
+}
+
+// Clears pending_handoff only if the stored row is still expired, so a stale reader never deletes a fresh handoff written concurrently.
+export async function clearExpiredPendingHandoff(id: string, idleMinutes: number): Promise<boolean> {
+  const staleBefore = Date.now() - idleMinutes * 60_000;
+  const { rows } = await chatRuntime().db.query(
+    `UPDATE chat_sessions
+     SET pending_handoff = NULL
+     WHERE id = $1
+       AND pending_handoff IS NOT NULL
+       AND COALESCE((pending_handoff->>'createdAt')::bigint, (EXTRACT(EPOCH FROM last_message_at) * 1000)::bigint, 0) <= $2
+     RETURNING id`,
+    [id, staleBefore],
+  );
+  return rows.length > 0;
+}
+
+// Atomically claims a pending handoff while the session is still in AI mode with no active (non-expired) pending handoff.
+export async function claimPendingHandoff(id: string, pending: PendingHandoff, idleMinutes: number): Promise<boolean> {
+  const now = Date.now();
+  const stamped: PendingHandoff = { ...pending, createdAt: pending.createdAt ?? now };
+  const staleBefore = now - idleMinutes * 60_000;
+  const { rows } = await chatRuntime().db.query(
+    `UPDATE chat_sessions
+     SET pending_handoff = $2::jsonb, pending_action = NULL
+     WHERE id = $1 AND mode = 'ai'
+       AND (
+         pending_handoff IS NULL
+         OR COALESCE((pending_handoff->>'createdAt')::bigint, (EXTRACT(EPOCH FROM last_message_at) * 1000)::bigint, 0) <= $3
+       )
+     RETURNING id`,
+    [id, JSON.stringify(stamped), staleBefore],
+  );
+  return rows.length > 0;
+}
+
+export async function setCustomerContact(id: string, contact: string) {
+  await chatRuntime().db.query("UPDATE chat_sessions SET customer_contact = $2 WHERE id = $1", [id, contact]);
+}
+
+export async function setThread(id: string, thread: string) {
+  await chatRuntime().db.query("UPDATE chat_sessions SET handoff_thread = $2 WHERE id = $1", [id, thread]);
+}
+
+export async function addMessage(
+  sessionId: string,
+  role: StoredMessage["role"],
+  content: string,
+  reply?: { status: "complete" | "aborted" | "error"; model: string; promptTokens?: number; completionTokens?: number; staffNote?: string },
+  clearAction = false,
+  place?: Place,
+) {
+  const { rows } = await chatRuntime().db.query<{ id: number }>(
+    `WITH m AS (
+       INSERT INTO chat_messages (session_id, role, content, status, model, prompt_tokens, completion_tokens, staff_note)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $9) RETURNING id
+     ), s AS (UPDATE chat_sessions SET last_message_at = now(),
+         shared_location = COALESCE($10::jsonb, shared_location),
+         pending_action = CASE WHEN $8 THEN NULL ELSE pending_action END WHERE id = $1)
+     SELECT id::int AS id FROM m`,
+    [sessionId, role, content, reply?.status ?? null, reply?.model ?? null, reply?.promptTokens ?? null, reply?.completionTokens ?? null, clearAction, reply?.staffNote ?? null, place ?? null],
+  );
+  return rows[0].id;
+}
+
+export async function listMessages(sessionId: string) {
+  const { rows } = await chatRuntime().db.query<StoredMessage & { staff_note: string | null }>(
+    "SELECT id::int AS id, role, content, staff_note FROM chat_messages WHERE session_id = $1 ORDER BY id",
+    [sessionId],
+  );
+  return rows;
+}
+
+// Returns the newest N stored messages in chronological order (for supplying context to the model),
+// excluding failed or aborted assistant rows (such as "(no text)").
+export async function listRecentMessages(sessionId: string, limit: number) {
+  const { rows } = await chatRuntime().db.query<StoredMessage>(
+    `SELECT id::int AS id, role, content FROM (
+       SELECT id, role, content FROM chat_messages
+       WHERE session_id = $1 AND (role <> 'assistant' OR status = 'complete')
+       ORDER BY id DESC LIMIT $2
+     ) recent ORDER BY id ASC`,
+    [sessionId, limit],
+  );
+  return rows;
+}
+
+// Returns up to the newest `limit` non-error messages (user, complete assistant, agent) in chronological order.
+export async function listPublicMessages(sessionId: string, limit = 200) {
+  const { rows } = await chatRuntime().db.query<StoredMessage & { created_at: Date }>(
+    `SELECT id::int AS id, role, content, created_at FROM (
+       SELECT id, role, content, created_at
+       FROM chat_messages
+       WHERE session_id = $1 AND (role <> 'assistant' OR status = 'complete')
+       ORDER BY id DESC
+       LIMIT $2
+     ) recent
+     ORDER BY id ASC`,
+    [sessionId, limit],
+  );
+  return rows;
+}
+
+type ReplyQuery = { query: (statement: string, values: string[]) => Promise<{ rows: { content: string | null }[] }> };
+
+export async function lastCompletedReply(sessionId: string, db: ReplyQuery = chatRuntime().db) {
+  const { rows } = await db.query(
+    `SELECT CASE WHEN role = 'assistant' AND status = 'complete' THEN content END AS content
+     FROM chat_messages WHERE session_id = $1 ORDER BY id DESC LIMIT 1`,
+    [sessionId],
+  );
+  return rows[0]?.content ?? null;
+}
+
+export async function agentMessagesAfter(sessionId: string, afterId: number) {
+  const { rows } = await chatRuntime().db.query<StoredMessage>(
+    "SELECT id::int AS id, role, content FROM chat_messages WHERE session_id = $1 AND role = 'agent' AND id > $2 ORDER BY id",
+    [sessionId, afterId],
+  );
+  return rows;
+}
+
+type PurgeDb = Pick<ChatDb, "query">;
+export type ChannelPurge = (db: PurgeDb) => Promise<void>;
+
+// Expire messages even in long-running chats. A ticket can outlive its chat.
+export async function purgeChat(db: PurgeDb = chatRuntime().db, channelPurges: readonly ChannelPurge[] = []) {
+  await db.query(`UPDATE chat_sessions SET shared_location = NULL
+    WHERE (shared_location->>'timestamp')::double precision < extract(epoch from now() - interval '365 days') * 1000`);
+  for (const purge of channelPurges) await purge(db);
+  await db.query("DELETE FROM chat_messages WHERE created_at < now() - interval '365 days'");
+  await db.query(`DELETE FROM chat_sessions s
+    WHERE last_message_at < now() - interval '365 days'
+      AND NOT EXISTS (SELECT FROM chat_messages WHERE session_id = s.id)`);
+}

@@ -1,0 +1,82 @@
+# n2n-chat
+
+Version `0.1.0` (private packages, `UNLICENSED`).
+
+Site-agnostic AI customer support chat building blocks split into three standalone TypeScript packages: a server core, a Telegram handoff and customer-bot adapter, and a React web chat widget.
+
+## Packages
+
+| Package | Path | Purpose | Dependencies |
+| --- | --- | --- | --- |
+| `@n2ns/chat-core` | [`packages/chat-core`](./packages/chat-core) | Session and message storage, OpenAI-compatible LLM client, single-turn AI orchestration, human handoff orchestration, web presence and idle handback, Redis rate limiting, contact extraction, Fastify HTTP/SSE routes, and `schema/core.sql` | Peer: `fastify` (`^5.0.0`), `pg` (`^8.0.0`) |
+| `@n2ns/chat-telegram` | [`packages/chat-telegram`](./packages/chat-telegram) | Telegram Bot API client, support supergroup forum-topic handoff channel (`HandoffChannel`), Telegram mapping and idempotency store, Fastify webhook route (both support group and private customer bot), and `schema/telegram.sql` | `@n2ns/chat-core` (`file:../chat-core`); Peer: `fastify` (`^5.0.0`), `pg` (`^8.0.0`) |
+| `@n2ns/chat-widget` | [`packages/chat-widget`](./packages/chat-widget) | Framework-agnostic React chat widget (`ChatWidget`) and overridable CSS variables (`styles.css`) targeting `@n2ns/chat-core` routes | Peer: `react` (`^19.0.0`), `react-dom` (`^19.0.0`) |
+
+Each package manages its own `package.json`, `package-lock.json`, `tsconfig.json`, `npm run build`, and `npm test` (no workspace manager is used; `@n2ns/chat-telegram` references `@n2ns/chat-core` via `file:../chat-core`).
+
+## Package Relationships
+
+- `@n2ns/chat-core` owns the shared runtime singleton (`setChatRuntime` / `chatRuntime`), database contract (`ChatDb`), Redis contract (`ChatRedis`), LLM contract (`LlmClient`), and plugin interfaces (`TurnPlugin`, `HandoffPlugin`, `HandoffChannel`).
+- `@n2ns/chat-telegram` builds on `@n2ns/chat-core` to provide a ready-to-use `HandoffChannel` (`telegramChannel`), a Bot API client (`createTelegramBot`), Telegram-specific persistence (`@n2ns/chat-telegram/store`), and the `POST /telegram/webhook` Fastify plugin (`telegramWebhook`).
+- `@n2ns/chat-widget` connects from the browser to the HTTP and SSE endpoints registered by `@n2ns/chat-core/routes` (`POST /chat`, `POST /chat/handoff`, `GET /chat/:sessionId/messages`, `GET /chat/:sessionId/events`).
+
+## Integration Overview
+
+1. **Initialize PostgreSQL schema**:
+   - Run `packages/chat-core/schema/core.sql` first (`chat_sessions`, `chat_messages`).
+   - If using Telegram, run `packages/chat-telegram/schema/telegram.sql` next (`chat_telegram_customers`, `chat_telegram_agent_updates`, `chat_telegram_closes`, `chat_telegram_rejections`, `chat_telegram_customer_updates`).
+2. **Register the core runtime once at startup**:
+   - Call `setChatRuntime({ db, redis, llm, turn, handoff, channel })` from `@n2ns/chat-core/runtime` with:
+     - `db` (`ChatDb`): PostgreSQL pool/client implementing `query(text, values)`.
+     - `redis` (`ChatRedis`): Redis client implementing `isReady` and `withCommandOptions(...).eval(...)`.
+     - `llm` (`LlmClient`): OpenAI-compatible client via `createOpenAiClient()` from `@n2ns/chat-core/llm` or a custom implementation.
+     - `turn` (`TurnPlugin`): locale detection, rate-limit and contact rules, turn lifecycle hooks (`beforeModel`, `keepsPendingAction`, `modelRequest`, `selectCalls`, `finalize`, `failureNote`), and customer-facing notices.
+     - `handoff` (`HandoffPlugin`): topic label resolver, staff-side copy (including `staff.historyLine(role, content)`), and presence notices.
+     - `channel` (`HandoffChannel`): thread-based handoff channel such as `telegramChannel` from `@n2ns/chat-telegram/channel`.
+3. **Configure Telegram (optional)**:
+   - Call `setTelegramChat({ bot, webhookSecret, supportChatId, botTexts, notices? })` from `@n2ns/chat-telegram/settings`.
+   - Register `telegramWebhook` from `@n2ns/chat-telegram/webhook` on Fastify, and pass `purgeTelegramUpdates` into `purgeChat()`.
+4. **Mount web routes, background tasks, and widget**:
+   - Register `chatRoutes` from `@n2ns/chat-core/routes` on Fastify.
+   - Start background jobs with `startPresence(logger)` from `@n2ns/chat-core/presence` and periodic `purgeChat()` from `@n2ns/chat-core/store`.
+   - In the frontend, render `<ChatWidget />` from `@n2ns/chat-widget` and import `@n2ns/chat-widget/styles.css`.
+5. **Graceful shutdown order**:
+   1. Stop accepting new HTTP requests and wait for all active SSE connections to close and their close callbacks to finish (for example, `await app.close()`).
+   2. Call `stopPresence()` from `@n2ns/chat-core/presence` to clear the idle sweep interval and all pending away-notice timers (any SSE close callback firing after `stopPresence()` would schedule a new away timer).
+   3. Close the PostgreSQL pool and Redis client.
+
+See each package README for full API and configuration details:
+- [`packages/chat-core/README.md`](./packages/chat-core/README.md)
+- [`packages/chat-telegram/README.md`](./packages/chat-telegram/README.md)
+- [`packages/chat-widget/README.md`](./packages/chat-widget/README.md)
+
+## Build and Test
+
+Requires Node.js 24 or later. Build `@n2ns/chat-core` before `@n2ns/chat-telegram`:
+
+```bash
+# 1. Core (unit tests + optional empty-database integration test)
+cd packages/chat-core
+npm ci
+npm run build
+npm test
+
+# Full core integration test against an empty PostgreSQL database
+createdb n2n_chat_core_test
+CHAT_CORE_TEST_DATABASE_URL="postgres:///n2n_chat_core_test?host=/var/run/postgresql" npm test
+dropdb n2n_chat_core_test
+
+# 2. Telegram adapter
+cd ../chat-telegram
+npm ci
+npm run build
+npm test
+
+# 3. React chat widget
+cd ../chat-widget
+npm ci
+npm run build
+npm test
+```
+
+Verify tarball contents for any package with `npm pack --dry-run` inside its directory.

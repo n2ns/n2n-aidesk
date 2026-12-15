@@ -1,0 +1,163 @@
+import { randomUUID } from "node:crypto";
+import { chatRuntime } from "@n2ns/chat-core/runtime";
+import type { Channel, Mode, Session } from "@n2ns/chat-core/store";
+import type { ChatDb } from "@n2ns/chat-core/types";
+
+export type TelegramSession = Session & { telegram_chat_id: number | null };
+
+// Preserve PostgreSQL's timestamp precision when binding an update to a handoff.
+export type ThreadSession = {
+  id: string;
+  channel?: Channel;
+  mode: Mode;
+  human_since: string | null;
+  telegram_chat_id?: number | null;
+};
+
+const SESSION_WITH_TELEGRAM = "s.id, s.channel, s.locale, s.mode, s.handoff_thread, tc.telegram_chat_id::bigint AS telegram_chat_id, s.shared_location, s.pending_action->>'version' AS draft_version, s.customer_contact, s.pending_handoff, s.last_message_at";
+
+type RawTelegramSession = Omit<TelegramSession, "telegram_chat_id"> & { telegram_chat_id?: string | number | null };
+
+function parseTelegramSession(row: RawTelegramSession | undefined): TelegramSession | undefined {
+  if (!row) return undefined;
+  return {
+    ...row,
+    telegram_chat_id: row.telegram_chat_id === null || row.telegram_chat_id === undefined ? null : Number(row.telegram_chat_id),
+  };
+}
+
+// Creates or reuses the customer's Telegram private chat session.
+// On concurrent first messages for the same telegram_chat_id, the unique constraint rolls back the duplicate insert.
+export async function ensureTelegramSession(telegramChatId: number, locale: string): Promise<TelegramSession> {
+  const { db } = chatRuntime();
+  const updateExisting = () => db.query<RawTelegramSession>(
+    `UPDATE chat_sessions s
+     SET locale = $2
+     FROM chat_telegram_customers tc
+     WHERE tc.session_id = s.id AND tc.telegram_chat_id = $1
+     RETURNING ${SESSION_WITH_TELEGRAM}`,
+    [telegramChatId, locale],
+  );
+  const existing = await updateExisting();
+  if (existing.rows[0]) return parseTelegramSession(existing.rows[0])!;
+  try {
+    const { rows } = await db.query<RawTelegramSession>(
+      `WITH s AS (
+         INSERT INTO chat_sessions (id, channel, locale) VALUES ($1, 'telegram', $2)
+         RETURNING id, channel, locale, mode, handoff_thread, shared_location, pending_action->>'version' AS draft_version, customer_contact, pending_handoff, last_message_at
+       ), tc AS (
+         INSERT INTO chat_telegram_customers (session_id, telegram_chat_id)
+         SELECT id, $3 FROM s
+         RETURNING telegram_chat_id
+       )
+       SELECT s.*, tc.telegram_chat_id::bigint AS telegram_chat_id FROM s, tc`,
+      [randomUUID(), locale, telegramChatId],
+    );
+    return parseTelegramSession(rows[0])!;
+  } catch (err) {
+    const pgErr = err as { code?: string; constraint?: string };
+    if (pgErr.code === "23505" && pgErr.constraint === "chat_telegram_customers_telegram_chat_id_key") {
+      const winner = await updateExisting();
+      if (winner.rows[0]) return parseTelegramSession(winner.rows[0])!;
+    }
+    throw err;
+  }
+}
+
+export async function getSessionByTelegramChat(telegramChatId: number): Promise<TelegramSession | undefined> {
+  const { rows } = await chatRuntime().db.query<RawTelegramSession>(
+    `SELECT ${SESSION_WITH_TELEGRAM} FROM chat_sessions s JOIN chat_telegram_customers tc ON tc.session_id = s.id WHERE tc.telegram_chat_id = $1`,
+    [telegramChatId],
+  );
+  return parseTelegramSession(rows[0]);
+}
+
+// Claims an inbound customer Telegram update_id once so webhook retries do not double-process a message.
+export async function claimCustomerTelegramUpdate(sessionId: string, updateId: number) {
+  const { rowCount } = await chatRuntime().db.query(
+    `INSERT INTO chat_telegram_customer_updates (telegram_update_id, session_id) VALUES ($1, $2)
+     ON CONFLICT (telegram_update_id) DO NOTHING`,
+    [updateId, sessionId],
+  );
+  return rowCount === 1;
+}
+
+export async function sessionByThread(thread: string) {
+  const { rows } = await chatRuntime().db.query<Omit<ThreadSession, "telegram_chat_id"> & { telegram_chat_id?: string | number | null }>(
+    `SELECT s.id, s.channel, s.mode, s.human_since::text, tc.telegram_chat_id::bigint AS telegram_chat_id
+     FROM chat_sessions s
+     LEFT JOIN chat_telegram_customers tc ON tc.session_id = s.id
+     WHERE s.handoff_thread = $1`,
+    [thread],
+  );
+  const row = rows[0];
+  if (!row) return undefined;
+  return {
+    ...row,
+    telegram_chat_id: row.telegram_chat_id === null || row.telegram_chat_id === undefined ? null : Number(row.telegram_chat_id),
+  } as ThreadSession;
+}
+
+// Consume the command even while AI is active so a retry cannot close a later handoff.
+export async function closeFromTelegram(session: ThreadSession, updateId: number) {
+  const { rowCount } = await chatRuntime().db.query(
+    `WITH received AS (
+       INSERT INTO chat_telegram_closes (session_id, telegram_update_id) VALUES ($1, $2)
+       ON CONFLICT (telegram_update_id) DO NOTHING RETURNING session_id
+     )
+     UPDATE chat_sessions SET mode='ai', shared_location=NULL, pending_action=NULL, pending_handoff=NULL,
+       human_since=NULL, away_notice=NULL
+     WHERE id=(SELECT session_id FROM received) AND mode='human' AND mode=$3
+       AND human_since IS NOT DISTINCT FROM $4::timestamptz`,
+    [session.id, updateId, session.mode, session.human_since],
+  );
+  return rowCount === 1;
+}
+
+// Lock the session row before inserting so a staff reply after an idle handback or /close
+// atomically reopens the session to human mode. Retries of an already delivered (or legacy
+// rejected) update_id remain idempotent no-ops and never reopen a closed session.
+export async function addAgentMessage(session: ThreadSession, content: string, updateId: number) {
+  try {
+    const { rows } = await chatRuntime().db.query<{ id: number | null; reopened: boolean }>(
+      `WITH target AS (
+         SELECT id, mode FROM chat_sessions WHERE id=$1 FOR UPDATE
+       ), eligible AS (
+         SELECT id, mode FROM target
+         WHERE NOT EXISTS (SELECT 1 FROM chat_telegram_rejections WHERE telegram_update_id=$3)
+           AND NOT EXISTS (SELECT 1 FROM chat_telegram_agent_updates WHERE telegram_update_id=$3)
+       ), m AS (
+         INSERT INTO chat_messages (session_id, role, content)
+         SELECT id, 'agent', $2 FROM eligible
+         RETURNING id
+       ), u AS (
+         INSERT INTO chat_telegram_agent_updates (telegram_update_id, message_id)
+         SELECT $3, id FROM m
+         RETURNING message_id
+       ), s AS (
+         UPDATE chat_sessions
+         SET last_message_at = now(),
+             mode = 'human',
+             shared_location = CASE WHEN mode = 'ai' THEN NULL ELSE shared_location END,
+             pending_action = CASE WHEN mode = 'ai' THEN NULL ELSE pending_action END,
+             pending_handoff = CASE WHEN mode = 'ai' THEN NULL ELSE pending_handoff END,
+             human_since = CASE WHEN mode = 'ai' THEN now() ELSE human_since END,
+             away_notice = CASE WHEN mode = 'ai' THEN NULL ELSE away_notice END
+         WHERE id = $1 AND EXISTS (SELECT 1 FROM u)
+       )
+       SELECT (SELECT id::int FROM m) AS id,
+              (EXISTS (SELECT 1 FROM u) AND (SELECT mode FROM target) = 'ai') AS reopened`,
+      [session.id, content, updateId],
+    );
+    const row = rows[0];
+    return row?.id == null ? null : { id: row.id, reopened: row.reopened };
+  } catch (err) {
+    const pgErr = err as { code?: string; constraint?: string };
+    if (pgErr.code === "23505" && pgErr.constraint === "chat_telegram_agent_updates_pkey") return null;
+    throw err;
+  }
+}
+
+export async function purgeTelegramUpdates(db: Pick<ChatDb, "query"> = chatRuntime().db) {
+  await db.query("DELETE FROM chat_telegram_customer_updates WHERE created_at < now() - interval '365 days'");
+}

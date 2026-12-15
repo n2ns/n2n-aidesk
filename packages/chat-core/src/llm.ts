@@ -1,0 +1,145 @@
+import type { JsonReply, JsonRequest, LlmClient, ModelRequest, StreamEvent, ToolCall, ToolSpec } from "./types.js";
+
+const STREAM_TIMEOUT_MS = 25_000;
+
+export type OpenAiClientOptions = {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  maxTokens: number;
+  extraBody?: Record<string, unknown>;
+  onHttpError?: (status: number) => void;
+};
+
+type ToolCallFragment = {
+  index?: number;
+  function?: { name?: string; arguments?: string };
+};
+
+function toOpenAiTool(tool: ToolSpec) {
+  return {
+    type: "function",
+    function: {
+      name: tool.name,
+      description: tool.description,
+      parameters: tool.parameters,
+    },
+  };
+}
+
+export function createOpenAiClient(options: OpenAiClientOptions): LlmClient {
+  const endpoint = `${options.baseUrl.replace(/\/+$/, "")}/chat/completions`;
+  const headers = {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${options.apiKey}`,
+  };
+
+  return {
+    model: options.model,
+
+    async stream(request: ModelRequest, signal: AbortSignal): Promise<AsyncGenerator<StreamEvent>> {
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: options.model,
+          messages: [{ role: "system", content: request.system }, ...request.messages],
+          stream: true,
+          temperature: 0,
+          max_tokens: options.maxTokens,
+          ...(request.tools?.length ? { tools: request.tools.map(toOpenAiTool) } : {}),
+          ...(request.forceTool ? { tool_choice: { type: "function", function: { name: request.forceTool } } } : {}),
+          ...options.extraBody,
+        }),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(STREAM_TIMEOUT_MS)]),
+      });
+      if (!res.ok) options.onHttpError?.(res.status);
+      if (!res.ok || !res.body) throw new Error(`LLM returned HTTP ${res.status}`);
+      const events = streamEvents(res.body, request.handoffTool);
+      const first = await events.next();
+      if (first.done) throw new Error("LLM returned nothing");
+      return (async function* () {
+        yield first.value;
+        yield* events;
+      })();
+    },
+
+    async json(request: JsonRequest, signal: AbortSignal): Promise<JsonReply> {
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: options.model,
+          temperature: 0,
+          response_format: { type: "json_object" },
+          ...options.extraBody,
+          max_tokens: request.maxTokens,
+          messages: [
+            { role: "system", content: request.system },
+            { role: "user", content: request.user },
+          ],
+        }),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(request.timeoutMs)]),
+      });
+      if (!response.ok) {
+        throw Object.assign(new Error(`LLM JSON request returned HTTP ${response.status}`), { status: response.status });
+      }
+      const result = await response.json();
+      return {
+        content: result.choices?.[0]?.message?.content ?? "",
+        promptTokens: result.usage?.prompt_tokens ?? 0,
+        completionTokens: result.usage?.completion_tokens ?? 0,
+      };
+    },
+  };
+}
+
+// Turns OpenAI-compatible SSE chunks into text, handoff, tool batches and usage events.
+async function* streamEvents(body: ReadableStream<Uint8Array>, handoffTool?: string): AsyncGenerator<StreamEvent> {
+  const decoder = new TextDecoder();
+  let buf = "";
+  let finished = false;
+  let handoff = false;
+  const calls = new Map<number | undefined, ToolCall>();
+  for await (const chunk of body) {
+    buf += decoder.decode(chunk, { stream: true });
+    let nl;
+    while ((nl = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line.startsWith("data:")) continue;
+      const data = line.slice(5).trim();
+      if (data === "[DONE]") {
+        if (!finished) throw new Error("LLM omitted the finish reason");
+        return;
+      }
+      const json = JSON.parse(data);
+      if (json.error) throw new Error("LLM stream failed");
+      const choice = json.choices?.[0];
+      if (choice?.finish_reason) {
+        if (!["stop", "tool_calls"].includes(choice.finish_reason)) throw new Error("LLM reply was incomplete");
+        finished = true;
+      }
+      const delta = choice?.delta;
+      if (delta?.content) yield { type: "text", text: delta.content };
+      const fragments = (delta?.tool_calls ?? []) as ToolCallFragment[];
+      if (handoffTool && !handoff && fragments.some((fragment) => fragment.function?.name === handoffTool)) {
+        handoff = true;
+        yield { type: "handoff" };
+      }
+      for (const fragment of fragments) {
+        const call = calls.get(fragment.index) ?? { name: "", args: "" };
+        call.name += fragment.function?.name ?? "";
+        call.args += fragment.function?.arguments ?? "";
+        calls.set(fragment.index, call);
+      }
+      if (choice?.finish_reason === "tool_calls") {
+        const batch = [...calls.values()].filter((call) => call.name !== handoffTool);
+        if (batch.length > 0) yield { type: "tools", calls: batch };
+        calls.clear();
+      }
+      if (json.usage) yield { type: "usage", prompt: json.usage.prompt_tokens, completion: json.usage.completion_tokens };
+    }
+  }
+  throw new Error("LLM stream ended unexpectedly");
+}

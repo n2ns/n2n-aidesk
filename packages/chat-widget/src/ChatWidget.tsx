@@ -1,0 +1,837 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from "react";
+
+const MAX_HISTORY = 20; // the API accepts at most 20 messages
+const MAX_CHARS = 1000;
+const LOCATION_TIMEOUT = 15000;
+const DEFAULT_STORAGE_KEY = "chat-widget";
+
+export type ChatActionConfig = {
+  label: string;
+  message?: string;
+  className?: string;
+  storageFlag?: string;
+};
+
+export type ChatContactInfo = {
+  phone?: string;
+  telHref?: (phone: string) => string;
+};
+
+export type ChatStrings = {
+  open: string;
+  openUnread: (count: number) => string;
+  close: string;
+  title: string;
+  sub: string;
+  subHuman: string;
+  greeting: string;
+  placeholder: string;
+  send: string;
+  typing: string;
+  error: string;
+  note: string;
+  human: string;
+  humanJoined: string;
+  humanEnded: string;
+  agent: string;
+  humanError: string;
+  sendLocation?: string;
+  myLocation?: string;
+  locating?: string;
+  locationDenied?: string;
+  locationTimeout?: string;
+  locationUnavailable?: string;
+  locationUnsupported?: string;
+};
+
+export type ChatEventCallback = (event: string, data?: Record<string, string>) => void;
+
+export type ChatWidgetIcons = {
+  chat?: ReactNode;
+  pin?: ReactNode;
+  send?: ReactNode;
+  close?: ReactNode;
+};
+
+export type ChatWidgetProps = {
+  apiUrl: string;
+  locale: string;
+  strings: ChatStrings;
+  storageKey?: string;
+  onEvent?: ChatEventCallback;
+  contact?: ChatContactInfo;
+  enableLocation?: boolean;
+  actions?: Record<string, ChatActionConfig>;
+  icons?: ChatWidgetIcons;
+  children?: ReactNode | ((headerLauncher: ReactNode) => ReactNode);
+};
+
+async function chatLimitMessage(response: Response) {
+  if (response.status !== 429 || !response.headers.get("content-type")?.startsWith("application/json")) return null;
+  const { code, message } = await response.json();
+  return code === "chat_rate_limit" && typeof message === "string" ? message : null;
+}
+
+const defaultTelHref = (phone: string) => `tel:${phone.replace(/[^+\d]/g, "")}`;
+
+type Mode = "ai" | "human";
+type ChatLocation = Pick<GeolocationCoordinates, "latitude" | "longitude" | "accuracy"> & { timestamp: number };
+// agent: a reply from a person on the support team; notice: a line about the mode changing
+// pending: the AI reply still being written
+type Msg = {
+  at?: number;
+  role: "user" | "assistant" | "agent" | "notice";
+  content: string;
+  id?: number;
+  turnId?: string;
+  pending?: boolean;
+  isLocation?: boolean;
+  action?: string;
+};
+// seen: the id of the newest reply from the support team that the customer has had on screen
+// everHuman: true once the conversation has ever been handed to a human, so page loads can check for late replies
+// rev: persisted cross-tab revision incremented on message/mode mutations so stale GET /messages never overwrites another tab's write
+// syncedMaxId: highest DB message id seen from GET /chat/:id/messages, used to ignore older truncated agent replies and bound SSE ?after=
+type Saved = { sessionId: string; msgs: Msg[]; mode: Mode; started: boolean; seen?: number; everHuman?: boolean; rev?: number; syncedMaxId?: number };
+
+const newestReply = (msgs: Msg[]) => msgs.reduce((max, m) => (m.role === "agent" ? Math.max(max, m.id ?? 0) : max), 0);
+const wasEverHuman = (saved: Saved) => Boolean(saved.everHuman || saved.mode === "human" || saved.msgs.some((m) => m.role === "agent" || m.role === "notice"));
+
+function resolveMessageAction(msg: Msg | undefined, actions?: Record<string, ChatActionConfig>): string | undefined {
+  if (!msg || !actions) return undefined;
+  if (msg.action && Object.hasOwn(actions, msg.action)) return msg.action;
+  for (const [key, config] of Object.entries(actions)) {
+    const flag = config.storageFlag;
+    if (flag && Object.hasOwn(msg, flag) && (msg as Record<string, unknown>)[flag] === true) {
+      return key;
+    }
+  }
+  return undefined;
+}
+
+function attachMessageAction(msg: Msg, actionKey: string, actions?: Record<string, ChatActionConfig>): Msg {
+  const flag = actions && Object.hasOwn(actions, actionKey) ? actions[actionKey].storageFlag : undefined;
+  return flag ? ({ ...msg, action: actionKey, [flag]: true } as Msg) : { ...msg, action: actionKey };
+}
+
+// Whether this tab is the one in front (always so on the server).
+function onVisibility(change: () => void) {
+  document.addEventListener("visibilitychange", change);
+  return () => document.removeEventListener("visibilitychange", change);
+}
+const pageVisible = () => document.visibilityState === "visible";
+
+function readSaved(storage: "localStorage" | "sessionStorage", storageKey: string) {
+  let raw: string | null;
+  try {
+    raw = window[storage].getItem(storageKey);
+  } catch {
+    return undefined;
+  }
+  try {
+    const saved = JSON.parse(raw ?? "null") as Saved | null;
+    if (!saved?.sessionId || !Array.isArray(saved.msgs)) return null;
+    const now = Date.now();
+    const fresh = saved.msgs.filter((m) => (m.at ?? now) >= now - 365 * 86400_000);
+    if (saved.msgs.length && !fresh.length) {
+      window[storage].removeItem(storageKey);
+      return null;
+    }
+    // Older clients did not timestamp messages. Date these once on first read.
+    if (fresh.length !== saved.msgs.length || fresh.some((m) => !m.at)) {
+      saved.msgs = fresh.map((m) => ({ ...m, at: m.at ?? now }));
+      try { window[storage].setItem(storageKey, JSON.stringify(saved)); } catch {}
+    }
+    return saved;
+  } catch {
+    return null;
+  }
+}
+
+// Serialize the initial ID and transcript updates across tabs of this origin.
+function withChatLock<T>(storageKey: string, action: () => T) {
+  return navigator.locks?.request(storageKey, action) ?? Promise.resolve(action());
+}
+
+function DefaultChatIcon() {
+  return (
+    <svg viewBox="0 0 24 24" className="ico" aria-hidden="true" focusable="false">
+      <path d="M21 14l-3 -3h-7a1 1 0 0 1 -1 -1v-6a1 1 0 0 1 1 -1h9a1 1 0 0 1 1 1v10" />
+      <path d="M14 15v2a1 1 0 0 1 -1 1h-7l-3 3v-10a1 1 0 0 1 1 -1h2" />
+    </svg>
+  );
+}
+
+function DefaultPinIcon() {
+  return (
+    <svg viewBox="0 0 24 24" className="ico" aria-hidden="true" focusable="false">
+      <path d="M9 11a3 3 0 1 0 6 0a3 3 0 0 0 -6 0" />
+      <path d="M17.657 16.657l-4.243 4.243a2 2 0 0 1 -2.827 0l-4.244 -4.243a8 8 0 1 1 11.314 0z" />
+    </svg>
+  );
+}
+
+function DefaultSendIcon() {
+  return (
+    <svg viewBox="0 0 24 24" className="ico" aria-hidden="true" focusable="false">
+      <path d="M5 12l14 0" />
+      <path d="M13 18l6 -6" />
+      <path d="M13 6l6 6" />
+    </svg>
+  );
+}
+
+function DefaultCloseIcon() {
+  return (
+    <svg viewBox="0 0 24 24" className="ico" aria-hidden="true" focusable="false">
+      <path d="M6 6l12 12M18 6L6 18" />
+    </svg>
+  );
+}
+
+export function ChatWidget({
+  apiUrl,
+  locale,
+  strings,
+  storageKey = DEFAULT_STORAGE_KEY,
+  onEvent,
+  contact,
+  enableLocation = false,
+  actions,
+  icons,
+  children,
+}: ChatWidgetProps) {
+  const stringsRef = useRef(strings);
+  useEffect(() => {
+    stringsRef.current = strings;
+  }, [strings]);
+  const actionsRef = useRef(actions);
+  useEffect(() => {
+    actionsRef.current = actions;
+  }, [actions]);
+
+  const [open, setOpen] = useState(false);
+  const [conversation, setConversation] = useState<Saved | null>(null);
+  const [pending, setPending] = useState<{ sessionId: string; msgs: Msg[] } | null>(null);
+  const { sessionId, mode = "ai", started } = conversation ?? {};
+  const savedMsgs = conversation?.msgs ?? [];
+  const unsaved = pending && pending.sessionId === sessionId ? pending.msgs : [];
+  const msgs = [...savedMsgs, ...unsaved.filter((message) => !savedMsgs.some((saved) =>
+    saved.turnId === message.turnId && saved.role === message.role))];
+  const lastReply = savedMsgs.at(-1);
+  const [input, setInput] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [locating, setLocating] = useState(false);
+  const [failed, setFailed] = useState("");
+  const fallbackPhone = contact?.phone ?? "";
+  const phonePosition = fallbackPhone ? failed.indexOf(fallbackPhone) : -1;
+  const formatTelHref = contact?.telHref ?? defaultTelHref;
+  const conversationRef = useRef<Saved | null>(null);
+  const locationRequest = useRef<symbol | null>(null);
+  const memoryOnly = useRef(false);
+  const mutationSeq = useRef(0);
+  const logRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const headerFab = useRef<HTMLButtonElement>(null);
+  const floatingFab = useRef<HTMLButtonElement>(null);
+  const panelRef = useRef<HTMLElement>(null);
+
+  const showConversation = useCallback((saved: Saved | null) => {
+    conversationRef.current = saved;
+    setConversation(saved);
+  }, []);
+
+  const latestConversation = useCallback(() => {
+    const stored = readSaved("localStorage", storageKey);
+    return memoryOnly.current || stored === undefined ? conversationRef.current : stored;
+  }, [storageKey]);
+
+  const saveConversation = useCallback((saved: Saved) => {
+    saved = { ...saved, msgs: saved.msgs.map((m) => m.at ? m : { ...m, at: Date.now() }) };
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(saved));
+      memoryOnly.current = false;
+    } catch {
+      // Keep the active chat usable when browser storage is unavailable or full.
+      memoryOnly.current = true;
+    }
+    showConversation(saved);
+  }, [showConversation, storageKey]);
+
+  const syncFromServer = useCallback(async (id: string, onlyIfHumanOrUnread = false) => {
+    const startedSeq = mutationSeq.current;
+    const startedRev = latestConversation()?.rev ?? 0;
+    try {
+      const res = await fetch(`${apiUrl}/chat/${id}/messages`, { cache: "no-store" });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        mode?: unknown;
+        hasEverHuman?: unknown;
+        messages?: Array<{ id?: unknown; role?: unknown; content?: unknown; at?: unknown }>;
+      };
+      if ((data.mode !== "ai" && data.mode !== "human") || !Array.isArray(data.messages)) return;
+      const serverMode: Mode = data.mode;
+      let serverMaxId = 0;
+      const serverMsgs: Msg[] = data.messages.flatMap((m) => {
+        if ((m.role !== "user" && m.role !== "assistant" && m.role !== "agent") || typeof m.content !== "string") return [];
+        const at = typeof m.at === "number" && Number.isFinite(m.at) ? m.at : Date.now();
+        if (typeof m.id === "number" && Number.isFinite(m.id) && m.id > serverMaxId) serverMaxId = m.id;
+        return [{
+          at,
+          role: m.role,
+          content: m.content,
+          ...(m.role === "agent" && typeof m.id === "number" ? { id: m.id } : {}),
+        }];
+      });
+      await withChatLock(storageKey, () => {
+        const saved = latestConversation();
+        if (!saved || saved.sessionId !== id) return;
+        const concurrentMutation = mutationSeq.current !== startedSeq || (saved.rev ?? 0) !== startedRev;
+        const baselineSeen = saved.seen ?? newestReply(saved.msgs);
+        const serverNewest = newestReply(serverMsgs);
+        const localNewest = newestReply(saved.msgs);
+        if (onlyIfHumanOrUnread && (concurrentMutation || (serverMode !== "human" && serverNewest <= baselineSeen))) return;
+        const lastSaved = saved.msgs.at(-1);
+        const lastServer = serverMsgs.at(-1);
+        const lastSavedAction = lastSaved?.role === "assistant" ? resolveMessageAction(lastSaved, actionsRef.current) : undefined;
+        if (lastSaved && lastSavedAction && lastServer?.role === "assistant" && lastServer.content === lastSaved.content) {
+          serverMsgs[serverMsgs.length - 1] = attachMessageAction(
+            {
+              ...lastServer,
+              ...(lastSaved.turnId ? { turnId: lastSaved.turnId } : {}),
+            },
+            lastSavedAction,
+            actionsRef.current,
+          );
+        }
+        // Preserve only live SSE replies newer than the latest server message id (old replies truncated past the 200-row cap stay dropped).
+        const newerLocalAgents = saved.msgs.filter((m) => m.role === "agent" && (m.id ?? 0) > serverMaxId);
+        const localTurnMsgs: Msg[] = [];
+        if (concurrentMutation) {
+          // Match each saved message against at most one server slot via a consumed-index set so both
+          // duplicate identical questions and saveReply's splice(question+1, 0, assistant) reordering reconcile cleanly.
+          const consumed = new Set<number>();
+          const matchesServer = (s: Msg, m: Msg) =>
+            s.role === m.role &&
+            (s.content === m.content || Boolean(m.isLocation && m.role === "user" && s.content.startsWith(m.content) && s.content.includes("https://www.google.com/maps?q=")));
+          for (const m of saved.msgs) {
+            if (m.role === "notice") continue;
+            if (m.role === "agent") {
+              if (m.id !== undefined) {
+                const idx = serverMsgs.findIndex((s, i) => !consumed.has(i) && s.role === "agent" && s.id === m.id);
+                if (idx >= 0) consumed.add(idx);
+              }
+              continue;
+            }
+            if (m.turnId) {
+              const existingIdx = serverMsgs.findIndex((s, i) => !consumed.has(i) && s.role === m.role && s.turnId === m.turnId);
+              if (existingIdx >= 0) {
+                consumed.add(existingIdx);
+                continue;
+              }
+            }
+            const idx = serverMsgs.findIndex((s, i) => !consumed.has(i) && !s.turnId && matchesServer(s, m));
+            if (idx >= 0) {
+              if (m.turnId) serverMsgs[idx] = { ...serverMsgs[idx], turnId: m.turnId };
+              consumed.add(idx);
+            } else if (m.turnId) {
+              localTurnMsgs.push(m);
+            }
+          }
+        }
+        const mergedMsgs = [...serverMsgs, ...newerLocalAgents, ...localTurnMsgs];
+        const targetMode: Mode = concurrentMutation || localNewest > serverMaxId ? saved.mode : serverMode;
+        const updatedSyncedMaxId = Math.max(saved.syncedMaxId ?? 0, serverMaxId);
+        const merged: Saved = {
+          ...saved,
+          mode: targetMode,
+          started: saved.started || mergedMsgs.length > 0,
+          seen: baselineSeen,
+          everHuman: Boolean(saved.everHuman || data.hasEverHuman || targetMode === "human" || newestReply(mergedMsgs) > 0),
+          ...(updatedSyncedMaxId > 0 ? { syncedMaxId: updatedSyncedMaxId } : {}),
+          msgs: mergedMsgs,
+        };
+        saveConversation(merged);
+      });
+    } catch {
+      // Keep local transcript usable when offline or before a session exists on the server.
+    }
+  }, [apiUrl, latestConversation, saveConversation, storageKey]);
+
+  const openChat = () => {
+    setOpen(true);
+    onEvent?.("chat_open");
+    void withChatLock(storageKey, () => {
+      const saved = latestConversation();
+      const legacy = readSaved("sessionStorage", storageKey);
+      let active = saved;
+      if (!saved && legacy && (legacy.started || legacy.msgs.some((message) => !message.pending))) {
+        active = { ...legacy, msgs: legacy.msgs.filter((message) => !message.pending) };
+        saveConversation(active);
+      } else showConversation(saved);
+      if (!memoryOnly.current) {
+        try { sessionStorage.removeItem(storageKey); } catch {}
+      }
+      if (active?.started) void syncFromServer(active.sessionId, false);
+    });
+  };
+
+  const startConversation = () => withChatLock(storageKey, () => {
+    const saved = latestConversation();
+    if (saved) {
+      showConversation(saved);
+      return saved;
+    }
+
+    // Merely opening the chat should not replace a conversation a legacy tab can still restore.
+    const created: Saved = { sessionId: crypto.randomUUID(), msgs: [], mode: "ai", started: false };
+    saveConversation(created);
+    return created;
+  });
+
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if ((open || conversationRef.current) && (event.key === storageKey || event.key === null)) {
+        showConversation(latestConversation());
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [open, latestConversation, showConversation, storageKey]);
+
+  // A conversation that is with a person is followed from the moment a page loads, with the chat window closed:
+  // the support team sees the customer online, and a reply shows on the chat button. A session that was handed to
+  // a person before (now cached as AI) makes a single one-shot check for late replies without opening an idle SSE
+  // stream; a pure-AI session makes no network request until the chat window is opened.
+  useEffect(() => {
+    void withChatLock(storageKey, () => {
+      const saved = latestConversation();
+      if (!saved?.started) return;
+      if (saved.mode === "human") {
+        // saved before replies were counted: the ones it holds have been read
+        if (saved.seen === undefined) saveConversation({ ...saved, seen: newestReply(saved.msgs), everHuman: true });
+        else showConversation(saved);
+        return;
+      }
+      if (wasEverHuman(saved)) {
+        void syncFromServer(saved.sessionId, true);
+      }
+    });
+  }, [latestConversation, saveConversation, showConversation, storageKey, syncFromServer]);
+
+  const remember = useCallback((id: string, update: (saved: Saved) => Saved, countMutation = true) => withChatLock(storageKey, () => {
+    if (conversationRef.current?.sessionId !== id) return;
+    const saved = latestConversation();
+    if (saved?.sessionId !== id) {
+      showConversation(saved);
+      return;
+    }
+    const updated = update(saved);
+    if (updated === saved) showConversation(saved);
+    else if (countMutation) {
+      mutationSeq.current++;
+      saveConversation({ ...updated, rev: (saved.rev ?? 0) + 1 });
+    } else {
+      saveConversation(updated);
+    }
+  }), [latestConversation, saveConversation, showConversation, storageKey]);
+
+  const withMode = useCallback((saved: Saved, targetMode: Mode): Saved => {
+    if (targetMode === saved.mode) return saved;
+    return {
+      ...saved,
+      mode: targetMode,
+      everHuman: saved.everHuman || targetMode === "human",
+      msgs: [...saved.msgs, { role: "notice", content: targetMode === "human" ? stringsRef.current.humanJoined : stringsRef.current.humanEnded }],
+    };
+  }, []);
+
+  // replies from the support team and mode changes arrive as server-sent events
+  useEffect(() => {
+    if (!started || !sessionId) return;
+    const afterId = Math.max(
+      conversationRef.current?.msgs.reduce((max, m) => m.role === "agent" ? Math.max(max, m.id ?? 0) : max, 0) ?? 0,
+      conversationRef.current?.seen ?? 0,
+      conversationRef.current?.syncedMaxId ?? 0,
+    );
+    const events = new EventSource(`${apiUrl}/chat/${sessionId}/events?after=${afterId}`);
+    events.addEventListener("mode", (e) => {
+      const { mode: targetMode } = JSON.parse(e.data);
+      void remember(sessionId, (saved) => withMode(saved, targetMode));
+    });
+    events.addEventListener("message", (e) => {
+      const id = Number(e.lastEventId);
+      const { content } = JSON.parse(e.data);
+      void remember(sessionId, (saved) =>
+        id <= (saved.syncedMaxId ?? 0) || saved.msgs.some((message) => message.role === "agent" && message.id === id)
+          ? saved
+          : { ...saved, msgs: [...saved.msgs, { role: "agent", content, id }] });
+    });
+    return () => events.close();
+  }, [apiUrl, started, sessionId, remember, withMode]);
+
+  useEffect(() => {
+    if (open) logRef.current?.scrollTo({ top: logRef.current.scrollHeight });
+  }, [open, conversation?.msgs, pending, failed]);
+
+  useEffect(() => {
+    if (open) inputRef.current?.focus();
+  }, [open]);
+
+  // Replies from the support team count as unread until the customer has them on screen: the chat window open,
+  // in the tab that is in front. A window left open in a tab behind does not mark them read for the other tabs.
+  const visible = useSyncExternalStore(onVisibility, pageVisible, () => true);
+  const newest = newestReply(savedMsgs);
+  const seen = conversation?.seen ?? 0;
+  const unread = open ? 0 : savedMsgs.filter((m) => m.role === "agent" && (m.id ?? 0) > seen).length;
+  useEffect(() => {
+    if (open && visible && sessionId && newest > seen) void remember(sessionId, (saved) => ({ ...saved, seen: newest }), false);
+  }, [open, visible, sessionId, newest, seen, remember]);
+
+  // On phones the panel fills the screen. While it is open the page behind does not scroll, and the
+  // panel follows the part of the screen that stays visible, so the input is not left under the on-screen keyboard.
+  useEffect(() => {
+    if (!open) return;
+    const panel = panelRef.current!, view = window.visualViewport;
+    const fit = () => {
+      panel.style.setProperty("--chat-top", `${view!.offsetTop}px`);
+      panel.style.setProperty("--chat-height", `${view!.height}px`);
+    };
+    // filling the screen, the chat is modal (Tab stays inside it, see the panel's onKeyDown)
+    const phone = window.matchMedia("(max-width: 1100px)");
+    const modal = () => (phone.matches ? panel.setAttribute("aria-modal", "true") : panel.removeAttribute("aria-modal"));
+    modal();
+    phone.addEventListener("change", modal);
+    document.body.classList.add("chat-open");
+    if (view) {
+      fit();
+      view.addEventListener("resize", fit);
+      view.addEventListener("scroll", fit);
+    }
+    return () => {
+      document.body.classList.remove("chat-open");
+      phone.removeEventListener("change", modal);
+      panel.removeAttribute("aria-modal");
+      view?.removeEventListener("resize", fit);
+      view?.removeEventListener("scroll", fit);
+    };
+  }, [open]);
+
+  useEffect(() => () => { locationRequest.current = null; }, []);
+
+  const stopLocating = () => {
+    locationRequest.current = null;
+    setLocating(false);
+  };
+
+  const close = () => {
+    stopLocating();
+    setOpen(false);
+    const launcher = headerFab.current?.getClientRects().length ? headerFab.current : floatingFab.current;
+    launcher?.focus();
+  };
+
+  async function send(text: string, location?: ChatLocation, review?: Msg) {
+    if (!text || busy) return;
+    stopLocating();
+    setBusy(true);
+    const current = await startConversation();
+    const { sessionId: activeSessionId } = current;
+    // Never confirm a different summary that another tab just saved.
+    const reviewAction = resolveMessageAction(review, actionsRef.current);
+    const currentLast = current.msgs.at(-1);
+    const currentAction = resolveMessageAction(currentLast, actionsRef.current);
+    if (review && (current.mode !== "ai" || currentLast?.turnId !== review.turnId ||
+        currentLast?.content !== review.content || !reviewAction || currentAction !== reviewAction)) {
+      setBusy(false);
+      return;
+    }
+    const mine: Msg = { role: "user", content: text, turnId: crypto.randomUUID(), ...(location && { isLocation: true }) };
+    const history = [...current.msgs, mine];
+    let assistant: Msg = { role: "assistant", content: "", turnId: mine.turnId };
+    setPending({ sessionId: activeSessionId, msgs: current.mode === "human" ? [mine] : [mine, assistant] });
+    if (!location && !review) setInput("");
+    setFailed("");
+    let reply = "";
+    let accepted = false;
+    const saveReply = () => remember(activeSessionId, (saved) => {
+      const question = saved.msgs.findIndex((message) => message.turnId === mine.turnId);
+      if (question < 0) return saved;
+      // Another tab may have sent its question before this answer finished streaming.
+      const updatedMsgs = saved.msgs.slice();
+      updatedMsgs.splice(question + 1, 0, { ...assistant, content: reply });
+      return { ...saved, msgs: updatedMsgs };
+    });
+    try {
+      const res = await fetch(`${apiUrl}/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: activeSessionId,
+          locale,
+          // the support team's replies count as the service side, so the AI knows what they said;
+          // the API caps every message at MAX_CHARS, so long replies are cut and the chat can go on
+          messages: history
+            .filter((m) => m.role !== "notice")
+            .slice(-MAX_HISTORY)
+            .map((m) => ({
+              role: m.role === "user" ? "user" : "assistant",
+              content: m.content.slice(0, MAX_CHARS),
+              ...(m === mine && location && { location }),
+            })),
+        }),
+      });
+      const limit = await chatLimitMessage(res);
+      if (limit) {
+        setFailed(limit);
+        if (!location && !review) setInput(text);
+        return;
+      }
+      if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+      await remember(activeSessionId, (saved) => {
+        // A handoff event can arrive before the HTTP response that confirms this question.
+        const updatedMsgs = saved.msgs.slice();
+        const joined = current.mode === "ai" ? updatedMsgs.findIndex((m, i) => i >= current.msgs.length && m.role === "notice") : -1;
+        updatedMsgs.splice(joined < 0 ? updatedMsgs.length : joined, 0, mine);
+        return { ...saved, started: true, msgs: updatedMsgs };
+      });
+      accepted = true;
+      if (res.headers.get("content-type")?.startsWith("application/json")) {
+        const { mode: targetMode } = await res.json();
+        await remember(activeSessionId, (saved) => withMode(saved, targetMode));
+        return;
+      }
+      const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        reply += value;
+        setPending({ sessionId: activeSessionId, msgs: [{ ...assistant, content: reply }] });
+      }
+      if (!reply) throw new Error("empty reply");
+      const actionHeader = res.headers.get("X-Chat-Action");
+      if (actionHeader && actionsRef.current && Object.hasOwn(actionsRef.current, actionHeader)) {
+        assistant = attachMessageAction(assistant, actionHeader, actionsRef.current);
+      }
+      await saveReply();
+    } catch {
+      setFailed(stringsRef.current.error);
+      if (reply) {
+        await saveReply();
+      } else if (!accepted && !location && !review) {
+        setInput(text);
+      }
+    } finally {
+      setPending(null);
+      setBusy(false);
+    }
+  }
+
+  function sendLocation() {
+    if (!enableLocation || busy || locationRequest.current) return;
+    const geolocation = navigator.geolocation;
+    if (!geolocation) {
+      setFailed(stringsRef.current.locationUnsupported ?? "");
+      return;
+    }
+
+    const request = Symbol();
+    locationRequest.current = request;
+    setLocating(true);
+    setFailed("");
+
+    const finishLocation = () => {
+      if (locationRequest.current !== request) return false;
+      stopLocating();
+      return true;
+    };
+
+    geolocation.getCurrentPosition(({ coords: { latitude, longitude, accuracy }, timestamp }) => {
+      if (finishLocation()) void send(stringsRef.current.myLocation ?? "", { latitude, longitude, accuracy, timestamp });
+    }, (error) => {
+      if (!finishLocation()) return;
+      if (error.code === 1) setFailed(stringsRef.current.locationDenied ?? "");
+      else if (error.code === 3) setFailed(stringsRef.current.locationTimeout ?? "");
+      else setFailed(stringsRef.current.locationUnavailable ?? "");
+    }, { enableHighAccuracy: true, timeout: LOCATION_TIMEOUT });
+  }
+
+  async function askForPerson() {
+    if (busy) return;
+    stopLocating();
+    setBusy(true);
+    setFailed("");
+    try {
+      const { sessionId: activeSessionId } = await startConversation();
+      const res = await fetch(`${apiUrl}/chat/handoff`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: activeSessionId, locale }),
+      });
+      const limit = await chatLimitMessage(res);
+      if (limit) {
+        setFailed(limit);
+        return;
+      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as { mode?: Mode; prompt?: string };
+      if (data.mode === "ai" && typeof data.prompt === "string") {
+        await remember(activeSessionId, (saved) => ({
+          ...saved,
+          started: true,
+          msgs: [...saved.msgs, { role: "assistant", content: data.prompt!, turnId: crypto.randomUUID() }],
+        }));
+        inputRef.current?.focus();
+        return;
+      }
+      await remember(activeSessionId, (saved) => withMode({ ...saved, started: true }, "human"));
+    } catch {
+      setFailed(stringsRef.current.humanError);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const chatIcon = icons?.chat ?? <DefaultChatIcon />;
+  const pinIcon = icons?.pin ?? <DefaultPinIcon />;
+  const sendIcon = icons?.send ?? <DefaultSendIcon />;
+  const closeIcon = icons?.close ?? <DefaultCloseIcon />;
+
+  const launcher = (ref: Ref<HTMLButtonElement>, className: string) => (
+    <button
+      ref={ref}
+      type="button"
+      className={className}
+      aria-expanded={open}
+      aria-controls="chat-panel"
+      aria-label={open ? strings.close : unread ? strings.openUnread(unread) : strings.open}
+      onClick={() => (open ? close() : openChat())}
+    >
+      {chatIcon}
+      {unread > 0 && <span className="chat-unread">{unread}</span>}
+    </button>
+  );
+
+  const pendingActionKey =
+    mode === "ai" &&
+    lastReply?.role === "assistant" &&
+    !pending
+      ? resolveMessageAction(lastReply, actions)
+      : undefined;
+  const pendingAction = pendingActionKey && actions ? actions[pendingActionKey] : null;
+
+  return (
+    <>
+      {typeof children === "function" ? children(launcher(headerFab, "chat-fab")) : children}
+      {launcher(floatingFab, "chat-fab chat-fab-floating")}
+      <section
+        ref={panelRef}
+        id="chat-panel"
+        className="chat-panel"
+        role="dialog"
+        aria-labelledby="chat-title"
+        hidden={!open}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") close();
+          if (e.key === "Tab" && e.currentTarget.hasAttribute("aria-modal")) {
+            const stops = e.currentTarget.querySelectorAll<HTMLElement>("button:not(:disabled), textarea, a[href]");
+            const first = stops[0], last = stops[stops.length - 1];
+            if (document.activeElement === (e.shiftKey ? first : last)) {
+              e.preventDefault();
+              (e.shiftKey ? last : first).focus();
+            }
+          }
+        }}
+      >
+        <header className="chat-head">
+          <div>
+            <strong id="chat-title">{strings.title}</strong>
+            <small>{mode === "human" ? strings.subHuman : strings.sub}</small>
+          </div>
+          {mode === "ai" && (
+            <button type="button" className="chat-human" onClick={askForPerson} disabled={busy}>{strings.human}</button>
+          )}
+          <button type="button" className="chat-x" aria-label={strings.close} onClick={close}>
+            {closeIcon}
+          </button>
+        </header>
+        <div className="chat-log" ref={logRef} aria-live="polite">
+          <p className="chat-msg bot">{strings.greeting}</p>
+          {msgs.map((m, i) =>
+            m.role === "notice" ? (
+              <p key={i} className="chat-msg sys">{m.content}</p>
+            ) : m.role === "agent" ? (
+              <p key={i} className="chat-msg agent"><small className="who">{strings.agent}</small>{m.content}</p>
+            ) : (
+              <p key={i} className={`chat-msg ${m.role === "user" ? "me" : "bot"}`}>
+                {m.isLocation ? <span className="chat-position">{pinIcon}{m.content}</span>
+                  : m.content || <span className="chat-dots" role="img" aria-label={strings.typing}><i /><i /><i /></span>}
+              </p>
+            ),
+          )}
+          {pendingAction && lastReply && (
+            <button
+              type="button"
+              className={[pendingAction.className, "chat-confirm"].filter(Boolean).join(" ")}
+              disabled={busy}
+              onClick={() => void send(pendingAction.message ?? pendingAction.label, undefined, lastReply)}
+            >
+              {pendingAction.label}
+            </button>
+          )}
+          {failed && (
+            <p className="chat-msg err" role="alert">
+              {phonePosition < 0 ? failed : (
+                <>
+                  {failed.slice(0, phonePosition)}
+                  <a
+                    href={formatTelHref(fallbackPhone)}
+                    onClick={() => onEvent?.("call_click", { place: "chat" })}
+                    style={{ textDecoration: "underline" }}
+                  >
+                    {fallbackPhone}
+                  </a>
+                  {failed.slice(phonePosition + fallbackPhone.length)}
+                </>
+              )}
+            </p>
+          )}
+        </div>
+        {enableLocation && (
+          <button type="button" className="chat-location" onClick={sendLocation} disabled={busy || locating} aria-busy={locating}>
+            {pinIcon} {locating ? strings.locating : strings.sendLocation}
+          </button>
+        )}
+        <form
+          className="chat-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void send(input.trim());
+          }}
+        >
+          <textarea
+            ref={inputRef}
+            rows={1}
+            maxLength={MAX_CHARS}
+            value={input}
+            placeholder={strings.placeholder}
+            aria-label={strings.placeholder}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                void send(input.trim());
+              }
+            }}
+          />
+          <button type="submit" className="chat-send" disabled={busy || !input.trim()} aria-label={strings.send}>
+            {sendIcon}
+          </button>
+        </form>
+        <small className="chat-note">{strings.note}</small>
+      </section>
+    </>
+  );
+}

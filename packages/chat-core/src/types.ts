@@ -1,0 +1,223 @@
+// Contracts shared by the generic chat core and the site plugin / handoff channel built on it.
+import type { QueryResult, QueryResultRow } from "pg";
+
+// Subset of pg.Pool / pg.Client used by the chat core and channel stores.
+export type ChatDb = {
+  query<R extends QueryResultRow = QueryResultRow>(text: string, values?: unknown[]): Promise<QueryResult<R>>;
+};
+
+// Subset of the node-redis client used by core/rate-limit.ts.
+export type ChatRedis = {
+  readonly isReady: boolean;
+  withCommandOptions(options: { timeout?: number; rejectInFlight?: boolean }): {
+    eval(script: string, options: { keys: string[]; arguments: string[] }): Promise<unknown>;
+  };
+};
+
+export type ChatMessage = { role: "user" | "assistant"; content: string };
+
+// A function the model may call. `parameters` is a JSON Schema object, passed to the model unchanged.
+export type ToolSpec = { name: string; description: string; parameters: Record<string, unknown> };
+
+// One complete tool call as the model sent it; `args` is the raw JSON argument text.
+export type ToolCall = { name: string; args: string };
+
+export type StreamEvent =
+  | { type: "text"; text: string }
+  // the handoff tool was called (emitted at most once per stream)
+  | { type: "handoff" }
+  // every other tool call of one finish_reason "tool_calls" batch, in order of first appearance
+  | { type: "tools"; calls: ToolCall[] }
+  | { type: "usage"; prompt: number; completion: number };
+
+export type ModelRequest = {
+  system: string;
+  messages: ChatMessage[];
+  // omitted or empty: the request carries no tools
+  tools?: ToolSpec[];
+  // forces this tool (tool_choice)
+  forceTool?: string;
+  // name of the tool that means "hand the conversation to a person"
+  handoffTool?: string;
+};
+
+export type JsonRequest = {
+  system: string;
+  user: string;
+  maxTokens: number;
+  timeoutMs: number;
+};
+
+export type JsonReply = { content: string; promptTokens: number; completionTokens: number };
+
+export interface LlmClient {
+  readonly model: string;
+  // Throws if the provider fails before its first event, so the caller can still answer with an error status.
+  stream(request: ModelRequest, signal: AbortSignal): Promise<AsyncGenerator<StreamEvent>>;
+  // A non-streamed reply whose content is a JSON object (response_format json_object).
+  // An HTTP failure throws an Error carrying the response `status`.
+  json(request: JsonRequest, signal: AbortSignal): Promise<JsonReply>;
+}
+
+// ---- Site plugin, handoff channel and runtime contracts ------------------------------------------------------------
+// Locales are plain strings in the core; a plugin narrows them to its own set at its boundary.
+
+export type Place = { latitude: number; longitude: number; accuracy?: number; timestamp?: number };
+export type ChatLogger = { error: (e: unknown) => void; warn: (message: string) => void };
+export type Role = "user" | "assistant" | "agent";
+
+// The settings the core itself reads; a site's settings object carries these and anything else it needs.
+export type CoreChatSettings = {
+  ipDaily: number;
+  sessionDaily: number;
+  messageMinute: number;
+  handoffMinute: number;
+  idleMinutes: number;
+};
+
+export type RateLimitOptions = { prefix: string; timezoneOffsetMs: number };
+export type RateLimitRejection = { window: "minute" | "day"; retryAfter: number };
+export type PhoneNormalizer = (raw: string) => { display: string; key: string } | null;
+export type ContactRules = {
+  normalizePhone?: PhoneNormalizer;
+  foldLocalDigits?: (raw: string) => string;
+  isPhoneStartToken?: (token: string) => boolean;
+};
+
+// The session as the core stores it (core/store.ts keeps the authoritative row type; this is what hooks may rely on).
+export type TurnSession = {
+  id: string;
+  channel?: string;
+  locale: string;
+  mode: "ai" | "human";
+  handoff_thread: string | null;
+  shared_location: Place | null;
+  draft_version: string | null;
+  customer_contact?: string | null;
+};
+
+// What one turn knows before the model is asked.
+export type TurnInput = {
+  session: TurnSession;
+  siteLocale: string;
+  language: string;
+  // the conversation as the client sent it, the customer's message last
+  messages: ChatMessage[];
+  lastContent: string;
+  // the customer's message as it is stored (with its shared location, see SitePlugin.formatStored)
+  stored: string;
+  place?: Place;
+  // the newest stored message if it is a complete assistant reply, else null
+  previous: string | null;
+  settings: CoreChatSettings;
+  signal: AbortSignal;
+  log: ChatLogger;
+};
+
+// action: response header X-Chat-Action for the web widget (e.g. "confirm-order")
+export type TurnResult =
+  | { kind: "reply"; text: string; action?: string }
+  | { kind: "forwarded" }
+  | { kind: "error"; statusCode: 409 | 502; error: string };
+
+// The model's draft after its stream ended.
+export type ModelDraft = {
+  text: string;
+  handoff: boolean;
+  calls: ToolCall[];
+};
+
+// The checked reply of a turn the model answered.
+export type FinalReply = {
+  text: string;
+  // "error": the checks failed; text is then the fallback the customer gets (usually with a handoff)
+  status: "complete" | "error";
+  handoff: boolean;
+  // the language the reply is in, when the checks changed it
+  locale?: string;
+  // shown to staff with the handoff summary
+  note?: string;
+  // a label for the handoff topic title (e.g. a site-specific subject or location)
+  label?: string;
+  // kept with the stored reply (chat_messages.staff_note) and shown to staff on a later handoff
+  staffNote?: string;
+  // tokens the checks used, added to the model's
+  usage?: { prompt: number; completion: number };
+  action?: string;
+  // store and return the reply even if the customer aborted (e.g. a submitted order)
+  keepOnAbort?: boolean;
+};
+
+// Everything that makes the chat one site's assistant: its knowledge, tools, checks and customer-facing texts.
+// A hook that answers a turn itself stores the customer's and its own messages through core/store.ts.
+export interface TurnPlugin {
+  readonly locales: readonly string[];
+  settings(): Promise<CoreChatSettings>;
+  languageOf(text: string, siteLocale: string): string;
+  // true if this reply asked for a place, so a Latin-script answer keeps the session's language
+  askedForPlace(reply: string | null): boolean;
+  // the stored form of a customer message, with its shared location
+  formatStored(content: string, place: Place | undefined, locale: string): string;
+  text: {
+    connecting: Record<string, string>;
+    askContact: Record<string, string>;
+    // the reply without its announcement of the handoff (kept as the lead of the contact question)
+    withoutHandoffAnnouncement(text: string, locale: string): string;
+  };
+  rateLimit: RateLimitOptions;
+  limitNotice(locale: string, rejection: RateLimitRejection, settings: CoreChatSettings): unknown;
+  contact: ContactRules;
+
+  // Answers the turn without the model (or fails it), or returns the state the later hooks of this turn get.
+  beforeModel(turn: TurnInput): Promise<{ result: TurnResult } | { state: unknown }>;
+  // whether storing this turn's customer message keeps chat_sessions.pending_action
+  keepsPendingAction(turn: TurnInput, state: unknown): boolean;
+  modelRequest(turn: TurnInput, state: unknown): Promise<Omit<ModelRequest, "messages">>;
+  // returns the tool calls accepted for this turn; an empty array drops the batch
+  selectCalls(state: unknown, calls: ToolCall[]): ToolCall[];
+  // userMessageId: the stored customer message of this turn
+  finalize(turn: TurnInput, state: unknown, draft: ModelDraft, userMessageId: number): Promise<FinalReply>;
+  // the staff note when the turn failed with an exception
+  failureNote(turn: TurnInput): string;
+}
+
+// Everything staff read in the handoff channel, in the staff's language.
+export interface HandoffPlugin {
+  // a short label for the topic title, from the conversation and the turn's note/label (e.g. a site-specific subject)
+  handoffLabel(history: { role: Role; content: string }[], note?: string, label?: string): Promise<string | null>;
+  staff: {
+    languageName: Record<string, string>;
+    historyLine(role: Role, content: string): string;
+    client(channel: string | undefined): string;
+    heading(channel: string | undefined): string;
+    source: { button: string; system: string; customerRequest: string };
+    replyHint: string;
+    contact(contact: string): string;
+    label(label: string): string;
+    // true if the note already names this label (then the label line is left out)
+    noteHasLabel(note: string, label: string): boolean;
+    history: string;
+    noHistory: string;
+    customer(text: string): string;
+    customerLocation(place: Place): string;
+    presence: { left: string; back: string; notThere: string; idle(minutes: number): string };
+  };
+}
+
+// Where conversations handed to a person go. A thread is the channel's own id, kept as text in chat_sessions.handoff_thread.
+export interface HandoffChannel {
+  readonly maxTitleLength: number;
+  openThread(title: string): Promise<string>;
+  renameThread(thread: string, title: string): Promise<void>;
+  post(thread: string, text: string): Promise<void>;
+  postLocation(thread: string, place: Place): Promise<void>;
+}
+
+export type ChatRuntime = {
+  db: ChatDb;
+  redis: ChatRedis;
+  llm: LlmClient;
+  turn: TurnPlugin;
+  handoff: HandoffPlugin;
+  channel: HandoffChannel;
+};
