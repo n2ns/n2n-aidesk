@@ -11,6 +11,19 @@ export type TelegramBotOptions = {
   timeoutMs?: number;
 };
 
+export type SendPartsOptions = {
+  skipParts?: number;
+  onPartSent?: (sentParts: number) => Promise<void> | void;
+};
+
+function resolveStartPart(skipParts: number | undefined, total: number): number {
+  if (skipParts === undefined) return 0;
+  if (!Number.isInteger(skipParts) || skipParts < 0) {
+    throw new RangeError("Telegram skipParts must be a non-negative integer");
+  }
+  return Math.min(skipParts, total);
+}
+
 export function createTelegramBot({ token, chatId, timeoutMs = DEFAULT_TELEGRAM_TIMEOUT_MS }: TelegramBotOptions) {
   if (!Number.isInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > MAX_TIMEOUT_MS) {
     throw new RangeError(`Telegram bot timeoutMs must be a positive integer <= ${MAX_TIMEOUT_MS}`);
@@ -41,15 +54,21 @@ export function createTelegramBot({ token, chatId, timeoutMs = DEFAULT_TELEGRAM_
       await call("editForumTopic", { chat_id: chatId, message_thread_id: threadId, name: name.slice(0, 128) });
     },
     // Sends text to a topic, split into several messages if it is too long.
-    async sendToTopic(threadId: number, text: string) {
-      for (const part of split(text)) {
-        await call("sendMessage", { chat_id: chatId, message_thread_id: threadId, text: part });
+    async sendToTopic(threadId: number, text: string, options?: SendPartsOptions) {
+      const parts = split(text);
+      const start = resolveStartPart(options?.skipParts, parts.length);
+      for (let i = start; i < parts.length; i++) {
+        await call("sendMessage", { chat_id: chatId, message_thread_id: threadId, text: parts[i] });
+        await options?.onPartSent?.(i + 1);
       }
     },
     // Sends text to a private Telegram chat, split into several messages if it is too long.
-    async sendToChat(privateChatId: number | string, text: string) {
-      for (const part of split(text)) {
-        await call("sendMessage", { chat_id: privateChatId, text: part });
+    async sendToChat(privateChatId: number | string, text: string, options?: SendPartsOptions) {
+      const parts = split(text);
+      const start = resolveStartPart(options?.skipParts, parts.length);
+      for (let i = start; i < parts.length; i++) {
+        await call("sendMessage", { chat_id: privateChatId, text: parts[i] });
+        await options?.onPartSent?.(i + 1);
       }
     },
     // Sends a map point to a topic. Telegram takes an accuracy of up to 1500 m; a rougher one is left out.

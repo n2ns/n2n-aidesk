@@ -35,6 +35,8 @@ CREATE TABLE chat_telegram_customer_updates (
   kind text
     CONSTRAINT chat_telegram_customer_updates_kind_check CHECK (kind IN ('ai', 'forward')),
   reply text,
+  sent_parts integer NOT NULL DEFAULT 0
+    CONSTRAINT chat_telegram_customer_updates_sent_parts_check CHECK (sent_parts >= 0),
   user_message_id bigint REFERENCES chat_messages (id) ON DELETE SET NULL,
   created_at timestamptz NOT NULL DEFAULT now()
 );

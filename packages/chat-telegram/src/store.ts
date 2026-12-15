@@ -81,6 +81,7 @@ export type CustomerTelegramUpdate = {
   status: CustomerTelegramUpdateStatus;
   kind: CustomerTelegramUpdateKind | null;
   reply: string | null;
+  sent_parts: number;
   user_message_id: number | null;
 };
 
@@ -90,6 +91,7 @@ type RawCustomerTelegramUpdate = {
   status: CustomerTelegramUpdateStatus;
   kind: CustomerTelegramUpdateKind | null;
   reply: string | null;
+  sent_parts?: string | number | null;
   user_message_id: string | number | null;
 };
 
@@ -101,13 +103,14 @@ function parseCustomerTelegramUpdate(row: RawCustomerTelegramUpdate | undefined)
     status: row.status,
     kind: row.kind ?? null,
     reply: row.reply,
+    sent_parts: row.sent_parts === null || row.sent_parts === undefined ? 0 : Number(row.sent_parts),
     user_message_id: row.user_message_id === null || row.user_message_id === undefined ? null : Number(row.user_message_id),
   };
 }
 
 export async function getCustomerTelegramUpdate(updateId: number): Promise<CustomerTelegramUpdate | undefined> {
   const { rows } = await chatRuntime().db.query<RawCustomerTelegramUpdate>(
-    `SELECT telegram_update_id, session_id, status, kind, reply, user_message_id
+    `SELECT telegram_update_id, session_id, status, kind, reply, sent_parts, user_message_id
      FROM chat_telegram_customer_updates
      WHERE telegram_update_id = $1`,
     [updateId],
@@ -121,7 +124,7 @@ export async function claimCustomerTelegramUpdate(sessionId: string, updateId: n
     `INSERT INTO chat_telegram_customer_updates (telegram_update_id, session_id, status)
      VALUES ($1, $2, 'processing')
      ON CONFLICT (telegram_update_id) DO NOTHING
-     RETURNING telegram_update_id, session_id, status, kind, reply, user_message_id`,
+     RETURNING telegram_update_id, session_id, status, kind, reply, sent_parts, user_message_id`,
     [updateId, sessionId],
   );
   if (rows[0]) return parseCustomerTelegramUpdate(rows[0])!;
@@ -155,6 +158,15 @@ export async function recordCustomerTelegramUserMessage(updateId: number, userMe
      SET user_message_id = $2
      WHERE telegram_update_id = $1 AND user_message_id IS NULL`,
     [updateId, userMessageId],
+  );
+}
+
+export async function recordCustomerTelegramSentParts(updateId: number, sentParts: number) {
+  await chatRuntime().db.query(
+    `UPDATE chat_telegram_customer_updates
+     SET sent_parts = GREATEST(sent_parts, $2)
+     WHERE telegram_update_id = $1 AND status = 'processing'`,
+    [updateId, sentParts],
   );
 }
 
@@ -204,7 +216,7 @@ export async function closeFromTelegram(session: ThreadSession, updateId: number
 // rejected) update_id remain idempotent no-ops and never reopen a closed session.
 export async function addAgentMessage(session: ThreadSession, content: string, updateId: number) {
   try {
-    const { rows } = await chatRuntime().db.query<{ id: number | null; reopened: boolean }>(
+    const { rows } = await chatRuntime().db.query<{ id: string | number | null; reopened: boolean }>(
       `WITH target AS (
          SELECT id, mode FROM chat_sessions WHERE id=$1 FOR UPDATE
        ), eligible AS (
@@ -231,12 +243,12 @@ export async function addAgentMessage(session: ThreadSession, content: string, u
              away_notice = CASE WHEN mode = 'ai' THEN NULL ELSE away_notice END
          WHERE id = $1 AND EXISTS (SELECT 1 FROM u)
        )
-       SELECT (SELECT id::int FROM m) AS id,
+       SELECT (SELECT id::bigint FROM m) AS id,
               (EXISTS (SELECT 1 FROM u) AND (SELECT mode FROM target) = 'ai') AS reopened`,
       [session.id, content, updateId],
     );
     const row = rows[0];
-    return row?.id == null ? null : { id: row.id, reopened: row.reopened };
+    return row?.id == null ? null : { id: Number(row.id), reopened: row.reopened };
   } catch (err) {
     const pgErr = err as { code?: string; constraint?: string };
     if (pgErr.code === "23505" && pgErr.constraint === "chat_telegram_agent_updates_pkey") return null;

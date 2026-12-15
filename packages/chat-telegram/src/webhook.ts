@@ -7,13 +7,15 @@ import { admitChatRequest } from "@n2ns/chat-core/rate-limit";
 import { chatRuntime } from "@n2ns/chat-core/runtime";
 import { addMessage, lastCompletedReply, listRecentMessages, type Place } from "@n2ns/chat-core/store";
 import { runAiTurn } from "@n2ns/chat-core/turn";
+import type { SendPartsOptions } from "./bot.js";
+import { telegramChannel } from "./channel.js";
 import { telegramChat, validateTelegramBotTextsForRuntime } from "./settings.js";
 import type { ChatLogger, ChatMessage } from "@n2ns/chat-core/types";
 import {
   addAgentMessage, claimCustomerTelegramUpdate, closeFromTelegram, completeCustomerTelegramUpdate,
   ensureTelegramSession, getCustomerTelegramUpdate, getSessionByTelegramChat,
-  recordCustomerTelegramUserMessage, saveCustomerTelegramReply, sessionByThread,
-  setCustomerTelegramUpdateKind,
+  recordCustomerTelegramSentParts, recordCustomerTelegramUserMessage, saveCustomerTelegramReply,
+  sessionByThread, setCustomerTelegramUpdateKind,
 } from "./store.js";
 
 type TelegramLocation = {
@@ -32,11 +34,6 @@ type TelegramMessage = {
   location?: TelegramLocation;
 };
 
-type Update = {
-  update_id: number;
-  message?: TelegramMessage;
-};
-
 const MAX_HISTORY = 19;
 const MAX_CHARS = 1000;
 
@@ -44,8 +41,80 @@ const isSecret = (value: unknown) => {
   const secret = Buffer.from(telegramChat().webhookSecret);
   return typeof value === "string" && Buffer.byteLength(value) === secret.length && timingSafeEqual(Buffer.from(value), secret);
 };
-const sendToChat = (chatId: number | string, text: string) => telegramChat().bot.sendToChat(chatId, text);
-const sendToTopic = (threadId: number, text: string) => telegramChat().bot.sendToTopic(threadId, text);
+const sendToChat = (chatId: number | string, text: string, options?: SendPartsOptions) =>
+  telegramChat().bot.sendToChat(chatId, text, options);
+const sendToTopic = (threadId: number, text: string, options?: SendPartsOptions) =>
+  telegramChat().bot.sendToTopic(threadId, text, options);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+type ParsedUpdate =
+  | { kind: "message"; updateId: number; message: TelegramMessage }
+  | { kind: "ignore" }
+  | { kind: "invalid"; reason: string };
+
+// Validates Telegram webhook payloads at runtime so malformed bodies are logged and acknowledged with 200.
+function parseWebhookUpdate(body: unknown): ParsedUpdate {
+  if (!isPlainObject(body)) return { kind: "invalid", reason: "body is not an object" };
+  if (typeof body.update_id !== "number" || !Number.isSafeInteger(body.update_id)) {
+    return { kind: "invalid", reason: "update_id must be a safe integer" };
+  }
+  if (body.message === undefined) return { kind: "ignore" };
+  if (!isPlainObject(body.message)) return { kind: "invalid", reason: "message must be an object" };
+  const msg = body.message;
+  if (!isPlainObject(msg.chat) || typeof msg.chat.id !== "number" || !Number.isSafeInteger(msg.chat.id)) {
+    return { kind: "invalid", reason: "message.chat.id must be a safe integer" };
+  }
+  if (msg.chat.type !== undefined && typeof msg.chat.type !== "string") {
+    return { kind: "invalid", reason: "message.chat.type must be a string" };
+  }
+  if (msg.text !== undefined && typeof msg.text !== "string") {
+    return { kind: "invalid", reason: "message.text must be a string" };
+  }
+  if (msg.message_thread_id !== undefined && (typeof msg.message_thread_id !== "number" || !Number.isSafeInteger(msg.message_thread_id))) {
+    return { kind: "invalid", reason: "message.message_thread_id must be a safe integer" };
+  }
+  if (msg.date !== undefined && (typeof msg.date !== "number" || !Number.isFinite(msg.date))) {
+    return { kind: "invalid", reason: "message.date must be a finite number" };
+  }
+  if (msg.from !== undefined) {
+    if (!isPlainObject(msg.from) || typeof msg.from.is_bot !== "boolean") {
+      return { kind: "invalid", reason: "message.from must be an object with boolean is_bot" };
+    }
+    if (msg.from.id !== undefined && (typeof msg.from.id !== "number" || !Number.isSafeInteger(msg.from.id))) {
+      return { kind: "invalid", reason: "message.from.id must be a safe integer" };
+    }
+    if (msg.from.username !== undefined && typeof msg.from.username !== "string") {
+      return { kind: "invalid", reason: "message.from.username must be a string" };
+    }
+    if (msg.from.language_code !== undefined && typeof msg.from.language_code !== "string") {
+      return { kind: "invalid", reason: "message.from.language_code must be a string" };
+    }
+  }
+  if (msg.sender_chat !== undefined) {
+    if (!isPlainObject(msg.sender_chat) || typeof msg.sender_chat.id !== "number" || !Number.isSafeInteger(msg.sender_chat.id)) {
+      return { kind: "invalid", reason: "message.sender_chat.id must be a safe integer" };
+    }
+    if (msg.sender_chat.type !== undefined && typeof msg.sender_chat.type !== "string") {
+      return { kind: "invalid", reason: "message.sender_chat.type must be a string" };
+    }
+  }
+  if (msg.location !== undefined) {
+    if (
+      !isPlainObject(msg.location) ||
+      typeof msg.location.latitude !== "number" ||
+      typeof msg.location.longitude !== "number"
+    ) {
+      return { kind: "invalid", reason: "message.location must be an object with numeric latitude and longitude" };
+    }
+    if (msg.location.horizontal_accuracy !== undefined && typeof msg.location.horizontal_accuracy !== "number") {
+      return { kind: "invalid", reason: "message.location.horizontal_accuracy must be a number" };
+    }
+  }
+  return { kind: "message", updateId: body.update_id, message: msg as unknown as TelegramMessage };
+}
 
 // One API process owns the live streams. Serialize each topic from write through
 // publication, without waiting for Telegram notices or blocking unrelated topics.
@@ -178,11 +247,22 @@ async function handlePrivateCustomer(msg: TelegramMessage, updateId: number, log
   privatePending.set(chatId, turn.promise);
   try {
     if (previous) await previous.catch(() => {});
+    const deliverSavedReply = async (replyText: string, initialSentParts: number) => {
+      let delivered = initialSentParts;
+      await sendToChat(chatId, replyText, {
+        skipParts: delivered,
+        onPartSent: async (count) => {
+          delivered = count;
+          await recordCustomerTelegramSentParts(updateId, count);
+        },
+      });
+      await completeCustomerTelegramUpdate(updateId);
+    };
+
     const existingUpdate = await getCustomerTelegramUpdate(updateId);
     if (existingUpdate?.status === "done") return;
     if (existingUpdate && existingUpdate.reply !== null) {
-      await sendToChat(chatId, existingUpdate.reply);
-      await completeCustomerTelegramUpdate(updateId);
+      await deliverSavedReply(existingUpdate.reply, existingUpdate.sent_parts);
       return;
     }
 
@@ -210,23 +290,60 @@ async function handlePrivateCustomer(msg: TelegramMessage, updateId: number, log
     const record = existingUpdate ?? await claimCustomerTelegramUpdate(session.id, updateId);
     if (record.status === "done") return;
     if (record.reply !== null) {
-      await sendToChat(chatId, record.reply);
-      await completeCustomerTelegramUpdate(updateId);
+      await deliverSavedReply(record.reply, record.sent_parts);
       return;
     }
     let userMessageId = record.user_message_id;
+    let sentParts = record.sent_parts;
 
     const sendReplyAndComplete = async (replyText: string) => {
       await saveCustomerTelegramReply(updateId, replyText, userMessageId);
-      await sendToChat(chatId, replyText);
-      await completeCustomerTelegramUpdate(updateId);
+      await deliverSavedReply(replyText, sentParts);
     };
 
     const forwardAndComplete = async (payload: { text: string } | { place: Place }, storedText: string) => {
+      const thread = session.handoff_thread;
+      if (!thread) throw new Error("Cannot forward message: session has no handoff thread");
+      // Store the user message before forwarding so a storage failure never forwards twice on retry.
       if (userMessageId === null) {
-        await forwardToAgent(session.handoff_thread, payload);
         userMessageId = await addMessage(session.id, "user", storedText);
         await recordCustomerTelegramUserMessage(updateId, userMessageId);
+      }
+      const runtime = chatRuntime();
+      if (runtime.channel === telegramChannel) {
+        const threadId = Number(thread);
+        const { staff } = runtime.handoff;
+        if ("place" in payload) {
+          if (sentParts < 1) {
+            await telegramChat().bot.sendLocationToTopic(
+              threadId,
+              payload.place.latitude,
+              payload.place.longitude,
+              payload.place.accuracy,
+            );
+            sentParts = 1;
+            await recordCustomerTelegramSentParts(updateId, sentParts);
+          }
+          await sendToTopic(threadId, staff.customerLocation(payload.place), {
+            skipParts: Math.max(0, sentParts - 1),
+            onPartSent: async (count) => {
+              sentParts = 1 + count;
+              await recordCustomerTelegramSentParts(updateId, sentParts);
+            },
+          });
+        } else {
+          await sendToTopic(threadId, staff.customer(payload.text), {
+            skipParts: sentParts,
+            onPartSent: async (count) => {
+              sentParts = count;
+              await recordCustomerTelegramSentParts(updateId, sentParts);
+            },
+          });
+        }
+      } else if (sentParts === 0) {
+        await forwardToAgent(thread, payload);
+        sentParts = 1;
+        await recordCustomerTelegramSentParts(updateId, sentParts);
       }
       await completeCustomerTelegramUpdate(updateId);
     };
@@ -256,7 +373,7 @@ async function handlePrivateCustomer(msg: TelegramMessage, updateId: number, log
 
     const settings = await turnPlugin.settings();
     const limitMessage = (rejection: Parameters<typeof turnPlugin.limitNotice>[1]) =>
-      (turnPlugin.limitNotice(language, rejection, settings) as { message: string }).message;
+      turnPlugin.limitNotice(language, rejection, settings).message;
 
     if (humanMatch) {
       if (session.mode === "human") {
@@ -377,11 +494,17 @@ export async function telegramWebhook(app: FastifyInstance) {
     validateTelegramBotTextsForRuntime();
   });
 
-  app.post<{ Body: Update }>("/telegram/webhook", async (request, reply) => {
+  app.post("/telegram/webhook", async (request, reply) => {
     if (!isSecret(request.headers["x-telegram-bot-api-secret-token"])) return reply.code(401).send();
 
-    const msg = request.body?.message;
-    if (!msg) return reply.send();
+    const parsed = parseWebhookUpdate(request.body);
+    if (parsed.kind === "invalid") {
+      request.log.warn({ reason: parsed.reason }, "Ignoring malformed Telegram webhook update");
+      return reply.send();
+    }
+    if (parsed.kind === "ignore") return reply.send();
+
+    const { updateId, message: msg } = parsed;
 
     const isSupportGroup = String(msg.chat.id) === telegramChat().supportChatId;
     // Allow anonymous admins posting as the support supergroup itself (GroupAnonymousBot + sender_chat == chat),
@@ -394,10 +517,7 @@ export async function telegramWebhook(app: FastifyInstance) {
     if (msg.sender_chat && !isAnonymousSupportAdmin) return reply.send();
     if (msg.from?.is_bot && !isAnonymousSupportAdmin) return reply.send();
 
-    const updateId = request.body.update_id;
-
     if (msg.chat.type === "private") {
-      if (!Number.isSafeInteger(updateId)) return reply.code(400).send();
       await handlePrivateCustomer(msg, updateId, request.log);
       return reply.send();
     }
@@ -410,7 +530,6 @@ export async function telegramWebhook(app: FastifyInstance) {
       }
       return reply.send();
     }
-    if (text && !Number.isSafeInteger(updateId)) return reply.code(400).send();
     await handleSupportTopic(msg, updateId, request.log, isAnonymousSupportAdmin);
     return reply.send();
   });

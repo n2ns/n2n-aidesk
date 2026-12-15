@@ -7,9 +7,17 @@ import { setChatRuntime } from "@n2ns/chat-core/runtime";
 import type { ChatRuntime, CoreChatSettings, HandoffPlugin, LlmClient, TurnPlugin } from "@n2ns/chat-core/types";
 import { createTelegramBot, DEFAULT_TELEGRAM_TIMEOUT_MS } from "../dist/bot.js";
 import { telegramChannel } from "../dist/channel.js";
-import { DEFAULT_TELEGRAM_NOTICES, setTelegramChat, telegramChat, type TelegramBotTexts } from "../dist/settings.js";
-import { purgeTelegramUpdates } from "../dist/store.js";
+import { DEFAULT_TELEGRAM_NOTICES, resetTelegramChat, setTelegramChat, telegramChat, type TelegramBotTexts } from "../dist/settings.js";
+import { addAgentMessage, purgeTelegramUpdates } from "../dist/store.js";
 import { resetWebhookReminders, telegramWebhook } from "../dist/webhook.js";
+
+const runtimeFixture = {} as ChatRuntime;
+function useChatRuntime(runtime: ChatRuntime) {
+  for (const key of Object.keys(runtimeFixture) as Array<keyof ChatRuntime>) {
+    delete runtimeFixture[key];
+  }
+  setChatRuntime(Object.assign(runtimeFixture, runtime));
+}
 
 const BASE_BOT_TEXTS: TelegramBotTexts = {
   welcome: { en: "Welcome!", fr: "Welcome (fr)!" },
@@ -37,10 +45,24 @@ test("createTelegramBot splits long messages and omits rough location accuracy",
   assert.equal(calls[1].body.text, "x".repeat(3000));
   assert.equal(calls[2].body.text, "y".repeat(2000));
 
+  const partProgress: number[] = [];
+  await bot.sendToChat(88, `${"a".repeat(3000)}\n${"b".repeat(3000)}\n${"c".repeat(2000)}`, {
+    skipParts: 1,
+    onPartSent: (count) => { partProgress.push(count); },
+  });
+  assert.deepEqual(partProgress, [2, 3]);
+  assert.equal(calls.length, 5);
+  assert.equal(calls[3].body.text, "b".repeat(3000));
+  assert.equal(calls[4].body.text, "c".repeat(2000));
+
+  await assert.rejects(() => bot.sendToChat(88, "hi", { skipParts: -1 }), RangeError);
+  await assert.rejects(() => bot.sendToChat(88, "hi", { skipParts: 1.5 }), RangeError);
+  await assert.rejects(() => bot.sendToTopic(77, "hi", { skipParts: Number.NaN }), RangeError);
+
   await bot.sendLocationToTopic(77, 48.8566, 2.3522, 50);
   await bot.sendLocationToTopic(77, 48.8566, 2.3522, 2000);
-  assert.equal(calls[3].body.horizontal_accuracy, 50);
-  assert.equal("horizontal_accuracy" in calls[4].body, false);
+  assert.equal(calls[5].body.horizontal_accuracy, 50);
+  assert.equal("horizontal_accuracy" in calls[6].body, false);
 });
 
 test("createTelegramBot enforces call timeout and validates timeoutMs", async (t) => {
@@ -77,6 +99,7 @@ test("createTelegramBot enforces call timeout and validates timeoutMs", async (t
 });
 
 test("setTelegramChat validates bot methods, webhookSecret, supportChatId, and botTexts locale coverage", async () => {
+  resetTelegramChat();
   const bot = createTelegramBot({ token: "t", chatId: "-1001" });
   assert.throws(
     () => setTelegramChat({ bot: {} as typeof bot, webhookSecret: "secret", supportChatId: "-1001", botTexts: BASE_BOT_TEXTS }),
@@ -127,7 +150,7 @@ test("setTelegramChat validates bot methods, webhookSecret, supportChatId, and b
   );
 
   // When runtime is already registered, setTelegramChat validates botTexts against turn.locales immediately.
-  setChatRuntime({
+  useChatRuntime({
     turn: { locales: ["en", "fr", "es"] },
   } as unknown as ChatRuntime);
   assert.throws(
@@ -136,20 +159,102 @@ test("setTelegramChat validates bot methods, webhookSecret, supportChatId, and b
   );
 
   // When Telegram is configured and registered before core runtime (with a missing locale), app.ready() throws immediately.
-  setChatRuntime({
+  useChatRuntime({
     turn: { locales: ["en", "fr"] },
   } as unknown as ChatRuntime);
-  setTelegramChat({ bot, webhookSecret: "secret-check", supportChatId: "-1001", botTexts: BASE_BOT_TEXTS });
+  const validConfig = { bot, webhookSecret: "secret-check", supportChatId: "-1001", botTexts: BASE_BOT_TEXTS };
+  setTelegramChat(validConfig);
+  // Passing the exact same object again is an idempotent no-op.
+  setTelegramChat(validConfig);
+  // Passing a different object throws without overwriting the registered settings.
+  assert.throws(
+    () => setTelegramChat({ ...validConfig, webhookSecret: "different-secret" }),
+    /already registered/,
+  );
+  assert.equal(telegramChat().webhookSecret, "secret-check");
+
   const app = Fastify();
   await app.register(telegramWebhook);
-  setChatRuntime({
+  useChatRuntime({
     turn: { locales: ["en", "fr", "de"] },
   } as unknown as ChatRuntime);
   try {
     await assert.rejects(() => app.ready(), /locale "de"/);
   } finally {
     await app.close();
-    setChatRuntime({ turn: { locales: ["en", "fr"] } } as unknown as ChatRuntime);
+    resetTelegramChat();
+    useChatRuntime({ turn: { locales: ["en", "fr"] } } as unknown as ChatRuntime);
+  }
+});
+
+test("webhook acknowledges malformed update payloads with 200, logs a warning, and performs no side effects", async (t) => {
+  resetTelegramChat();
+  let botCalls = 0;
+  let dbCalls = 0;
+  const bot = {
+    call: async () => { botCalls++; return {}; },
+    createTopic: async () => { botCalls++; return 1; },
+    editTopic: async () => { botCalls++; },
+    sendToTopic: async () => { botCalls++; },
+    sendToChat: async () => { botCalls++; },
+    sendLocationToTopic: async () => { botCalls++; },
+  };
+  useChatRuntime({
+    db: {
+      async query() {
+        dbCalls++;
+        return { rows: [], rowCount: 0 };
+      },
+    },
+    turn: { locales: ["en", "fr"] },
+    handoff: {},
+  } as unknown as ChatRuntime);
+  setTelegramChat({ bot, webhookSecret: "malformed-secret", supportChatId: "-100999", botTexts: BASE_BOT_TEXTS });
+
+  const warnings: unknown[][] = [];
+  const app = Fastify();
+  t.mock.method(app.log, "warn", (...args: unknown[]) => {
+    warnings.push(args);
+  });
+  await app.register(telegramWebhook);
+  try {
+    const malformedPayloads: unknown[] = [
+      { message: {} },
+      { message: "str" },
+      { update_id: "bad", message: { chat: { id: 1, type: "private" }, text: "hi" } },
+      { update_id: 1, message: { chat: { id: "not-int", type: "private" }, text: "hi" } },
+      { update_id: 2, message: { chat: { id: 1, type: "private" }, text: 123 } },
+      { update_id: 3, message: { chat: { id: 1, type: "private" }, location: "bad" } },
+      { update_id: 4, message: { chat: { id: 1, type: "private" }, from: "bad" } },
+      { update_id: 5, message: { chat: { id: 1, type: "private" }, sender_chat: "bad" } },
+      { update_id: 6, message: { chat: { id: -100999, type: "supergroup" }, message_thread_id: "bad" } },
+    ];
+    for (const payload of malformedPayloads) {
+      const res = await app.inject({
+        method: "POST",
+        url: "/telegram/webhook",
+        headers: { "x-telegram-bot-api-secret-token": "malformed-secret" },
+        payload: payload as Record<string, unknown>,
+      });
+      assert.equal(res.statusCode, 200, `expected 200 for malformed payload ${JSON.stringify(payload)}`);
+    }
+    assert.equal(warnings.length, malformedPayloads.length);
+
+    // A valid non-message update (e.g. callback_query / edited_message) returns 200 quietly without warning.
+    const nonMsg = await app.inject({
+      method: "POST",
+      url: "/telegram/webhook",
+      headers: { "x-telegram-bot-api-secret-token": "malformed-secret" },
+      payload: { update_id: 99 },
+    });
+    assert.equal(nonMsg.statusCode, 200);
+    assert.equal(warnings.length, malformedPayloads.length);
+    assert.equal(botCalls, 0);
+    assert.equal(dbCalls, 0);
+  } finally {
+    await app.close();
+    resetTelegramChat();
+    useChatRuntime({ turn: { locales: ["en", "fr"] } } as unknown as ChatRuntime);
   }
 });
 
@@ -173,6 +278,7 @@ test("setTelegramChat merges custom notices and webhook uses overridden notice t
     myLocation: { en: "My location", fr: "My location (fr)" },
   };
 
+  resetTelegramChat();
   setTelegramChat({
     bot: fakeBot,
     webhookSecret: "secret-123",
@@ -189,6 +295,7 @@ test("setTelegramChat merges custom notices and webhook uses overridden notice t
   assert.deepEqual(sentToTopic, [{ threadId: 42, text: "Hello" }]);
 
   resetWebhookReminders();
+  resetTelegramChat();
   setTelegramChat({
     bot: fakeBot,
     webhookSecret: "secret-123",
@@ -202,7 +309,7 @@ test("setTelegramChat merges custom notices and webhook uses overridden notice t
   assert.equal(telegramChat().botTexts.unsupported.fr, "Text or location only (fr).");
 
   const updates = new Map<number, { telegram_update_id: number; session_id: string; status: "processing" | "done"; reply: string | null; user_message_id: number | null }>();
-  setChatRuntime({
+  useChatRuntime({
     db: {
       async query(sql: string, params: unknown[] = []) {
         if (sql.includes("FROM chat_telegram_customer_updates")) {
@@ -317,11 +424,13 @@ test("setTelegramChat merges custom notices and webhook uses overridden notice t
     assert.deepEqual(sentToChat[2], { chatId: 777, text: "Text or location only." });
   } finally {
     await app.close();
-    setChatRuntime({ turn: { locales: ["en", "fr"] } } as unknown as ChatRuntime);
+    resetTelegramChat();
+    useChatRuntime({ turn: { locales: ["en", "fr"] } } as unknown as ChatRuntime);
   }
 });
 
 test("a first private /start picks the site language that matches the Telegram language code", async () => {
+  resetTelegramChat();
   const sent: { chatId: number | string; text: string }[] = [];
   const bot = { ...createTelegramBot({ token: "t", chatId: "-1" }), sendToChat: async (chatId: number | string, text: string) => { sent.push({ chatId, text }); } };
   const texts = { en: "Hello", fr: "Hi (fr)" };
@@ -331,7 +440,7 @@ test("a first private /start picks the site language that matches the Telegram l
   });
   const empty = { rows: [], rowCount: 0, command: "", oid: 0, fields: [] };
   const updates = new Map<number, { telegram_update_id: number; session_id: string; status: "processing" | "done"; reply: string | null; user_message_id: number | null }>();
-  setChatRuntime({
+  useChatRuntime({
     db: {
       async query(sql: string, params: unknown[] = []) {
         if (sql.includes("FROM chat_telegram_customer_updates")) {
@@ -379,13 +488,14 @@ test("a first private /start picks the site language that matches the Telegram l
     assert.deepEqual(sent.map((m) => m.text), ["Hi (fr)", "Hello", "Hello"]);
   } finally {
     await app.close();
-    setChatRuntime({ turn: { locales: ["en", "fr"] } } as unknown as ChatRuntime);
+    resetTelegramChat();
+    useChatRuntime({ turn: { locales: ["en", "fr"] } } as unknown as ChatRuntime);
   }
 });
 
 test("telegram store reads the shared @n2ns/chat-core runtime singleton", async () => {
   const queries: string[] = [];
-  setChatRuntime({
+  useChatRuntime({
     db: {
       async query(text: string) {
         queries.push(text);
@@ -507,7 +617,7 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
       withoutHandoffAnnouncement: (text) => text,
     },
     rateLimit: { prefix: "tg-test", timezoneOffsetMs: 0 },
-    limitNotice: () => ({ message: "Slow down" }),
+    limitNotice: () => ({ code: "chat_rate_limit", message: "Slow down" }),
     contact: {},
     async beforeModel() { return { state: {} }; },
     keepsPendingAction() { return false; },
@@ -544,7 +654,7 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
     await pool.query(coreSql);
     await pool.query(mig0001);
 
-    setChatRuntime({
+    useChatRuntime({
       db: dbProxy,
       redis: {
         isReady: true,
@@ -560,6 +670,7 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
       handoff: minimalHandoff,
       channel: telegramChannel,
     });
+    resetTelegramChat();
     setTelegramChat({
       bot: fakeBot,
       webhookSecret: "pg-secret",
@@ -793,12 +904,18 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
     );
     assert.equal(row3013Done.status, "done");
 
+    const topicCountBefore3014 = sentToTopic.filter((m) => m.text === "Customer: Human msg 2").length;
     failNextUserMessageInsert = true;
     const dbFailAfterForward = await postUpdate({
       update_id: 3014,
       message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "Human msg 2" },
     });
     assert.equal(dbFailAfterForward.statusCode, 500);
+    assert.equal(
+      sentToTopic.filter((m) => m.text === "Customer: Human msg 2").length,
+      topicCountBefore3014,
+      "must not forward to staff group before storing the user message succeeds",
+    );
     const { rows: [row3014Pending] } = await pool.query<{ status: string; kind: string | null }>(
       "SELECT status, kind FROM chat_telegram_customer_updates WHERE telegram_update_id = 3014",
     );
@@ -809,10 +926,17 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
       message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "Human msg 2" },
     });
     assert.equal(dbRetryAfterForward.statusCode, 200);
+    assert.equal(
+      sentToTopic.filter((m) => m.text === "Customer: Human msg 2").length,
+      topicCountBefore3014 + 1,
+      "retry after storage failure must forward exactly once",
+    );
     const { rows: [row3014Done] } = await pool.query<{ status: string }>(
       "SELECT status FROM chat_telegram_customer_updates WHERE telegram_update_id = 3014",
     );
     assert.equal(row3014Done.status, "done");
+    const { rows: msg1Rows } = await pool.query("SELECT id FROM chat_messages WHERE session_id = $1 AND content = 'Human msg 1'", [sessionRow.session_id]);
+    assert.equal(msg1Rows.length, 1, "forwarding retry must not duplicate the already-stored user message");
 
     // 4c. Repro: Human-mode forwarding fails (kind='forward'), then session switches back to AI -> redelivery still forwards to staff without running LLM.
     failNextTopicSend = true;
@@ -896,8 +1020,209 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
       [sessionRow.session_id],
     );
     assert.equal(agentMsgs.length, 1, "redelivered staff update must not insert duplicate agent message");
+
+    // 7. addAgentMessage supports bigint chat_messages.id values exceeding 32-bit INT4 max.
+    await pool.query("SELECT setval(pg_get_serial_sequence('chat_messages', 'id'), 3000000000, false)");
+    const bigReply = await addAgentMessage(
+      { id: sessionRow.session_id, channel: "telegram", mode: "human", human_since: null, telegram_chat_id: 1001 },
+      "Bigint reply",
+      4002,
+    );
+    assert.deepEqual(bigReply, { id: 3_000_000_000, reopened: false });
   } finally {
     await app.close();
+    resetTelegramChat();
     await pool.end();
+  }
+});
+
+test("multi-part long replies and forwards persist sent_parts so retries deliver only remaining parts", { skip: !testDbUrl }, async (t) => {
+  const schema = `tg_parts_${Date.now()}`;
+  const admin = new pg.Client({ connectionString: testDbUrl });
+  await admin.connect();
+  await admin.query(`CREATE SCHEMA ${schema}`);
+  const scopedPool = new pg.Pool({ connectionString: testDbUrl, options: `-c search_path=${schema}` });
+  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8");
+  const mig0001 = readFileSync(new URL("../migrations/0001_telegram.sql", import.meta.url), "utf8");
+
+  const part1 = "a".repeat(3000);
+  const part2 = "b".repeat(3000);
+  const part3 = "c".repeat(2000);
+  const longReply = `${part1}\n${part2}\n${part3}`;
+  const fwdPart1 = "d".repeat(3000);
+  const fwdPart2 = "e".repeat(2000);
+  const longUserText = `${fwdPart1}\n${fwdPart2}`;
+
+  const sentPartsToChat: string[] = [];
+  const sentPartsToTopic: string[] = [];
+  let failOnCallText: string | null = null;
+
+  t.mock.method(globalThis, "fetch", async (url: string | URL | Request, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as { chat_id?: number | string; message_thread_id?: number; text?: string };
+    if (String(url).endsWith("/createForumTopic")) {
+      return new Response(JSON.stringify({ ok: true, result: { message_thread_id: 700 } }), { status: 200 });
+    }
+    const text = String(body.text ?? "");
+    if (failOnCallText !== null && text === failOnCallText) {
+      failOnCallText = null;
+      return new Response(JSON.stringify({ ok: false, description: "Simulated mid-split failure" }), { status: 500 });
+    }
+    if (body.message_thread_id !== undefined) {
+      sentPartsToTopic.push(text);
+    } else {
+      sentPartsToChat.push(text);
+    }
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+  });
+
+  const realBot = createTelegramBot({ token: "test-token", chatId: "-100700" });
+  const app = Fastify();
+  try {
+    await scopedPool.query(coreSql);
+    await scopedPool.query(mig0001);
+
+    const turnPlugin: TurnPlugin = {
+      locales: ["en"],
+      async settings() { return { ipDaily: 20, sessionDaily: 20, messageMinute: 10, handoffMinute: 5, idleMinutes: 30 }; },
+      languageOf(_text, siteLocale) { return siteLocale; },
+      askedForPlace() { return false; },
+      formatStored(content) { return content; },
+      text: {
+        connecting: { en: "Connecting..." },
+        askContact: { en: "Phone?" },
+        withoutHandoffAnnouncement: (text) => text,
+      },
+      rateLimit: { prefix: "tg-parts-test", timezoneOffsetMs: 0 },
+      limitNotice: () => ({ code: "chat_rate_limit", message: "Slow down" }),
+      contact: {},
+      async beforeModel() { return { state: {} }; },
+      keepsPendingAction() { return false; },
+      async modelRequest() { return { system: "Test", tools: [] }; },
+      selectCalls(_state, calls) { return calls; },
+      async finalize(_turn, _state, draft) { return { text: draft.text, status: "complete", handoff: false }; },
+      failureNote: () => "Failed",
+    };
+
+    const handoffPlugin: HandoffPlugin = {
+      async handoffLabel() { return null; },
+      staff: {
+        languageName: { en: "English" },
+        historyLine: (role, content) => `${role}: ${content}`,
+        client: (channel) => channel ?? "web",
+        heading: () => "Support handoff",
+        source: { button: "Button", system: "System", customerRequest: "Customer request" },
+        replyHint: "Reply here.",
+        contact: (c) => `Contact: ${c}`,
+        label: (l) => `Label: ${l}`,
+        noteHasLabel: () => false,
+        history: "History",
+        noHistory: "(empty)",
+        customer: (text) => `Customer: ${text}`,
+        customerLocation: (p) => `Location: ${p.latitude},${p.longitude}`,
+        presence: { left: "Left", back: "Back", notThere: "Offline", idle: (m) => `Idle ${m}m` },
+      },
+    };
+
+    const fakeLlm: LlmClient = {
+      model: "fake-llm",
+      async stream() {
+        return (async function* () {
+          yield { type: "text", text: longReply };
+          yield { type: "usage", prompt: 10, completion: 10 };
+        })();
+      },
+      async json() { return { content: "{}", promptTokens: 0, completionTokens: 0 }; },
+    };
+
+    useChatRuntime({
+      db: scopedPool,
+      redis: { isReady: true, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
+      llm: fakeLlm,
+      turn: turnPlugin,
+      handoff: handoffPlugin,
+      channel: telegramChannel,
+    });
+    resetTelegramChat();
+    setTelegramChat({
+      bot: realBot,
+      webhookSecret: "parts-secret",
+      supportChatId: "-100700",
+      botTexts: {
+        welcome: { en: "Welcome" },
+        unsupported: { en: "Unsupported" },
+        unavailable: { en: "Unavailable" },
+        humanActive: { en: "Human active" },
+        myLocation: { en: "My location" },
+      },
+    });
+    await app.register(telegramWebhook);
+
+    const post = (payload: Record<string, unknown>) => app.inject({
+      method: "POST",
+      url: "/telegram/webhook",
+      headers: { "x-telegram-bot-api-secret-token": "parts-secret" },
+      payload,
+    });
+
+    // 1. Long 3-part AI reply fails on part 2 -> retry sends only parts 2 and 3 (never resends part 1).
+    failOnCallText = part2;
+    const r1 = await post({
+      update_id: 6001,
+      message: { chat: { id: 3001, type: "private" }, from: { id: 3001, is_bot: false }, text: "Give long answer" },
+    });
+    assert.equal(r1.statusCode, 500);
+    assert.deepEqual(sentPartsToChat, [part1]);
+    const { rows: [row6001Mid] } = await scopedPool.query<{ status: string; sent_parts: number }>(
+      "SELECT status, sent_parts FROM chat_telegram_customer_updates WHERE telegram_update_id = 6001",
+    );
+    assert.deepEqual(row6001Mid, { status: "processing", sent_parts: 1 });
+
+    const r1Retry = await post({
+      update_id: 6001,
+      message: { chat: { id: 3001, type: "private" }, from: { id: 3001, is_bot: false }, text: "Give long answer" },
+    });
+    assert.equal(r1Retry.statusCode, 200);
+    assert.deepEqual(sentPartsToChat, [part1, part2, part3]);
+    const { rows: [row6001Done] } = await scopedPool.query<{ status: string; sent_parts: number }>(
+      "SELECT status, sent_parts FROM chat_telegram_customer_updates WHERE telegram_update_id = 6001",
+    );
+    assert.deepEqual(row6001Done, { status: "done", sent_parts: 3 });
+
+    // 2. Switch to human mode; long 2-part forwarded message fails on part 2 -> retry sends only part 2.
+    const handoffRes = await post({
+      update_id: 6002,
+      message: { chat: { id: 3001, type: "private" }, from: { id: 3001, is_bot: false }, text: "/human" },
+    });
+    assert.equal(handoffRes.statusCode, 200);
+    sentPartsToTopic.length = 0;
+
+    failOnCallText = fwdPart2;
+    const f1 = await post({
+      update_id: 6003,
+      message: { chat: { id: 3001, type: "private" }, from: { id: 3001, is_bot: false }, text: longUserText },
+    });
+    assert.equal(f1.statusCode, 500);
+    assert.deepEqual(sentPartsToTopic, [`Customer: ${fwdPart1}`]);
+    const { rows: [row6003Mid] } = await scopedPool.query<{ status: string; sent_parts: number }>(
+      "SELECT status, sent_parts FROM chat_telegram_customer_updates WHERE telegram_update_id = 6003",
+    );
+    assert.deepEqual(row6003Mid, { status: "processing", sent_parts: 1 });
+
+    const f1Retry = await post({
+      update_id: 6003,
+      message: { chat: { id: 3001, type: "private" }, from: { id: 3001, is_bot: false }, text: longUserText },
+    });
+    assert.equal(f1Retry.statusCode, 200);
+    assert.deepEqual(sentPartsToTopic, [`Customer: ${fwdPart1}`, fwdPart2]);
+    const { rows: [row6003Done] } = await scopedPool.query<{ status: string; sent_parts: number }>(
+      "SELECT status, sent_parts FROM chat_telegram_customer_updates WHERE telegram_update_id = 6003",
+    );
+    assert.deepEqual(row6003Done, { status: "done", sent_parts: 2 });
+  } finally {
+    await app.close();
+    resetTelegramChat();
+    await scopedPool.end();
+    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});
+    await admin.end().catch(() => {});
   }
 });

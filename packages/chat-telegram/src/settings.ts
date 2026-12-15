@@ -116,8 +116,13 @@ function checkBotTextsCoverage(texts: TelegramBotTexts, locales: readonly string
 }
 
 let current: ResolvedTelegramChatSettings | undefined;
+let registeredInput: TelegramChatSettings | undefined;
 
 export function setTelegramChat(settings: TelegramChatSettings) {
+  if (registeredInput !== undefined) {
+    if (settings === registeredInput) return;
+    throw new Error("Telegram chat settings are already registered");
+  }
   validateBot(settings.bot);
   if (typeof settings.webhookSecret !== "string" || settings.webhookSecret.trim().length === 0) {
     throw new Error("Telegram webhookSecret must be a non-empty string");
@@ -136,6 +141,7 @@ export function setTelegramChat(settings: TelegramChatSettings) {
   if (locales) {
     checkBotTextsCoverage(botTexts, locales);
   }
+  registeredInput = settings;
   current = {
     bot: settings.bot,
     webhookSecret: settings.webhookSecret,
@@ -143,6 +149,12 @@ export function setTelegramChat(settings: TelegramChatSettings) {
     botTexts,
     notices: mergeNotices(settings.notices),
   };
+}
+
+// Clears registered Telegram chat settings (intended for tests).
+export function resetTelegramChat() {
+  current = undefined;
+  registeredInput = undefined;
 }
 
 export function validateTelegramBotTextsForRuntime() {
