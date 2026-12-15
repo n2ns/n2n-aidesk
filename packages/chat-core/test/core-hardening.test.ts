@@ -374,6 +374,7 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
   });
 
   let rateKeys: string[] = [];
+  let onSseWriteHook: ((count: number, raw: NodeJS.WritableStream & { destroyed: boolean; emit: (ev: string) => boolean }) => boolean) | null = null;
   const blockedClosed = Promise.withResolvers<void>();
   const app = Fastify();
   app.addHook("onRequest", async (req, reply) => {
@@ -385,6 +386,15 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
         setTimeout(() => reply.raw.emit("drain"), 10);
         return false;
       };
+    }
+    if (req.headers["x-test-write-hook"]) {
+      const write = reply.raw.write.bind(reply.raw);
+      let count = 0;
+      reply.raw.write = function (chunk: unknown, ...args: unknown[]) {
+        write(chunk as Parameters<typeof write>[0], ...(args as []));
+        count++;
+        return onSseWriteHook ? onSseWriteHook(count, reply.raw) : true;
+      } as typeof reply.raw.write;
     }
     if (req.headers["x-test-block"]) {
       reply.raw.write = () => false;
@@ -1361,6 +1371,120 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
       await fetch(`${address}/chat/${histId}/events`, { headers: { "x-test-block": "1" }, signal }).catch(() => {});
       await Promise.race([blockedClosed.promise, new Promise((_, reject) => setTimeout(reject, 1000, Error("socket still open")))]);
       assert.ok(!signal.aborted);
+    });
+    await t.test("SSE tail pending flush shifts sent events instead of hitting the live queue cap", async () => {
+      const id = randomUUID();
+      await ensureSession(id, "en", "127.0.0.1");
+      let burstQueued = false;
+      beforeQueryHook = async (sql) => {
+        if (!sql.includes("role = 'agent'")) return;
+        for (let i = 0; i < 60; i++) publish(id, { type: "mode", mode: i % 2 ? "human" : "ai" });
+      };
+      onSseWriteHook = (count, raw) => {
+        // Write #1 is mode: ai, writes #2..#51 are the first 50 of 60 queued events (10 remain unread).
+        if (count === 51 && !burstQueued) {
+          burstQueued = true;
+          setTimeout(() => {
+            // 41 more live events bring unread count to 51 (< 100); unshifted pending would hit 100 and destroy the stream.
+            for (let i = 0; i < 41; i++) publish(id, { type: "mode", mode: i % 2 ? "human" : "ai" });
+            if (!raw.destroyed) raw.emit("drain");
+          }, 10);
+          return false;
+        }
+        return true;
+      };
+      try {
+        const response = await fetch(`${address}/chat/${id}/events`, {
+          headers: { "x-test-write-hook": "1" },
+          signal: AbortSignal.timeout(3000),
+        });
+        assert.equal(response.status, 200);
+        const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+        let count = 0;
+        while (count < 102) {
+          const chunk = await reader.read();
+          assert.ok(!chunk.done, `stream closed prematurely after ${count} mode events`);
+          count += (chunk.value.match(/event: mode/g) ?? []).length;
+        }
+        await reader.cancel();
+        assert.equal(count, 102);
+      } finally {
+        beforeQueryHook = null;
+        onSseWriteHook = null;
+      }
+    });
+    await t.test("SSE catch-up awaits final drain before switching to live delivery", async () => {
+      const id = randomUUID();
+      await ensureSession(id, "en", "127.0.0.1");
+      onSseWriteHook = (count, raw) => {
+        if (count === 1) {
+          setTimeout(() => {
+            publish(id, { type: "mode", mode: "human" });
+            publish(id, { type: "message", id: 999_999, content: "after-drain" });
+            setTimeout(() => { if (!raw.destroyed) raw.emit("drain"); }, 10);
+          }, 10);
+          return false;
+        }
+        return true;
+      };
+      try {
+        const response = await fetch(`${address}/chat/${id}/events`, {
+          headers: { "x-test-write-hook": "1" },
+          signal: AbortSignal.timeout(3000),
+        });
+        assert.equal(response.status, 200);
+        const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+        let text = "";
+        while (!text.includes('"after-drain"')) {
+          const chunk = await reader.read();
+          assert.ok(!chunk.done, `stream closed before live event arrived: ${text}`);
+          text += chunk.value;
+        }
+        await reader.cancel();
+        assert.match(text, /"ai"[\s\S]*"human"[\s\S]*"after-drain"/);
+      } finally {
+        onSseWriteHook = null;
+      }
+    });
+    await t.test("SSE ignores non-integer or out-of-range Last-Event-ID headers", async () => {
+      const id = randomUUID();
+      await ensureSession(id, "en", "127.0.0.1");
+      const firstId = await addMessage(id, "agent", "first-msg");
+      await addMessage(id, "agent", "second-msg");
+
+      const readUntil = async (url: string, headers: Record<string, string>, marker: string) => {
+        const response = await fetch(url, { headers, signal: AbortSignal.timeout(3000) });
+        assert.equal(response.status, 200);
+        const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+        let text = "";
+        while (!text.includes(marker)) {
+          const chunk = await reader.read();
+          assert.ok(!chunk.done, `stream closed early for headers ${JSON.stringify(headers)}: ${text}`);
+          text += chunk.value;
+        }
+        await reader.cancel();
+        return text;
+      };
+
+      for (const bad of ["1.5", "-1", "abc", "9007199254740992", "1e2"]) {
+        const text = await readUntil(`${address}/chat/${id}/events`, { "Last-Event-ID": bad }, '"second-msg"');
+        assert.match(text, /"first-msg"[\s\S]*"second-msg"/);
+      }
+      const fallbackText = await readUntil(
+        `${address}/chat/${id}/events?after=${firstId}`,
+        { "Last-Event-ID": "1.5" },
+        '"second-msg"',
+      );
+      assert.doesNotMatch(fallbackText, /"first-msg"/);
+      assert.match(fallbackText, /"second-msg"/);
+
+      const validText = await readUntil(
+        `${address}/chat/${id}/events`,
+        { "Last-Event-ID": String(firstId) },
+        '"second-msg"',
+      );
+      assert.doesNotMatch(validText, /"first-msg"/);
+      assert.match(validText, /"second-msg"/);
     });
     const sseResponse = await fetch(`${address}/chat/${histId}/events`);
     assert.equal(sseResponse.status, 200);

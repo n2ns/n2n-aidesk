@@ -286,12 +286,12 @@ export async function chatRoutes(app: FastifyInstance) {
   app.get<{ Params: { sessionId: string }; Querystring: { after?: number } }>("/chat/:sessionId/events", {
     schema: {
       params: { type: "object", required: ["sessionId"], properties: { sessionId } },
-      querystring: { type: "object", properties: { after: { type: "integer", minimum: 0 } } },
+      querystring: { type: "object", properties: { after: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER } } },
     },
   }, async (request, reply) => {
     if (closing) return reply.code(503).send({ error: "Server is shutting down" });
     const id = request.params.sessionId.toLowerCase();
-    let lastSeen = Number(request.headers["last-event-id"]) || request.query.after || 0;
+    let lastSeen = parseLastEventId(request.headers["last-event-id"]) ?? request.query.after ?? 0;
     let streamClosedFlag = false;
     let draining: Promise<void> | undefined;
     let releaseDrain: (() => void) | undefined;
@@ -404,10 +404,12 @@ export async function chatRoutes(app: FastifyInstance) {
         if (page.length < AGENT_PAGE_SIZE) break;
       }
       if (draining) await draining;
+      if (streamClosedFlag || reply.raw.destroyed) return;
       if (announceAi) send({ type: "mode", mode: "ai" });
-      for (const event of pending) {
+      while (pending.length || draining) {
         if (draining) await draining;
-        send(event);
+        if (streamClosedFlag || reply.raw.destroyed) return;
+        if (pending.length) send(pending.shift()!);
       }
     } catch (error) {
       request.log.error(error);
@@ -416,6 +418,13 @@ export async function chatRoutes(app: FastifyInstance) {
     }
     pending = null;
   });
+}
+
+function parseLastEventId(header: string | string[] | undefined): number | undefined {
+  const raw = typeof header === "string" ? header.trim() : "";
+  if (!/^\d+$/.test(raw)) return undefined;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) ? value : undefined;
 }
 
 function openEventStream(reply: FastifyReply) {
