@@ -34,6 +34,7 @@ type ListQuery = {
 function joinPath(prefix: string | undefined, suffix: string): string {
   if (!prefix) return suffix;
   const clean = prefix.replace(/\/+$/, "");
+  if (!clean) return suffix;
   return `${clean.startsWith("/") ? clean : `/${clean}`}${suffix}`;
 }
 
@@ -69,6 +70,12 @@ export function chatAdminRoutes<
         },
       },
       async (request, reply) => {
+        if (request.query.from !== undefined && Number.isNaN(Date.parse(request.query.from))) {
+          return reply.code(400).send({ error: "Invalid 'from' date" });
+        }
+        if (request.query.to !== undefined && Number.isNaN(Date.parse(request.query.to))) {
+          return reply.code(400).send({ error: "Invalid 'to' date" });
+        }
         const result = await listSessions(db, request.query);
         const rows = enrichSessions ? await enrichSessions(result.rows, request) : result.rows;
         return reply.header("Cache-Control", "no-store").send({

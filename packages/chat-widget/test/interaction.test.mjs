@@ -316,7 +316,7 @@ test("preset strings work without passing strings prop, enableHandoff hides butt
   await submit("在吗");
   assert.ok(shown().includes("你好！"));
 
-  // Switching to hidden removes launcher/panel and cleans up body.chat-open.
+  // Switching to hidden removes launcher/panel, cleans up body.chat-open, closes SSE, and resets open state.
   await act(async () => {
     root.render(createElement(ChatWidget, {
       apiUrl: API,
@@ -330,4 +330,18 @@ test("preset strings work without passing strings prop, enableHandoff hides butt
   assert.equal(container.querySelector(".chat-panel"), null);
   assert.equal(container.querySelector(".chat-fab"), null);
   assert.equal(document.body.classList.contains("chat-open"), false);
+  assert.equal(FakeEventSource.instances.every((es) => es.closed), true);
+
+  // Unhiding stays closed instead of automatically popping open.
+  await act(async () => {
+    root.render(createElement(ChatWidget, {
+      apiUrl: API,
+      locale: "zh",
+      assistantName: "演示客服",
+      storageKey: KEY,
+      hidden: false,
+    }));
+  });
+  await settle();
+  assert.equal(container.querySelector("#chat-panel")?.hidden, true);
 });

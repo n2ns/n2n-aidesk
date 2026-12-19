@@ -91,7 +91,10 @@ function matchesOnly(evalCase: EvalCase, only: EvalSuiteOptions["only"]): boolea
     (v): v is string => typeof v === "string",
   );
   if (typeof only === "string") return fields.some((f) => f === only || f.includes(only));
-  return fields.some((f) => only.test(f));
+  return fields.some((f) => {
+    only.lastIndex = 0;
+    return only.test(f);
+  });
 }
 
 function normalizeTurns(evalCase: EvalCase): readonly EvalScenarioTurn[] {
@@ -152,6 +155,7 @@ export async function runEvalSuite(options: EvalSuiteOptions): Promise<EvalSuite
         const turn = turns[turnIndex];
         const turnFailures: string[] = [];
         const started = performance.now();
+        let runLatencyMs: number | undefined;
         let output: EvalTurnOutput = { text: "" };
         let error: string | undefined;
         let verdict: JudgeVerdict | undefined;
@@ -164,6 +168,7 @@ export async function runEvalSuite(options: EvalSuiteOptions): Promise<EvalSuite
             history: [...history],
             run,
           });
+          runLatencyMs = performance.now() - started;
           const turnChecks = [
             ...(turn.checks ?? []),
             ...(evalCase.turns && turnIndex === turns.length - 1 ? (evalCase.checks ?? []) : []),
@@ -197,7 +202,7 @@ export async function runEvalSuite(options: EvalSuiteOptions): Promise<EvalSuite
           turnFailures.push(`execution error: ${error}`);
         }
 
-        const latencyMs = output.latencyMs ?? (performance.now() - started);
+        const latencyMs = output.latencyMs ?? runLatencyMs ?? (performance.now() - started);
         turnResults.push({
           turnIndex,
           input: turn.input,

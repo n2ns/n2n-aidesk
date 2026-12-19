@@ -483,7 +483,7 @@ export function ChatWidget({
 
   // replies from the support team and mode changes arrive as server-sent events
   useEffect(() => {
-    if (!started || !sessionId) return;
+    if (hidden || !started || !sessionId) return;
     const afterId = Math.max(
       conversationRef.current?.msgs.reduce((max, m) => m.role === "agent" ? Math.max(max, m.id ?? 0) : max, 0) ?? 0,
       conversationRef.current?.seen ?? 0,
@@ -503,7 +503,7 @@ export function ChatWidget({
           : { ...saved, msgs: [...saved.msgs, { role: "agent", content, id }] });
     });
     return () => events.close();
-  }, [apiUrl, started, sessionId, remember, withMode]);
+  }, [apiUrl, hidden, started, sessionId, remember, withMode]);
 
   useEffect(() => {
     if (isOpen) logRef.current?.scrollTo({ top: logRef.current.scrollHeight });
@@ -536,7 +536,23 @@ export function ChatWidget({
     };
     // filling the screen, the chat is modal (Tab stays inside it, see the panel's onKeyDown)
     const phone = window.matchMedia("(max-width: 1100px)");
-    const modal = () => (phone.matches ? panel.setAttribute("aria-modal", "true") : panel.removeAttribute("aria-modal"));
+    const inShadow = typeof ShadowRoot !== "undefined" && panel.getRootNode() instanceof ShadowRoot;
+    let savedBodyOverflow: string | null = null;
+    const syncBodyScrollLock = (locked: boolean) => {
+      if (!inShadow) return;
+      if (locked && savedBodyOverflow === null) {
+        savedBodyOverflow = document.body.style.overflow;
+        document.body.style.overflow = "hidden";
+      } else if (!locked && savedBodyOverflow !== null) {
+        document.body.style.overflow = savedBodyOverflow;
+        savedBodyOverflow = null;
+      }
+    };
+    const modal = () => {
+      if (phone.matches) panel.setAttribute("aria-modal", "true");
+      else panel.removeAttribute("aria-modal");
+      syncBodyScrollLock(phone.matches);
+    };
     modal();
     phone.addEventListener("change", modal);
     document.body.classList.add("chat-open");
@@ -547,12 +563,20 @@ export function ChatWidget({
     }
     return () => {
       document.body.classList.remove("chat-open");
+      syncBodyScrollLock(false);
       phone.removeEventListener("change", modal);
       panel.removeAttribute("aria-modal");
       view?.removeEventListener("resize", fit);
       view?.removeEventListener("scroll", fit);
     };
   }, [isOpen]);
+
+  useEffect(() => {
+    if (!hidden) return;
+    locationRequest.current = null;
+    setLocating(false);
+    setOpen(false);
+  }, [hidden]);
 
   useEffect(() => () => { locationRequest.current = null; }, []);
 

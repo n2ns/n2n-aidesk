@@ -114,3 +114,32 @@ test("manual window.N2nChat.mount supports theme, update, interaction, and clean
   await settle();
   assert.equal(customTarget.querySelector("[data-n2n-chat-host]"), null);
 });
+
+test("rejects CSS injection in theme keys/values and ships self-contained declarations", async () => {
+  executeBundle();
+  await settle();
+
+  const handle = window.N2nChat.mount({
+    apiUrl: "https://api.example.com",
+    locale: "en",
+    theme: {
+      "--chat-accent": "#0f766e",
+      "--a:0} .chat-panel{display:none!important} :host{--b": "1",
+      "--chat-bg": "red /* comment",
+      "--chat-border": "blue\n}",
+    },
+  });
+  await settle();
+
+  const styleText = handle.shadowRoot.querySelector("style")?.textContent ?? "";
+  assert.ok(styleText.includes("--chat-accent:#0f766e;"));
+  assert.ok(!styleText.includes("display:none!important"), "malicious theme key must be dropped");
+  assert.ok(!styleText.includes("/* comment"), "theme value with CSS comment must be dropped");
+  assert.ok(!styleText.includes("--chat-border:blue"), "theme value with newline/brace must be dropped");
+  handle.unmount();
+
+  const dts = readFileSync(new URL("../dist/types.d.ts", import.meta.url), "utf8");
+  assert.ok(!dts.includes("@n2ns/chat-widget"), "published .d.ts must not reference devDependency @n2ns/chat-widget");
+  assert.ok(!dts.includes("export declare function mount"), "IIFE bundle must not declare non-existent ESM function export");
+  assert.ok(dts.includes("interface Window") && dts.includes("N2nChat?: N2nChatGlobal"));
+});

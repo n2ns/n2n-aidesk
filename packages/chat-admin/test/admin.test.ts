@@ -148,8 +148,32 @@ test("chatAdminRoutes enforces host preHandler, serves GET /sessions and GET /se
       headers: { "x-admin-token": "secret" },
     });
     assert.equal(badUuid.statusCode, 400);
+
+    const badFrom = await app.inject({
+      method: "GET",
+      url: "/admin/chat/sessions?from=not-a-date",
+      headers: { "x-admin-token": "secret" },
+    });
+    assert.equal(badFrom.statusCode, 400);
+
+    const badTo = await app.inject({
+      method: "GET",
+      url: "/admin/chat/sessions?to=not-a-date",
+      headers: { "x-admin-token": "secret" },
+    });
+    assert.equal(badTo.statusCode, 400);
   } finally {
     await app.close();
+  }
+
+  // prefix: "/" must mount at /sessions (not //sessions).
+  const rootApp = Fastify();
+  await rootApp.register(chatAdminRoutes({ db, prefix: "/" }));
+  try {
+    const res = await rootApp.inject({ method: "GET", url: "/sessions" });
+    assert.equal(res.statusCode, 200);
+  } finally {
+    await rootApp.close();
   }
 });
 

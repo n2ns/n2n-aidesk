@@ -232,3 +232,24 @@ test("runEvalSuite sets a non-zero exit code when any case fails", () => {
   `;
   execFileSync(process.execPath, ["--input-type=module", "-e", passScript], { stdio: "pipe" });
 });
+
+test("runEvalSuite excludes judge duration from measured latencyMs and resets stateful /g only regex", async () => {
+  const summary = await runEvalSuite({
+    only: /faq/g,
+    setExitCode: false,
+    cases: [
+      { id: "faq-1", topic: "faq", input: "Q1", reference: "Ref" },
+      { id: "faq-2", topic: "faq", input: "Q2", reference: "Ref" },
+      { id: "faq-3", topic: "faq", input: "Q3", reference: "Ref" },
+      { id: "faq-4", topic: "faq", input: "Q4", reference: "Ref" },
+    ],
+    runCase: async () => ({ text: "Fast answer" }),
+    judge: async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      return { unsupported: [], declined: false, transferring: false, promptTokens: 10, completionTokens: 5, latencyMs: 60 };
+    },
+  });
+
+  assert.equal(summary.caseCount, 4, "stateful /g regex must match all 4 cases without alternating skips");
+  assert.ok(summary.latencyMs.p95 < 40, `expected runCase latency < 40ms without 60ms judge time, got ${summary.latencyMs.p95}ms`);
+});

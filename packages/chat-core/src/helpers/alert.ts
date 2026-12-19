@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { ChatRedis } from "../types.js";
 
 const DEFAULT_PENDING_LOCK_SECONDS = 60;
@@ -5,7 +6,7 @@ const MAX_FALLBACK_KEYS = 10_000;
 const REDIS_TIMEOUT_MS = 500;
 
 const ACQUIRE_LOCK = `
-  if redis.call('SET', KEYS[1], 'sending', 'NX', 'EX', ARGV[1]) then
+  if redis.call('SET', KEYS[1], ARGV[1], 'NX', 'EX', ARGV[2]) then
     return 1
   end
   return 0
@@ -17,7 +18,7 @@ const COMMIT_COOLDOWN = `
 `;
 
 const RELEASE_LOCK = `
-  if redis.call('GET', KEYS[1]) == 'sending' then
+  if redis.call('GET', KEYS[1]) == ARGV[1] then
     return redis.call('DEL', KEYS[1])
   end
   return 0
@@ -79,13 +80,13 @@ export function createCooldownAlert(options: CooldownAlertOptions): (key: string
     memoryCooldowns.set(fullKey, currentMs + cooldownSeconds * 1000);
   }
 
-  async function tryRedisAcquire(fullKey: string): Promise<"acquired" | "suppressed" | "unavailable"> {
+  async function tryRedisAcquire(fullKey: string, lockToken: string): Promise<"acquired" | "suppressed" | "unavailable"> {
     const redis = options.redis;
     if (!redis || !redis.isReady) return "unavailable";
     try {
       const res = await redis
         .withCommandOptions({ timeout: REDIS_TIMEOUT_MS, rejectInFlight: true })
-        .eval(ACQUIRE_LOCK, { keys: [fullKey], arguments: [String(lockSeconds)] });
+        .eval(ACQUIRE_LOCK, { keys: [fullKey], arguments: [lockToken, String(lockSeconds)] });
       return Number(res) === 1 ? "acquired" : "suppressed";
     } catch {
       return "unavailable";
@@ -100,27 +101,27 @@ export function createCooldownAlert(options: CooldownAlertOptions): (key: string
       .eval(COMMIT_COOLDOWN, { keys: [fullKey], arguments: [String(cooldownSeconds)] });
   }
 
-  async function releaseRedisLock(fullKey: string): Promise<void> {
+  async function releaseRedisLock(fullKey: string, lockToken: string): Promise<void> {
     const redis = options.redis;
     if (!redis || !redis.isReady) return;
     await redis
       .withCommandOptions({ timeout: REDIS_TIMEOUT_MS, rejectInFlight: true })
-      .eval(RELEASE_LOCK, { keys: [fullKey], arguments: [] });
+      .eval(RELEASE_LOCK, { keys: [fullKey], arguments: [lockToken] });
   }
 
   return async (key: string, text: string): Promise<boolean> => {
     const fullKey = `${options.prefix}${key}`;
     if (pending.has(fullKey)) return false;
+    if (isMemoryCoolingDown(fullKey, now())) return false;
     pending.add(fullKey);
 
+    const lockToken = randomUUID();
     let acquiredInRedis = false;
     try {
-      const redisState = await tryRedisAcquire(fullKey);
+      const redisState = await tryRedisAcquire(fullKey, lockToken);
       if (redisState === "suppressed") return false;
       if (redisState === "acquired") {
         acquiredInRedis = true;
-      } else if (isMemoryCoolingDown(fullKey, now())) {
-        return false;
       }
 
       await options.send(text);
@@ -136,7 +137,7 @@ export function createCooldownAlert(options: CooldownAlertOptions): (key: string
       return true;
     } catch (err) {
       if (acquiredInRedis) {
-        await releaseRedisLock(fullKey).catch(() => {});
+        await releaseRedisLock(fullKey, lockToken).catch(() => {});
       }
       onError(err);
       return false;

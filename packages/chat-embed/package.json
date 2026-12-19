@@ -19,7 +19,7 @@
   },
   "type": "module",
   "main": "./dist/chat-embed.js",
-  "types": "./dist/index.d.ts",
+  "types": "./dist/types.d.ts",
   "files": [
     "dist",
     "README.md",
@@ -27,13 +27,13 @@
   ],
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
+      "types": "./dist/types.d.ts",
       "default": "./dist/chat-embed.js"
     },
     "./chat-embed.js": "./dist/chat-embed.js"
   },
   "scripts": {
-    "build": "node build.mjs && tsc --emitDeclarationOnly",
+    "build": "rm -rf dist && node build.mjs && tsc -p tsconfig.types.json --emitDeclarationOnly",
     "typecheck": "tsc --noEmit",
     "test": "node --test \"test/*.test.mjs\""
   },

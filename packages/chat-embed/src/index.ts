@@ -1,40 +1,21 @@
 import { ChatWidget, type ChatWidgetProps } from "@n2ns/chat-widget";
 import { createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import type { ChatEmbedOptions, MountedChat } from "./types.js";
 
 declare const __CHAT_WIDGET_STYLES__: string;
-
-export type ChatEmbedOptions = Omit<ChatWidgetProps, "children"> & {
-  target?: HTMLElement;
-  theme?: Record<string, string>;
-  css?: string;
-};
-
-export type MountedChat = {
-  host: HTMLElement;
-  shadowRoot: ShadowRoot;
-  update(next: Partial<ChatEmbedOptions>): void;
-  unmount(): void;
-};
-
-export type N2nChatGlobal = {
-  mount(options: ChatEmbedOptions): MountedChat;
-};
-
-declare global {
-  interface Window {
-    N2nChat?: N2nChatGlobal;
-  }
-}
 
 const BASE_SHADOW_CSS =
   ':host{all:initial;font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:var(--chat-ink,#0E2240)}*,*::before,*::after{box-sizing:border-box}';
 
+const SAFE_CSS_VAR_NAME = /^--[A-Za-z0-9_-]+$/;
+const UNSAFE_CSS_VALUE = /[{};]|\/\*|\*\/|[\r\n]/;
+
 function buildThemeCss(theme?: Record<string, string>): string {
   if (!theme) return "";
   const entries = Object.entries(theme)
-    .filter(([key, value]) => key.startsWith("--") && typeof value === "string" && !/[{};]/.test(value))
-    .map(([key, value]) => `${key}:${value};`);
+    .filter(([key, value]) => SAFE_CSS_VAR_NAME.test(key) && typeof value === "string" && value.trim() !== "" && !UNSAFE_CSS_VALUE.test(value))
+    .map(([key, value]) => `${key}:${value.trim()};`);
   return entries.length ? `:host{${entries.join("")}}` : "";
 }
 
@@ -49,7 +30,7 @@ function composeShadowCss(theme?: Record<string, string>, extraCss?: string): st
 }
 
 // Mounts ChatWidget inside an isolated Shadow DOM container so styles never leak to or from the host page.
-export function mount(options: ChatEmbedOptions): MountedChat {
+function mount(options: ChatEmbedOptions): MountedChat {
   if (!options.apiUrl) {
     throw new Error("N2nChat.mount requires apiUrl");
   }

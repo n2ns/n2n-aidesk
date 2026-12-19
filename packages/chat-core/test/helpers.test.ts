@@ -86,6 +86,11 @@ test("createScriptLanguageDetector detects configured scripts and falls back saf
   // Restricts detection strictly to configured locales (no hardcoded third locale).
   const enZhOnly = createScriptLanguageDetector(["en", "zh"]);
   assert.equal(enZhOnly("สวัสดี", "en"), "en");
+
+  // Shared non-Latin scripts preserve fallbackLocale (e.g. ru/uk, ar/fa).
+  const cyrillic = createScriptLanguageDetector(["ru", "uk"]);
+  assert.equal(cyrillic("Привіт", "uk"), "uk");
+  assert.equal(cyrillic("Привет", "ru"), "ru");
 });
 
 test("inLanguage verifies prose script while ignoring URLs, quotes, and embedded names", () => {
@@ -93,6 +98,10 @@ test("inLanguage verifies prose script while ignoring URLs, quotes, and embedded
   assert.equal(inLanguage("Our office near 东京塔 is open today.", "en"), true);
   assert.equal(inLanguage("我们每天上午 9 点营业。", "zh"), true);
   assert.equal(inLanguage("我们支持 API 接入，详情见 https://example.com。", "zh"), true);
+  // Japanese with a Kanji-only sentence alongside Kana sentences.
+  assert.equal(inLanguage("電話番号：03-1234-5678。こんにちは。", "ja"), true);
+  // Stateful /g regex in customScripts must not corrupt subsequent matches.
+  assert.equal(inLanguage("你好 123 世界", "zh", { zh: /\p{Script=Han}/gu }), true);
 
   assert.equal(inLanguage("我们在营业中。", "en"), false);
   assert.equal(inLanguage("您好！We are happy to help you today.", "zh"), false);
@@ -176,7 +185,7 @@ test("createCooldownAlert coordinates via Redis when ready and falls back on Red
           const key = keys[0];
           if (script.includes("'NX'")) {
             if (store.has(key)) return 0;
-            store.set(key, "sending");
+            store.set(key, args[0]);
             return 1;
           }
           if (script.includes("'sent'")) {
@@ -184,7 +193,7 @@ test("createCooldownAlert coordinates via Redis when ready and falls back on Red
             return 1;
           }
           if (script.includes("DEL")) {
-            if (store.get(key) === "sending") {
+            if (store.get(key) === args[0]) {
               store.delete(key);
               return 1;
             }
@@ -219,11 +228,38 @@ test("createCooldownAlert coordinates via Redis when ready and falls back on Red
   assert.equal(await alert("llm", "err 3"), false);
   assert.deepEqual(sent, ["err 2"]);
 
-  // When Redis goes offline, memory fallback still deduplicates new keys.
+  // When Redis goes offline, memory fallback still deduplicates new keys, and stays active if Redis recovers.
   failRedis = true;
   assert.equal(await alert("offline-key", "fallback 1"), true);
   assert.equal(await alert("offline-key", "fallback 2"), false);
+  failRedis = false;
+  assert.equal(await alert("offline-key", "after redis reconnect"), false);
   assert.deepEqual(sent, ["err 2", "fallback 1"]);
+
+  // Release lock must not delete another owner's token if the original lock expired and was re-acquired.
+  let releaseSecond!: () => void;
+  const secondHold = new Promise<void>((resolve) => {
+    releaseSecond = resolve;
+  });
+  let callCount = 0;
+  const slowAlert = createCooldownAlert({
+    redis,
+    prefix: "site:race:",
+    cooldownSeconds: 300,
+    onError: () => {},
+    send: async () => {
+      callCount++;
+      if (callCount === 1) {
+        // Simulate lock expiry and re-acquisition by another worker before this send fails.
+        store.set("site:race:k", "other-worker-token");
+        throw new Error("slow failure");
+      }
+      await secondHold;
+    },
+  });
+  assert.equal(await slowAlert("k", "slow"), false);
+  assert.equal(store.get("site:race:k"), "other-worker-token", "must not delete another worker's lock token");
+  releaseSecond();
 });
 
 test("createDefaultHandoffPlugin provides en and zh presets with granular overrides", async () => {

@@ -64,6 +64,11 @@ function scriptRegexFor(locale: string, customScripts?: Record<string, RegExp>):
   return customScripts?.[locale] ?? customScripts?.[baseTag(locale)] ?? NON_LATIN_SCRIPTS[baseTag(locale)];
 }
 
+function testRegex(regex: RegExp, input: string): boolean {
+  regex.lastIndex = 0;
+  return regex.test(input);
+}
+
 // Creates a Unicode-script language detector constrained strictly to the site's configured locales.
 export function createScriptLanguageDetector(
   locales: readonly string[],
@@ -86,9 +91,15 @@ export function createScriptLanguageDetector(
 
   return (text: string, fallbackLocale: string): string => {
     const safeFallback = locales.includes(fallbackLocale) ? fallbackLocale : locales[0];
-    for (const locale of orderedNonLatin) {
-      const regex = scriptRegexFor(locale, customScripts)!;
-      if (regex.test(text)) return locale;
+    const matchedNonLatin = orderedNonLatin.filter((locale) => testRegex(scriptRegexFor(locale, customScripts)!, text));
+    if (matchedNonLatin.length > 0) {
+      // Distinctive kana overrides a Chinese fallback, while shared scripts (e.g. ru/uk, ar/fa) keep fallbackLocale.
+      const hasDistinctKana = matchedNonLatin.some((locale) => baseTag(locale) === "ja");
+      if (hasDistinctKana && baseTag(safeFallback) === "zh") {
+        return matchedNonLatin.find((locale) => baseTag(locale) === "ja")!;
+      }
+      if (matchedNonLatin.includes(safeFallback)) return safeFallback;
+      return matchedNonLatin[0];
     }
     if (latinLocales.length > 0 && /[a-z]{2}/i.test(text)) {
       if (latinLocales.includes(safeFallback)) return safeFallback;
@@ -106,11 +117,11 @@ export function inLanguage(
   customScripts?: Record<string, RegExp>,
 ): boolean {
   const targetScript = scriptRegexFor(locale, customScripts);
+  const targetBase = baseTag(locale);
   const prose = text
     .replace(/https?:\/\/[^\s。！？។]+|[\w.+-]+@[\w.-]+\.[a-z]+/gi, " ")
     .replace(/\([^()]*\)|（[^（）]*）|“[^”]*”|"[^"]*"|«[^»]*»|「[^」]*」|‘[^’]*’/g, " ");
-  const hasLetters = /[a-z]/i.test(prose) || ANY_NON_LATIN.test(prose);
-  ANY_NON_LATIN.lastIndex = 0;
+  const hasLetters = /[a-z]/i.test(prose) || testRegex(ANY_NON_LATIN, prose);
   const body = hasLetters ? prose : text;
 
   let found = false;
@@ -126,12 +137,9 @@ export function inLanguage(
 
     if (nonLatinSpans.length > 0 && !latinProseWithSingleName) {
       if (!targetScript) return false;
-      const matchesTarget = nonLatinSpans.some((span) => targetScript.test(span));
-      if (!matchesTarget) return false;
-      // Reject non-Latin spans from an unrelated script (except Han inside Japanese).
-      const targetBase = baseTag(locale);
       for (const span of nonLatinSpans) {
-        if (targetScript.test(span)) continue;
+        if (testRegex(targetScript, span)) continue;
+        // Japanese sentences may legitimately consist of Kanji (Han) alongside Kana sentences.
         if (targetBase === "ja" && /\p{Script=Han}/u.test(span)) continue;
         return false;
       }
