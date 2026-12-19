@@ -1,14 +1,14 @@
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { extractCustomerContact } from "./contact.js";
 import { subscribe, type ChatEvent } from "./events.js";
-import { forwardToAgent, handoff } from "./handoff.js";
+import { forwardToAgent, handoff, handoffSummaryMaxMessageId, isNotDelivered } from "./handoff.js";
 import { streamClosed, streamOpened } from "./presence.js";
 import { runSerially } from "./queue.js";
 import { admitChatRequest } from "./rate-limit.js";
 import { chatRuntime } from "./runtime.js";
 import {
   addMessage, AGENT_PAGE_SIZE, agentMessagesAfter, claimPendingHandoff, confirmForward, ensureSession, getSession, isPendingHandoffActive,
-  listHandoffMessages, listPublicMessages, listRecentMessages, priorForward, setCustomerContact, type Place,
+  listHandoffMessages, listPublicMessages, listRecentMessages, priorForward, rejectForward, releaseForwardKey, setCustomerContact, type Place,
 } from "./store.js";
 import { runAiTurn } from "./turn.js";
 import type { ChatMessage } from "./types.js";
@@ -19,6 +19,9 @@ const MAX_CHARS = 1000;
 const DEFAULT_MAX_STREAMS = 3;
 const streamsBySession = new Map<string, number>();
 const DRAIN_TIMEOUT_MS = 1_000;
+const NOT_PASSED_ON = "The message could not be passed on";
+// The message may have reached staff: a client resends it under a new clientMessageId (see README).
+const DELIVERY_UNKNOWN = "chat_delivery_unknown";
 const HEARTBEAT_MS = 25_000;
 
 // where the customer is, from the browser; accuracy in metres
@@ -145,19 +148,46 @@ export async function chatRoutes(app: FastifyInstance, options: ChatRoutesOption
       }
 
       const key = request.body.clientMessageId;
+      let rejectedId: number | undefined;
       if (key) {
-        const delivered = await priorForward(id, key);
-        if (delivered === false) return reply.code(502).send({ error: "The message could not be passed on" });
-        if (delivered) return reply.send({ mode: session.mode });
+        const prior = await priorForward(id, key);
+        if (prior?.delivered) return reply.send({ mode: session.mode });
+        if (prior && !prior.rejected) return reply.code(502).send({ error: NOT_PASSED_ON, code: DELIVERY_UNKNOWN });
+        if (prior && session.mode === "human") rejectedId = prior.id;
+        else if (prior) await releaseForwardKey(prior.id);
       }
       if (session.mode === "human") {
+        let messageId = rejectedId;
         try {
-          const messageId = await addMessage(id, "user", stored, undefined, false, undefined, key);
-          await forwardToAgent(session.handoff_thread, place ? { place } : { text: last.content });
-          if (key) await confirmForward(messageId);
+          messageId ??= await addMessage(id, "user", stored, undefined, false, undefined, key);
         } catch (err) {
           request.log.error(err);
-          return reply.code(502).send({ error: "The message could not be passed on" });
+          return reply.code(502).send({ error: NOT_PASSED_ON });
+        }
+        try {
+          // a rejected message that a later handoff summary already showed staff is not posted again
+          if (rejectedId === undefined || rejectedId > handoffSummaryMaxMessageId(id)) {
+            await forwardToAgent(session.handoff_thread, place ? { place } : { text: last.content });
+          }
+        } catch (err) {
+          request.log.error(err);
+          if (isNotDelivered(err)) {
+            try {
+              if (key) await rejectForward(messageId);
+              return reply.code(502).send({ error: NOT_PASSED_ON });
+            } catch (markError) {
+              request.log.error(markError);
+            }
+          }
+          return reply.code(502).send({ error: NOT_PASSED_ON, code: DELIVERY_UNKNOWN });
+        }
+        if (key) {
+          try {
+            await confirmForward(messageId);
+          } catch (err) {
+            request.log.error(err);
+            return reply.code(502).send({ error: NOT_PASSED_ON, code: DELIVERY_UNKNOWN });
+          }
         }
         return reply.send({ mode: "human" });
       }
@@ -189,7 +219,12 @@ export async function chatRoutes(app: FastifyInstance, options: ChatRoutesOption
         signal: abort.signal,
         log: request.log,
       });
-      if (turnResult.kind === "error") return reply.code(turnResult.statusCode).send({ error: turnResult.error });
+      if (turnResult.kind === "error") {
+        // A keyed message stored during this turn but not confirmed may already have reached staff.
+        const unknown = turnResult.statusCode === 502 && key !== undefined &&
+          await priorForward(id, key).then((prior) => prior !== undefined && !prior.delivered, () => true);
+        return reply.code(turnResult.statusCode).send({ error: turnResult.error, ...(unknown ? { code: DELIVERY_UNKNOWN } : {}) });
+      }
       if (turnResult.kind === "forwarded") return reply.send({ mode: "human" });
       if (turnResult.action) markAction(reply, turnResult.action);
       return reply.type("text/plain; charset=utf-8").header("Cache-Control", "no-store").send(turnResult.text);

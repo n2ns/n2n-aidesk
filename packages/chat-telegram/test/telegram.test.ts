@@ -69,6 +69,41 @@ test("createTelegramBot splits long messages and omits rough location accuracy",
   assert.equal("horizontal_accuracy" in calls[6].body, false);
 });
 
+test("telegramChannel marks a post as not delivered only when Telegram answered the first call with a 4xx error", async (t) => {
+  const answers: Array<() => Response> = [];
+  t.mock.method(globalThis, "fetch", async () => {
+    const answer = answers.shift();
+    if (!answer) throw new TypeError("fetch failed");
+    return answer();
+  });
+  const ok = () => new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+  const rejected = () => new Response(JSON.stringify({ ok: false, error_code: 400, description: "Bad Request" }), { status: 400 });
+  resetTelegramChat();
+  useChatRuntime({ turn: { locales: ["en", "fr"] } } as unknown as ChatRuntime);
+  setTelegramChat({
+    bot: createTelegramBot({ token: "test-token", chatId: "-100123456" }),
+    webhookSecret: "secret-delivery",
+    supportChatId: "-100123456",
+    botTexts: BASE_BOT_TEXTS,
+  });
+  const notDelivered = (err: unknown) => (err as { notDelivered?: unknown }).notDelivered === true;
+  try {
+    answers.push(rejected);
+    await assert.rejects(telegramChannel.post("7", "hi"), (err) => notDelivered(err));
+    answers.push(rejected);
+    await assert.rejects(telegramChannel.postLocation("7", { latitude: 1, longitude: 2 }), (err) => notDelivered(err));
+    answers.push(() => new Response("Bad Gateway", { status: 502 }));
+    await assert.rejects(telegramChannel.post("7", "hi"), (err) => !notDelivered(err));
+    answers.push(() => new Response(JSON.stringify({ ok: false, error_code: 500, description: "Internal" }), { status: 500 }));
+    await assert.rejects(telegramChannel.post("7", "hi"), (err) => !notDelivered(err));
+    answers.push(ok, rejected);
+    await assert.rejects(telegramChannel.post("7", `${"x".repeat(3000)}\n${"y".repeat(2000)}`), (err) => !notDelivered(err));
+    await assert.rejects(telegramChannel.post("7", "hi"), (err) => !notDelivered(err));
+  } finally {
+    resetTelegramChat();
+  }
+});
+
 test("createTelegramBot enforces call timeout and validates timeoutMs", async (t) => {
   assert.equal(DEFAULT_TELEGRAM_TIMEOUT_MS, 10_000);
   assert.throws(() => createTelegramBot({ token: "t", chatId: "-1", timeoutMs: 0 }), RangeError);
@@ -517,7 +552,7 @@ const testDbUrl = process.env.CHAT_TELEGRAM_TEST_DATABASE_URL;
 
 test("private delivery retries, mid-processing recovery, concurrent duplicates, and agent idempotency against PostgreSQL migrations", { skip: !testDbUrl }, async () => {
   const pool = new pg.Pool({ connectionString: testDbUrl });
-  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8");
+  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8");
   const mig0001 = readFileSync(new URL("../migrations/0001_telegram.sql", import.meta.url), "utf8");
 
   const coreSettings: CoreChatSettings = {
@@ -1047,7 +1082,7 @@ test("multi-part long replies and forwards persist sent_parts so retries deliver
   await admin.connect();
   await admin.query(`CREATE SCHEMA ${schema}`);
   const scopedPool = new pg.Pool({ connectionString: testDbUrl, options: `-c search_path=${schema}` });
-  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8");
+  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8");
   const mig0001 = readFileSync(new URL("../migrations/0001_telegram.sql", import.meta.url), "utf8");
 
   const part1 = "a".repeat(3000);
@@ -1325,7 +1360,7 @@ test("defects 1, 2, and 5: atomic user message binding, /human handoff stage rec
   await admin.connect();
   await admin.query(`CREATE SCHEMA ${schema}`);
   const scopedPool = new pg.Pool({ connectionString: testDbUrl, options: `-c search_path=${schema}` });
-  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8");
+  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8");
   const mig0001 = readFileSync(new URL("../migrations/0001_telegram.sql", import.meta.url), "utf8");
 
   let failNextUserBinding = false;
@@ -1624,7 +1659,7 @@ test("re-review defects 1-4: handoff completion, lost note delivery, web recover
   await admin.connect();
   await admin.query(`CREATE SCHEMA ${schema}`);
   const scopedPool = new pg.Pool({ connectionString: testDbUrl, options: `-c search_path=${schema}` });
-  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8");
+  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8");
   const mig0001 = readFileSync(new URL("../migrations/0001_telegram.sql", import.meta.url), "utf8");
 
   let failNextReplySave = false;
@@ -2017,7 +2052,7 @@ test("re-review round 2 defects 1-3: permanent vs transient errors, handoff dedu
   await admin.connect();
   await admin.query(`CREATE SCHEMA ${schema}`);
   const scopedPool = new pg.Pool({ connectionString: testDbUrl, options: `-c search_path=${schema}` });
-  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8");
+  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8");
   const mig0001 = readFileSync(new URL("../migrations/0001_telegram.sql", import.meta.url), "utf8");
 
   let nextTopicId = 900;
@@ -2528,7 +2563,7 @@ test("re-review round 3 defects 1-2: 401/404 retryability and concurrent failure
   await admin.connect();
   await admin.query(`CREATE SCHEMA ${schema}`);
   const scopedPool = new pg.Pool({ connectionString: testDbUrl, options: `-c search_path=${schema}` });
-  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8");
+  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8");
   const mig0001 = readFileSync(new URL("../migrations/0001_telegram.sql", import.meta.url), "utf8");
 
   let nextTopicId = 970;

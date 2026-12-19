@@ -226,6 +226,9 @@ export interface HandoffPlugin {
 }
 
 // Where conversations handed to a person go. A thread is the channel's own id, kept as text in chat_sessions.handoff_thread.
+// Delivery errors: a method that fails because the channel answered that nothing was posted (for example an
+// API error response that rejected the request) throws an error with notDelivered: true. Any other error (timeout, network failure, or a
+// failure after part of the content was posted) means the outcome is unknown.
 export interface HandoffChannel {
   readonly maxTitleLength: number;
   openThread(title: string): Promise<string>;

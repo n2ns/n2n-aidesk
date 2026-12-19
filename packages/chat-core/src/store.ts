@@ -273,12 +273,26 @@ export async function addMessage(
 
 // Per-session serialization protects the lookup, and the unique index backs
 // it up. Never resend a keyed message with an unknown delivery outcome.
+// The stored row for a keyed message: delivered once forwarding was confirmed, rejected when the
+// channel definitely did not post it. Neither means the outcome is unknown.
 export async function priorForward(sessionId: string, clientId: string) {
-  const { rows } = await chatRuntime().db.query<{ delivered: boolean }>(
-    "SELECT forwarded_at IS NOT NULL AS delivered FROM chat_messages WHERE session_id = $1 AND client_message_id = $2",
+  const { rows } = await chatRuntime().db.query<{ id: string; delivered: boolean; rejected: boolean }>(
+    `SELECT id, forwarded_at IS NOT NULL AS delivered, forward_rejected_at IS NOT NULL AS rejected
+     FROM chat_messages WHERE session_id = $1 AND client_message_id = $2`,
     [sessionId, clientId],
   );
-  return rows[0]?.delivered;
+  const row = rows[0];
+  return row && { id: Number(row.id), delivered: row.delivered, rejected: row.rejected };
+}
+
+// The channel answered that it did not post this keyed message, so a retry may forward it again.
+export async function rejectForward(id: number) {
+  await chatRuntime().db.query("UPDATE chat_messages SET forward_rejected_at = now() WHERE id = $1 AND forwarded_at IS NULL", [id]);
+}
+
+// A rejected keyed message whose session left human mode stays stored; its key is freed for a new turn.
+export async function releaseForwardKey(id: number) {
+  await chatRuntime().db.query("UPDATE chat_messages SET client_message_id = NULL WHERE id = $1", [id]);
 }
 
 // An AI turn already has a stored user message when it switches to human mode.
@@ -291,7 +305,7 @@ export async function bindForward(sessionId: string, id: number, clientId: strin
 }
 
 export async function confirmForward(id: number) {
-  await chatRuntime().db.query("UPDATE chat_messages SET forwarded_at = now() WHERE id = $1", [id]);
+  await chatRuntime().db.query("UPDATE chat_messages SET forwarded_at = now(), forward_rejected_at = NULL WHERE id = $1", [id]);
 }
 
 type MessageRow = Omit<StoredMessage, "id"> & { id: string };

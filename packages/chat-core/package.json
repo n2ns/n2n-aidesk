@@ -73,7 +73,8 @@
       "types": "./dist/types.d.ts",
       "import": "./dist/types.js"
     },
-    "./migrations/0001_core.sql": "./migrations/0001_core.sql"
+    "./migrations/0001_core.sql": "./migrations/0001_core.sql",
+    "./migrations/0002_forward_rejected.sql": "./migrations/0002_forward_rejected.sql"
   },
   "scripts": {
     "build": "tsc",

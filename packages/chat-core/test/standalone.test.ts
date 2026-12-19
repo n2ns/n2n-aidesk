@@ -147,7 +147,7 @@ test("chat core runs standalone against core.sql with a minimal plugin, in-memor
   await admin.connect();
   await admin.query(`CREATE SCHEMA ${schema}`);
   const pool = new pg.Pool({ connectionString: url, options: `-c search_path=${schema}` });
-  const coreSql = readFileSync(new URL("../migrations/0001_core.sql", import.meta.url), "utf8");
+  const coreSql = readFileSync(new URL("../migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../migrations/0002_forward_rejected.sql", import.meta.url), "utf8");
   const settings: CoreChatSettings = {
     ipDaily: 20,
     sessionDaily: 20,

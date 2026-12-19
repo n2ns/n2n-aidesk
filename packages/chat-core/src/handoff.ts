@@ -9,12 +9,22 @@ import {
 
 // Passes a customer's message to the person answering the conversation (its handoff thread).
 // Throws if the session has no handoff thread instead of passing null to the channel adapter.
+// True when a HandoffChannel call failed with notDelivered: the channel answered that nothing was posted.
+export function isNotDelivered(err: unknown): boolean {
+  return (err as { notDelivered?: unknown } | null)?.notDelivered === true;
+}
+
 export async function forwardToAgent(thread: string | null, message: { text: string } | { place: Place }) {
   if (!thread) throw new Error("Cannot forward message: session has no handoff thread");
   const { channel, handoff: { staff } } = chatRuntime();
   if ("place" in message) {
     await channel.postLocation(thread, message.place);
-    await channel.post(thread, staff.customerLocation(message.place));
+    try {
+      await channel.post(thread, staff.customerLocation(message.place));
+    } catch (err) {
+      // the map point is already posted, so the message as a whole was partly delivered
+      throw new Error("Forwarding the location text failed after the map point was posted", { cause: err });
+    }
   } else {
     await channel.post(thread, staff.customer(message.text));
   }

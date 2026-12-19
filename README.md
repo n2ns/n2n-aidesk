@@ -8,7 +8,7 @@ Site-agnostic AI customer support chat building blocks split into three standalo
 
 | Package | Path | Purpose | Dependencies |
 | --- | --- | --- | --- |
-| `@n2ns/chat-core` | [`packages/chat-core`](./packages/chat-core) | Session and message storage, OpenAI-compatible LLM client, single-turn AI orchestration, human handoff orchestration, per-session serialization, web presence and idle handback, Redis rate limiting, contact extraction, Fastify HTTP/SSE routes, and `migrations/0001_core.sql` | Peer: `fastify` (`^5.0.0`), `pg` (`^8.0.0`) |
+| `@n2ns/chat-core` | [`packages/chat-core`](./packages/chat-core) | Session and message storage, OpenAI-compatible LLM client, single-turn AI orchestration, human handoff orchestration, per-session serialization, web presence and idle handback, Redis rate limiting, contact extraction, Fastify HTTP/SSE routes, and `migrations/` (`0001_core.sql`, `0002_forward_rejected.sql`) | Peer: `fastify` (`^5.0.0`), `pg` (`^8.0.0`) |
 | `@n2ns/chat-telegram` | [`packages/chat-telegram`](./packages/chat-telegram) | Telegram Bot API client, support supergroup forum-topic handoff channel (`HandoffChannel`), Telegram mapping and idempotency store, Fastify webhook route (both support group and private customer bot), and `migrations/0001_telegram.sql` | `@n2ns/chat-core` (`^0.1.0`); Peer: `fastify` (`^5.0.0`), `pg` (`^8.0.0`) |
 | `@n2ns/chat-widget` | [`packages/chat-widget`](./packages/chat-widget) | Framework-agnostic React chat widget (`ChatWidget`) and overridable CSS variables (`styles.css`) targeting `@n2ns/chat-core` routes | Peer: `react` (`^19.0.0`), `react-dom` (`^19.0.0`) |
 
@@ -49,7 +49,7 @@ npm i @n2ns/chat-widget react react-dom
      - `llm` (`LlmClient`): OpenAI-compatible client via `createOpenAiClient()` from `@n2ns/chat-core/llm` or a custom implementation.
      - `turn` (`TurnPlugin`): locale detection, rate-limit and contact rules, `limitNotice` returning `{ code, message }` (use `code: "chat_rate_limit"` for `@n2ns/chat-widget`), turn lifecycle hooks (`beforeModel`, `keepsPendingAction`, `modelRequest`, `selectCalls`, `finalize`, `failureNote`), and customer-facing notices.
      - `handoff` (`HandoffPlugin`): topic label resolver, staff-side copy (including `staff.historyLine(role, content)`), and presence notices.
-     - `channel` (`HandoffChannel`): thread-based handoff channel such as `telegramChannel` from `@n2ns/chat-telegram/channel`. Custom channels can call `recordAgentReply` and `closeHumanMode` from `@n2ns/chat-core/handoff` along with `runSerially` from `@n2ns/chat-core/queue`.
+     - `channel` (`HandoffChannel`): thread-based handoff channel such as `telegramChannel` from `@n2ns/chat-telegram/channel`. Custom channels can call `recordAgentReply` and `closeHumanMode` from `@n2ns/chat-core/handoff` along with `runSerially` from `@n2ns/chat-core/queue`, and mark an error with `notDelivered: true` when the channel answered that nothing was posted, so a customer's retry is forwarded again (see the `@n2ns/chat-core` README).
 3. **Configure Fastify and background tasks**:
    - Register `@fastify/cors`, `@fastify/rate-limit`, and set `trustProxy` when behind a reverse proxy.
    - Register `chatRoutes` from `@n2ns/chat-core/routes` (and optionally `telegramWebhook` from `@n2ns/chat-telegram/webhook`).

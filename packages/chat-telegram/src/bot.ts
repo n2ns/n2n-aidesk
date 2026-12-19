@@ -22,6 +22,9 @@ export class TelegramApiError extends Error {
   readonly errorCode: number;
   readonly description?: string;
   readonly retryAfter?: number;
+  // Telegram rejected the request with a 4xx error, so this call posted nothing (HandoffChannel delivery contract).
+  // A 5xx answer, possibly from a gateway, leaves the outcome unknown.
+  readonly notDelivered: boolean;
 
   constructor(method: string, httpStatus: number, errorCode: number, description?: string, retryAfter?: number) {
     super(`Telegram ${method} failed: ${description ?? errorCode}`);
@@ -29,6 +32,7 @@ export class TelegramApiError extends Error {
     this.method = method;
     this.httpStatus = httpStatus;
     this.errorCode = errorCode;
+    this.notDelivered = httpStatus >= 400 && httpStatus < 500 && errorCode < 500;
     if (description !== undefined) this.description = description;
     if (retryAfter !== undefined) this.retryAfter = retryAfter;
   }

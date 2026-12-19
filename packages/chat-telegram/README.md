@@ -32,7 +32,7 @@ Apply `@n2ns/chat-core` migrations first, then apply [`migrations/0001_telegram.
    - `botTexts` (required, `TelegramBotTexts`): Localized customer-facing texts for the private Telegram customer bot (`welcome`, `unsupported`, `unavailable`, `humanActive`, `myLocation`), covering every locale in `turn.locales`.
    - `notices` (optional, `Partial<TelegramSupportNotices>`): Overrides operational notices posted in the support group (`/close`, non-text messages, reopening human mode, failed Telegram delivery, anonymous admin reminder, and main-area reminder). Defaults to neutral English via `DEFAULT_TELEGRAM_NOTICES`.
 3. **Wire into core and Fastify**:
-   - Pass `telegramChannel` from `@n2ns/chat-telegram/channel` into `setChatRuntime({ ..., channel: telegramChannel })`.
+   - Pass `telegramChannel` from `@n2ns/chat-telegram/channel` into `setChatRuntime({ ..., channel: telegramChannel })`. Its errors follow the core delivery contract: a `TelegramApiError` with a 4xx status (Telegram rejected the request) carries `notDelivered: true`; a 5xx answer, a timeout, a network failure or an error after part of a long message was posted does not.
    - Register `telegramWebhook` from `@n2ns/chat-telegram/webhook` on Fastify (mounts `POST /telegram/webhook`).
    - Pass `purgeTelegramUpdates` from `@n2ns/chat-telegram/store` into `purgeChat()` for scheduled cleanup.
 

@@ -14,7 +14,7 @@ The package ships compiled ESM (`.js` and `.d.ts` in `dist/`) and its SQL migrat
 
 ## Database Migrations
 
-SQL files live in [`migrations/`](./migrations), starting with [`migrations/0001_core.sql`](./migrations/0001_core.sql) (`chat_sessions` and `chat_messages`).
+SQL files live in [`migrations/`](./migrations): [`migrations/0001_core.sql`](./migrations/0001_core.sql) (`chat_sessions` and `chat_messages`) and [`migrations/0002_forward_rejected.sql`](./migrations/0002_forward_rejected.sql) (`chat_messages.forward_rejected_at`, used by human-mode delivery retries). Existing databases apply `0002` on top of `0001`.
 
 - **New databases**: apply every file in `migrations/` in ascending numeric order.
 - **No built-in runner**: this package does not ship a migration runner. Your host application's migration tool is responsible for executing and tracking which migration files have been applied.
@@ -31,7 +31,7 @@ SQL files live in [`migrations/`](./migrations), starting with [`migrations/0001
      - `historyContent?(content, role)` (optional): Restores a stored message's text for model context and business logic (for example, stripping metadata appended by `formatStored`). Applies only to history loaded from the database, never to the current turn's message. Without it, content is used as stored.
      - `FinalReply.connecting` (optional): A site-specific text to tell the customer when the handoff this reply asks for starts, instead of `text.connecting`. It applies when a web customer is first asked for contact details: the text is kept with the pending handoff and sent once the customer answers. Without it, `text.connecting` in the pending handoff's locale is used.
    - `handoff` (`HandoffPlugin`): Handoff topic label resolver and staff-facing copy (including `staff.historyLine(role, content)` to format each transcript line and presence notices).
-   - `channel` (`HandoffChannel`): Handoff channel implementation (`openThread`, `renameThread`, `post`, `postLocation`), such as `telegramChannel` from `@n2ns/chat-telegram/channel`.
+   - `channel` (`HandoffChannel`): Handoff channel implementation (`openThread`, `renameThread`, `post`, `postLocation`), such as `telegramChannel` from `@n2ns/chat-telegram/channel`. A method that fails because the channel answered that nothing was posted (for example an API error response that rejected the request) throws an error with `notDelivered: true`; any other error, including one after part of the content was posted, counts as an unknown outcome. `isNotDelivered(err)` from `@n2ns/chat-core/handoff` reads the flag.
 3. **Configure Fastify prerequisites**:
    - Register `@fastify/cors` so cross-origin browsers can call the chat routes and SSE streams inherit CORS headers.
    - Register `@fastify/rate-limit` so the per-route rate limit on `GET /chat/:sessionId/messages` (`30/min`) is enforced.
@@ -45,7 +45,10 @@ SQL files live in [`migrations/`](./migrations), starting with [`migrations/0001
 
 - **Single process only**: per-session serialization (`queue.ts`), SSE pub/sub (`events.ts`), active SSE stream tracking (`routes.ts`), and presence timers (`presence.ts`) live in memory. Run a single API process per site. Calling `setChatRuntime` again with the same object is safe. Passing a different object throws.
 - **Message IDs**: PostgreSQL stores bigint IDs. The JavaScript API returns numbers, so IDs must remain within the safe integer range.
-- **Human-mode web delivery**: `POST /chat` stores the message before forwarding it. Clients can supply a top-level `clientMessageId` (1-128 characters). Use a distinct ID per message within the session and reuse it only on retries. The server attempts forwarding at most once per retained keyed row. A confirmed retry returns HTTP 200 with the current session mode. This also covers messages that start a handoff. A failed insert before forwarding, failed delivery or unconfirmed delivery returns HTTP 502. A crash after storage can leave a message unconfirmed even if staff received it. Without an ID, retries are separate messages. This key does not deduplicate AI turns.
+- **Human-mode web delivery**: `POST /chat` stores the message before forwarding it. Clients can supply a top-level `clientMessageId` (1-128 characters). Use a distinct ID per message within the session and reuse it only on retries. A confirmed retry returns HTTP 200 with the current session mode. This also covers messages that start a handoff. When forwarding fails, the outcome decides what a retry with the same ID does:
+  - **Not delivered**: the channel threw an error with `notDelivered: true` (see `HandoffChannel` below). `POST /chat` returns HTTP 502, and a retry forwards the stored message again without storing a second row (or only confirms it when a later handoff summary already showed it to staff). If the session has left human mode by the retry, the stored message keeps no ID and the retry is handled as a new message.
+  - **Unknown**: any other error (timeout, network failure, a partly posted message, or an unconfirmed delivery). `POST /chat` returns HTTP 502 with `{ "error": "...", "code": "chat_delivery_unknown" }`, and every retry with that ID gets the same answer without forwarding. Send the retry under a new `clientMessageId` (`@n2ns/chat-widget` does); staff may then receive the message twice. A crash after storage also leaves the outcome unknown even if staff received it.
+  - A failed insert before forwarding returns HTTP 502 without a code; nothing was stored. Without an ID, retries are separate messages. This key does not deduplicate AI turns.
 - **Daily limits**: AI-mode web messages including location shares count against the IP and session daily limits. Human-mode messages and replies to active handoff contact prompts only consume the minute allowance. A plugin can keep other web turns out of the daily limits with the optional `TurnPlugin.countsTowardDailyLimit({ content, place, language })`: it is called for each turn that would count, `place` is set for a location share, and returning `false` leaves only the minute allowance (for example, `(input) => !input.place` to stop counting location shares). Without the hook every such turn counts.
 - **SSE limits**: Each session can open three event streams by default; set another limit with `app.register(chatRoutes, { maxStreamsPerSession })`. Additional connections receive HTTP 429. Catch-up reads up to 100 agent messages per page, resuming after the last ID. A stream closes if a write fails to drain within one second, a live write arrives during backpressure, or more than 100 live events queue during catch-up. Reconnect with `Last-Event-ID` or `?after=` to resume.
 - **Tool streaming**: Tool names and arguments are assembled by index. At any finish reason (`tool_calls` or `stop`), or at `[DONE]` when the server sent no finish reason, a matching handoff emits one handoff event before the other calls.
@@ -96,7 +99,7 @@ await pool.end();        // 4. Close the PostgreSQL pool (and Redis client)
 ## Exports
 
 - `@n2ns/chat-core/contact`, `events`, `handoff`, `llm`, `presence`, `queue`, `rate-limit`, `routes`, `runtime`, `store`, `turn`, `types`
-- `@n2ns/chat-core/migrations/0001_core.sql`
+- `@n2ns/chat-core/migrations/0001_core.sql`, `@n2ns/chat-core/migrations/0002_forward_rejected.sql`
 
 ## Testing
 

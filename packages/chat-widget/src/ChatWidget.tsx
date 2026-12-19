@@ -74,6 +74,13 @@ async function chatLimitMessage(response: Response) {
   return code === "chat_rate_limit" && typeof message === "string" ? message : null;
 }
 
+// chat-core could not tell whether staff received the message: a resend must not reuse its clientMessageId
+async function deliveryUnknown(response: Response) {
+  if (!response.headers.get("content-type")?.startsWith("application/json")) return false;
+  const body = await response.json().catch(() => null);
+  return body?.code === "chat_delivery_unknown";
+}
+
 const defaultTelHref = (phone: string) => `tel:${phone.replace(/[^+\d]/g, "")}`;
 const ALLOWED_CONTACT_SCHEMES = new Set(["tel:", "https:", "http:", "mailto:"]);
 
@@ -581,6 +588,7 @@ export function ChatWidget({
     setFailed("");
     let reply = "";
     let accepted = false;
+    let unknownDelivery = false;
     const saveReply = () => remember(activeSessionId, (saved) => {
       const question = saved.msgs.findIndex((message) => message.turnId === mine.turnId);
       if (question < 0) return saved;
@@ -616,7 +624,10 @@ export function ChatWidget({
         keepForRetry();
         return;
       }
-      if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok || !res.body) {
+        unknownDelivery = !res.ok && await deliveryUnknown(res);
+        throw new Error(`HTTP ${res.status}`);
+      }
       await remember(activeSessionId, (saved) => {
         // A handoff event can arrive before the HTTP response that confirms this question.
         const updatedMsgs = saved.msgs.slice();
@@ -649,7 +660,7 @@ export function ChatWidget({
         await saveReply();
       } else if (!accepted && typed) {
         setInput(text);
-        keepForRetry();
+        if (!unknownDelivery) keepForRetry();
       }
     } finally {
       setPending(null);

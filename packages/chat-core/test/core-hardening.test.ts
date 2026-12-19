@@ -323,7 +323,7 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
   await admin.connect();
   await admin.query(`CREATE SCHEMA ${schema}`);
   const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
-  const coreSql = readFileSync(new URL("../migrations/0001_core.sql", import.meta.url), "utf8");
+  const coreSql = readFileSync(new URL("../migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../migrations/0002_forward_rejected.sql", import.meta.url), "utf8");
   const { channel, posts } = createMemoryChannel();
   const capturedRequests: ModelRequest[] = [];
   let finalizeCalls = 0;
@@ -334,11 +334,13 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
   let countsTowardDailyLimitHook: TurnPlugin["countsTowardDailyLimit"] | null = null;
   let beforeQueryHook: ((sql: string, values?: unknown[]) => Promise<void>) | null = null;
   let failChannelPost = false;
+  let rejectChannelPost = false;
 
   const guardedChannel: HandoffChannel = {
     ...channel,
     async post(thread, text) {
       if (failChannelPost) throw new Error("channel down");
+      if (rejectChannelPost) throw Object.assign(new Error("channel rejected the message"), { notDelivered: true });
       await channel.post(thread, text);
     },
   };
@@ -1307,6 +1309,61 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
         assert.equal((await postUser(id, failedKey)).statusCode, 502);
         assert.equal(posts.length, count + 2);
       }
+    });
+    await t.test("a keyed human message the channel rejected is forwarded again on retry without a new row", async () => {
+      const id = randomUUID();
+      const key = randomUUID();
+      await ensureSession(id, "en", "127.0.0.1");
+      await setThread(id, "rejected-thread");
+      await setMode(id, "human");
+      const count = posts.length;
+      rejectChannelPost = true;
+      const failed = await postUser(id, key);
+      rejectChannelPost = false;
+      assert.equal(failed.statusCode, 502);
+      assert.notEqual(failed.json().code, "chat_delivery_unknown");
+      assert.equal(posts.length, count);
+      assert.equal((await postUser(id, key)).statusCode, 200);
+      assert.equal((await postUser(id, key)).statusCode, 200);
+      assert.equal(posts.length, count + 1);
+      assert.equal((await listMessages(id)).length, 1);
+    });
+    await t.test("a rejected keyed message already posted in a later handoff summary is not forwarded again", async () => {
+      const id = randomUUID();
+      const key = randomUUID();
+      await ensureSession(id, "en", "127.0.0.1");
+      await setCustomerContact(id, "+15550100123");
+      await setThread(id, "rejected-summary-thread");
+      await setMode(id, "human");
+      rejectChannelPost = true;
+      assert.equal((await postUser(id, key)).statusCode, 502);
+      rejectChannelPost = false;
+      assert.equal(await closeHumanMode(id), true);
+      const handoffRes = await app.inject({ method: "POST", url: "/chat/handoff", payload: { sessionId: id, locale: "en" } });
+      assert.equal(handoffRes.json().mode, "human");
+      const count = posts.length;
+      assert.equal((await postUser(id, key)).statusCode, 200);
+      assert.equal(posts.length, count);
+      assert.equal((await postUser(id, key)).statusCode, 200);
+      assert.equal((await listMessages(id)).filter((m) => m.role === "user").length, 1);
+    });
+    await t.test("a keyed human message with an unknown delivery outcome answers chat_delivery_unknown", async () => {
+      const id = randomUUID();
+      const key = randomUUID();
+      await ensureSession(id, "en", "127.0.0.1");
+      await setThread(id, "unknown-thread");
+      await setMode(id, "human");
+      const count = posts.length;
+      failChannelPost = true;
+      const failed = await postUser(id, key);
+      failChannelPost = false;
+      assert.equal(failed.statusCode, 502);
+      assert.equal(failed.json().code, "chat_delivery_unknown");
+      const retried = await postUser(id, key);
+      assert.equal(retried.statusCode, 502);
+      assert.equal(retried.json().code, "chat_delivery_unknown");
+      assert.equal(posts.length, count);
+      assert.equal((await listMessages(id)).length, 1);
     });
     await t.test("self-handoff assistant storage errors reach the caller", async () => {
       const id = randomUUID();

@@ -181,6 +181,21 @@ test("resending a failed message reuses its clientMessageId, and a new message g
   assert.deepEqual(saved().msgs.filter((m) => m.role === "user").map((m) => m.content), ["Please call me back", "Any news?"]);
 });
 
+test("after a chat_delivery_unknown answer the resend gets a new clientMessageId", async () => {
+  reply("POST", "/chat", () => json({ error: "The message could not be passed on", code: "chat_delivery_unknown" }, 502));
+  reply("POST", "/chat", () => json({ mode: "human" }));
+  await mount();
+  await openChat();
+
+  await submit("Please call me back");
+  assert.ok(shown().includes("Temporary error"));
+  assert.equal(container.querySelector("textarea").value, "Please call me back");
+  await submit("Please call me back");
+  const [first, resend] = chatPosts().map((r) => r.body.clientMessageId);
+  assert.equal(typeof resend, "string");
+  assert.notEqual(resend, first);
+});
+
 test("a location share between a failed message and its resend keeps the resend's clientMessageId", async () => {
   Object.defineProperty(navigator, "geolocation", {
     configurable: true,
