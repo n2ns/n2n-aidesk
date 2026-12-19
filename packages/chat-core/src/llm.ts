@@ -131,6 +131,18 @@ async function* streamEvents(body: ReadableStream<Uint8Array>, handoffTool?: str
   let finished = false;
   let handoff = false;
   const calls = new Map<number | undefined, ToolCall>();
+  // Some OpenAI-compatible servers finish a tool call with "stop" or no finish reason at all,
+  // so the assembled calls are emitted at any finish reason and at [DONE].
+  function* flushCalls(): Generator<StreamEvent> {
+    const complete = [...calls.values()];
+    calls.clear();
+    if (handoffTool && !handoff && complete.some(call => call.name === handoffTool)) {
+      handoff = true;
+      yield { type: "handoff" };
+    }
+    const batch = complete.filter((call) => call.name !== handoffTool);
+    if (batch.length > 0) yield { type: "tools", calls: batch };
+  }
   for await (const chunk of body) {
     buf += decoder.decode(chunk, { stream: true });
     let nl;
@@ -140,7 +152,8 @@ async function* streamEvents(body: ReadableStream<Uint8Array>, handoffTool?: str
       if (!line.startsWith("data:")) continue;
       const data = line.slice(5).trim();
       if (data === "[DONE]") {
-        if (!finished) throw new Error("LLM omitted the finish reason");
+        if (!finished && calls.size === 0) throw new Error("LLM omitted the finish reason");
+        yield* flushCalls();
         return;
       }
       const json = JSON.parse(data);
@@ -159,16 +172,7 @@ async function* streamEvents(body: ReadableStream<Uint8Array>, handoffTool?: str
         call.args += fragment.function?.arguments ?? "";
         calls.set(fragment.index, call);
       }
-      if (choice?.finish_reason === "tool_calls") {
-        const complete = [...calls.values()];
-        if (handoffTool && !handoff && complete.some(call => call.name === handoffTool)) {
-          handoff = true;
-          yield { type: "handoff" };
-        }
-        const batch = complete.filter((call) => call.name !== handoffTool);
-        if (batch.length > 0) yield { type: "tools", calls: batch };
-        calls.clear();
-      }
+      if (choice?.finish_reason) yield* flushCalls();
       if (json.usage) yield { type: "usage", prompt: json.usage.prompt_tokens, completion: json.usage.completion_tokens };
     }
   }

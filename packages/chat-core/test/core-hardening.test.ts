@@ -1559,6 +1559,25 @@ test("a process accepts only its first runtime object", () => {
   assert.throws(() => setChatRuntime({ ...fixture }), /already registered/);
 });
 
+test("tool calls count when the stream ends with finish_reason stop or without a finish reason", async t => {
+  const client = createOpenAiClient({ baseUrl: "https://example.invalid", apiKey: "test", model: "test", maxTokens: 10 });
+  const run = async (finish: string | undefined, calls: object[]) => {
+    const data = [
+      "data: " + JSON.stringify({ choices: [{ delta: { tool_calls: calls } }] }),
+      "data: " + JSON.stringify({ choices: [{ delta: {}, ...(finish ? { finish_reason: finish } : {}) }] }),
+    ];
+    t.mock.method(globalThis, "fetch", async () => new Response([...data, "data: [DONE]", ""].join("\n")));
+    const stream = await client.stream({ system: "", messages: [], handoffTool: "handoff" }, new AbortController().signal);
+    return Array.fromAsync(stream);
+  };
+  const handoffOnly = [{ index: 0, function: { name: "handoff", arguments: "{}" } }];
+  const withLookup = [...handoffOnly, { index: 1, function: { name: "lookup", arguments: "{\"q\":1}" } }];
+  for (const finish of ["stop", undefined]) {
+    assert.deepEqual(await run(finish, handoffOnly), [{ type: "handoff" }], `finish_reason ${finish}`);
+    assert.deepEqual(await run(finish, withLookup), [{ type: "handoff" }, { type: "tools", calls: [{ name: "lookup", args: "{\"q\":1}" }] }]);
+  }
+});
+
 test("tool names are assembled per index before emitting a single handoff and remaining calls", async t => {
   const choices = [
     { delta: { tool_calls: [{ index: 0, function: { name: "hand" } }, { index: 1, function: { name: "handoff" } }] } },
