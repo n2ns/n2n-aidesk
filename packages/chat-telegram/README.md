@@ -4,13 +4,13 @@ Telegram handoff and private customer-bot adapter built on `@n2ns/chat-core`, pr
 
 ## Installation
 
-Requires Node.js 24 or later. Install the package with `@n2ns/chat-core` (a dependency, installed with it) and the peer dependencies `fastify` (`^5.0.0`) and `pg` (`^8.0.0`):
+Requires Node.js 24 or later. Install the package with `@n2ns/chat-core` (a dependency, installed with it), its peer dependency `fastify` (`^5.0.0`), and `pg` (`^8.0.0`, the peer dependency of `@n2ns/chat-core`; this package imports nothing from it):
 
 ```bash
 npm i @n2ns/chat-core @n2ns/chat-telegram fastify pg
 ```
 
-The package ships compiled ESM (`.js` and `.d.ts` in `dist/`) and its SQL migration. Install `fastify` and `pg` once in the host application so both packages share them.
+The package ships compiled ESM (`.js` and `.d.ts` in `dist/`) and its SQL migration. Install `fastify` and `pg` once in the host application so all packages share them.
 
 ## Database Migrations
 
@@ -106,6 +106,7 @@ A staff text in a support forum topic is stored with `chat.agentReply(thread, te
 Run from the root of the [n2n-chat repository](https://github.com/n2ns/n2n-chat) after `npm ci` and `npm run build` (this package compiles against `@n2ns/chat-core`). Database tests run when `CHAT_TELEGRAM_TEST_DATABASE_URL` points to an empty PostgreSQL database:
 
 ```bash
+npm run typecheck -w packages/chat-telegram   # src and test
 npm test -w packages/chat-telegram
 
 createdb chat_telegram_test
@@ -113,7 +114,7 @@ CHAT_TELEGRAM_TEST_DATABASE_URL="postgres:///chat_telegram_test?host=/var/run/po
 dropdb chat_telegram_test
 ```
 
-Tests cover Bot API splitting, multi-part progress resumption, location accuracy filtering, and call timeouts; startup configuration, duplicate-registration rejection, and locale-coverage validation; malformed webhook payload handling; store-before-forward human-mode retries; bigint agent message IDs; private-chat delivery retries, concurrent duplicates, and support-group agent update idempotency against a temporary PostgreSQL database initialized with `@n2ns/chat-core` and `@n2ns/chat-telegram` migrations.
+Tests cover Bot API splitting, multi-part progress resumption, location accuracy filtering, and call timeouts; startup configuration, duplicate-registration rejection, and locale-coverage validation; malformed webhook payload handling; store-before-forward human-mode retries; bigint agent message IDs; private-chat delivery retries, concurrent duplicates (also across processes), `/close` against the current handoff, the webhook secret, anonymous admins, service messages, the retry sweep and inbound leases, and support-group agent update idempotency against a temporary PostgreSQL database initialized with `@n2ns/chat-core` and `@n2ns/chat-telegram` migrations.
 
 ## License
 

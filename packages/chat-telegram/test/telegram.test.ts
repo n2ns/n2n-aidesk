@@ -220,7 +220,7 @@ test("webhook acknowledges malformed update payloads with 200, logs a warning, a
   let botCalls = 0;
   let dbCalls = 0;
   const bot = {
-    call: async () => { botCalls++; return {}; },
+    call: async <T,>() => { botCalls++; return {} as T; },
     createTopic: async () => { botCalls++; return 1; },
     editTopic: async () => { botCalls++; },
     sendToTopic: async () => { botCalls++; },
@@ -335,8 +335,8 @@ test("setTelegramChat merges custom notices and webhook uses overridden notice t
   });
   assert.equal(telegramChat().notices.mainAreaReminder, "Custom reminder: reply inside the topic.");
   assert.equal(telegramChat().notices.closed, DEFAULT_TELEGRAM_NOTICES.closed);
-  assert.equal(telegramChat().botTexts.welcome.en, "Welcome from custom Telegram settings!");
-  assert.equal(telegramChat().botTexts.unsupported.fr, "Text or location only (fr).");
+  assert.equal(telegramChat().botTexts!.welcome.en, "Welcome from custom Telegram settings!");
+  assert.equal(telegramChat().botTexts!.unsupported.fr, "Text or location only (fr).");
 
   const updates = new Map<number, { telegram_update_id: number; session_id: string; status: "processing" | "done"; reply: string | null; user_message_id: number | null }>();
   useChatRuntime({
@@ -528,7 +528,7 @@ test("the webhook answers 500 only when the update could not be stored, and 200 
   let failStore = true;
   let failHandling = true;
   const bot = {
-    call: async () => ({}),
+    call: async <T,>() => ({}) as T,
     createTopic: async () => 1,
     editTopic: async () => {},
     sendToTopic: async () => {},
@@ -834,7 +834,7 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
       update_id: 3003,
       message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "slow-question" },
     });
-    releaseSlowLlm?.();
+    (releaseSlowLlm as (() => void) | null)?.();
     const [res1, res2] = await Promise.all([req1, req2]);
     assert.equal(res1.statusCode, 200);
     assert.equal(res2.statusCode, 200);
@@ -1335,7 +1335,7 @@ test("defect 3: webhook rejects out-of-range coordinates and NUL characters in t
   let botCalls = 0;
   let dbCalls = 0;
   const bot = {
-    call: async () => { botCalls++; return {}; },
+    call: async <T,>() => { botCalls++; return {} as T; },
     createTopic: async () => { botCalls++; return 1; },
     editTopic: async () => { botCalls++; },
     sendToTopic: async () => { botCalls++; },
