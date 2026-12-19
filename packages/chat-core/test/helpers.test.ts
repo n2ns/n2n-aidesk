@@ -1,0 +1,377 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  announcesHandoff,
+  createBasicTurnPlugin,
+  createCooldownAlert,
+  createDefaultHandoffPlugin,
+  createScriptLanguageDetector,
+  formatStoredLocation,
+  inLanguage,
+  mapLink,
+  stripHandoffAnnouncement,
+  stripStoredLocation,
+  TRANSFER_TO_HUMAN_TOOL,
+  translateReply,
+} from "../dist/helpers/index.js";
+import { runAiTurn } from "../dist/turn.js";
+import type { ChatDb, ChatRedis, HandoffChannel, LlmClient, StreamEvent, TurnInput } from "../dist/types.js";
+import { useFixture } from "./runtime-fixture.ts";
+
+test("TRANSFER_TO_HUMAN_TOOL defines a parameterless function tool", () => {
+  assert.equal(TRANSFER_TO_HUMAN_TOOL.name, "transfer_to_human");
+  assert.deepEqual(TRANSFER_TO_HUMAN_TOOL.parameters, {
+    type: "object",
+    properties: {},
+    additionalProperties: false,
+  });
+});
+
+test("mapLink, formatStoredLocation, and stripStoredLocation round-trip in en and zh", () => {
+  const place = { latitude: 35.6762, longitude: 139.6503, accuracy: 24.6 };
+  assert.equal(mapLink(place), "https://www.google.com/maps?q=35.6762,139.6503");
+
+  const storedEn = formatStoredLocation("My location", place, "en");
+  assert.equal(storedEn, "My location (within ~25 m)\nhttps://www.google.com/maps?q=35.6762,139.6503");
+  assert.equal(stripStoredLocation(storedEn), "My location");
+
+  const storedZh = formatStoredLocation("我的位置", place, "zh");
+  assert.equal(storedZh, "我的位置（精度约 25 米）\nhttps://www.google.com/maps?q=35.6762,139.6503");
+  assert.equal(stripStoredLocation(storedZh), "我的位置");
+
+  const noAccuracy = formatStoredLocation("Here", { latitude: -33.8688, longitude: 151.2093 });
+  assert.equal(noAccuracy, "Here\nhttps://www.google.com/maps?q=-33.8688,151.2093");
+  assert.equal(stripStoredLocation(noAccuracy), "Here");
+  assert.equal(formatStoredLocation("Plain text", undefined, "en"), "Plain text");
+});
+
+test("announcesHandoff distinguishes active transfers from offers and questions", () => {
+  assert.equal(announcesHandoff("Connecting you to a colleague now.", "en"), true);
+  assert.equal(announcesHandoff("I'm transferring you to support.", "en"), true);
+  assert.equal(announcesHandoff("正在为您转接人工客服。", "zh"), true);
+  assert.equal(announcesHandoff("我现在帮您转给同事处理。", "zh"), true);
+
+  assert.equal(announcesHandoff("Would you like me to connect you to support?", "en"), false);
+  assert.equal(announcesHandoff("If you need billing help, I can connect you to a human.", "en"), false);
+  assert.equal(announcesHandoff("如果需要的话，我可以为您转接人工客服。", "zh"), false);
+  assert.equal(announcesHandoff("需要我帮您转人工吗？", "zh"), false);
+});
+
+test("stripHandoffAnnouncement removes transfer sentences while preserving lead text", () => {
+  assert.equal(
+    stripHandoffAnnouncement("Your refund needs manual review. Connecting you to a human agent now.", "en"),
+    "Your refund needs manual review.",
+  );
+  assert.equal(
+    stripHandoffAnnouncement("退款需要人工核实。正在为您转接人工客服。", "zh"),
+    "退款需要人工核实。",
+  );
+  assert.equal(
+    stripHandoffAnnouncement("Custom lead.\nSpecial transfer notice.", "en", ["Special transfer notice."]),
+    "Custom lead.",
+  );
+  assert.equal(stripHandoffAnnouncement("Connecting you to a human agent now.", "en"), "");
+});
+
+test("createScriptLanguageDetector detects configured scripts and falls back safely", () => {
+  assert.throws(() => createScriptLanguageDetector([]));
+
+  const detect = createScriptLanguageDetector(["en", "zh", "ja"]);
+  assert.equal(detect("Hello there", "zh"), "en");
+  assert.equal(detect("请问营业时间是几点？", "en"), "zh");
+  assert.equal(detect("こんにちは、営業時間を確認したいです", "en"), "ja");
+  assert.equal(detect("12345", "zh"), "zh");
+  assert.equal(detect("12345", "fr"), "en");
+
+  // Restricts detection strictly to configured locales (no hardcoded third locale).
+  const enZhOnly = createScriptLanguageDetector(["en", "zh"]);
+  assert.equal(enZhOnly("สวัสดี", "en"), "en");
+});
+
+test("inLanguage verifies prose script while ignoring URLs, quotes, and embedded names", () => {
+  assert.equal(inLanguage("We are open from 9am to 6pm. See https://example.com/zh", "en"), true);
+  assert.equal(inLanguage("Our office near 东京塔 is open today.", "en"), true);
+  assert.equal(inLanguage("我们每天上午 9 点营业。", "zh"), true);
+  assert.equal(inLanguage("我们支持 API 接入，详情见 https://example.com。", "zh"), true);
+
+  assert.equal(inLanguage("我们在营业中。", "en"), false);
+  assert.equal(inLanguage("您好！We are happy to help you today.", "zh"), false);
+  assert.equal(inLanguage("Hello, how can I help?", "zh"), false);
+});
+
+test("translateReply streams translation through injected LlmClient and aggregates usage", async () => {
+  let receivedSystem = "";
+  let receivedUser = "";
+  const llm: LlmClient = {
+    model: "fake-translator",
+    async stream(request) {
+      receivedSystem = request.system;
+      receivedUser = request.messages[0]?.content ?? "";
+      return (async function* (): AsyncGenerator<StreamEvent> {
+        yield { type: "text", text: "您好，" };
+        yield { type: "text", text: "我们营业时间是 9:00。" };
+        yield { type: "usage", prompt: 20, completion: 12 };
+      })();
+    },
+    async json() {
+      throw new Error("unexpected json call");
+    },
+  };
+
+  const result = await translateReply(llm, "Hello, we open at 9:00.", "zh", new AbortController().signal);
+  assert.match(receivedSystem, /Simplified Chinese/);
+  assert.equal(receivedUser, "Hello, we open at 9:00.");
+  assert.equal(result.text, "您好，我们营业时间是 9:00。");
+  assert.deepEqual(result.usage, { prompt: 20, completion: 12 });
+});
+
+test("createCooldownAlert deduplicates in-memory within cooldown and recovers after errors", async () => {
+  let clock = 1_000_000;
+  const sent: string[] = [];
+  let shouldFail = false;
+  const errors: unknown[] = [];
+
+  const alert = createCooldownAlert({
+    prefix: "test:alert:",
+    cooldownSeconds: 60,
+    now: () => clock,
+    onError: (err) => errors.push(err),
+    send: async (text) => {
+      if (shouldFail) throw new Error("network down");
+      sent.push(text);
+    },
+  });
+
+  // First send succeeds; second within cooldown is suppressed.
+  assert.equal(await alert("auth", "HTTP 401"), true);
+  assert.equal(await alert("auth", "HTTP 401 again"), false);
+  assert.deepEqual(sent, ["HTTP 401"]);
+
+  // Distinct key is independent.
+  assert.equal(await alert("quota", "HTTP 402"), true);
+  assert.equal(sent.length, 2);
+
+  // After cooldown expires, alert can fire again.
+  clock += 61_000;
+  shouldFail = true;
+  assert.equal(await alert("auth", "HTTP 401 failed"), false);
+  assert.equal(errors.length, 1);
+
+  // Failed send must not suppress the next attempt.
+  shouldFail = false;
+  assert.equal(await alert("auth", "HTTP 401 retry"), true);
+  assert.equal(sent.at(-1), "HTTP 401 retry");
+});
+
+test("createCooldownAlert coordinates via Redis when ready and falls back on Redis error", async () => {
+  const store = new Map<string, string>();
+  let failRedis = false;
+  const redis: ChatRedis = {
+    get isReady() {
+      return !failRedis;
+    },
+    withCommandOptions() {
+      return {
+        async eval(script, { keys, arguments: args }) {
+          const key = keys[0];
+          if (script.includes("'NX'")) {
+            if (store.has(key)) return 0;
+            store.set(key, "sending");
+            return 1;
+          }
+          if (script.includes("'sent'")) {
+            store.set(key, `sent:${args[0]}`);
+            return 1;
+          }
+          if (script.includes("DEL")) {
+            if (store.get(key) === "sending") {
+              store.delete(key);
+              return 1;
+            }
+            return 0;
+          }
+          return 0;
+        },
+      };
+    },
+  };
+
+  const sent: string[] = [];
+  let failSend = true;
+  const alert = createCooldownAlert({
+    redis,
+    prefix: "site:alert:",
+    cooldownSeconds: 300,
+    onError: () => {},
+    send: async (text) => {
+      if (failSend) throw new Error("send failed");
+      sent.push(text);
+    },
+  });
+
+  // Failed send releases the Redis NX lock so next attempt can run.
+  assert.equal(await alert("llm", "err 1"), false);
+  assert.equal(store.has("site:alert:llm"), false);
+
+  failSend = false;
+  assert.equal(await alert("llm", "err 2"), true);
+  assert.equal(store.get("site:alert:llm"), "sent:300");
+  assert.equal(await alert("llm", "err 3"), false);
+  assert.deepEqual(sent, ["err 2"]);
+
+  // When Redis goes offline, memory fallback still deduplicates new keys.
+  failRedis = true;
+  assert.equal(await alert("offline-key", "fallback 1"), true);
+  assert.equal(await alert("offline-key", "fallback 2"), false);
+  assert.deepEqual(sent, ["err 2", "fallback 1"]);
+});
+
+test("createDefaultHandoffPlugin provides en and zh presets with granular overrides", async () => {
+  const en = createDefaultHandoffPlugin({
+    staff: {
+      replyHint: "Custom reply hint",
+      presence: { back: "Visitor returned." },
+    },
+  });
+  assert.equal(en.staff.replyHint, "Custom reply hint");
+  assert.equal(en.staff.presence.back, "Visitor returned.");
+  assert.match(en.staff.presence.left, /left the page/i);
+  assert.equal(en.staff.historyLine("user", "Hi"), "Customer: Hi");
+  assert.equal(await en.handoffLabel([], undefined, "Billing"), "Billing");
+
+  const zh = createDefaultHandoffPlugin({
+    locale: "zh",
+    staff: { languageName: { ja: "日文" } },
+  });
+  assert.equal(zh.staff.languageName.zh, "中文");
+  assert.equal(zh.staff.languageName.ja, "日文");
+  assert.equal(zh.staff.historyLine("agent", "您好"), "客服：您好");
+  assert.match(zh.staff.presence.idle(15), /15 分钟/);
+});
+
+test("createBasicTurnPlugin runs a full turn with only a system prompt and supports overrides", async () => {
+  const turnPlugin = createBasicTurnPlugin({
+    system: "You are Acme's support assistant.",
+    locales: ["en", "zh"],
+  });
+
+  const notices = turnPlugin.limitNotice("zh", { window: "minute", retryAfter: 30 }, await turnPlugin.settings());
+  assert.equal(notices.code, "chat_rate_limit");
+  assert.match(notices.message, /频繁/);
+
+  // Run an end-to-end turn through runAiTurn with minimal in-memory DB & fake LLM.
+  let nextMsgId = 10;
+  const savedMessages: { id: number; role: string; content: string; status: string | null }[] = [];
+  const db: ChatDb = {
+    async query(sql, values = []) {
+      if (sql.includes("FROM chat_messages WHERE session_id = $1 ORDER BY id DESC LIMIT 1")) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (sql.includes("INSERT INTO chat_messages") && sql.includes("FOR UPDATE")) {
+        const id = ++nextMsgId;
+        savedMessages.push({
+          id,
+          role: "assistant",
+          content: String(values[1]),
+          status: String(values[2]),
+        });
+        return { rows: [{ id: String(id) } as never], rowCount: 1 };
+      }
+      if (sql.includes("INSERT INTO chat_messages")) {
+        const id = ++nextMsgId;
+        savedMessages.push({
+          id,
+          role: String(values[1]),
+          content: String(values[2]),
+          status: (values[3] as string | null) ?? null,
+        });
+        return { rows: [{ id: String(id) } as never], rowCount: 1 };
+      }
+      if (sql.includes("mode <> 'ai'")) {
+        return { rows: [{ mode: "ai", advanced: false } as never], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+  };
+
+  let capturedSystem = "";
+  let capturedTools: string[] = [];
+  const llm: LlmClient = {
+    model: "fake-model",
+    async stream(request) {
+      capturedSystem = request.system;
+      capturedTools = (request.tools ?? []).map((t) => t.name);
+      return (async function* (): AsyncGenerator<StreamEvent> {
+        yield { type: "text", text: "Acme is open 9am-5pm." };
+        yield { type: "usage", prompt: 15, completion: 8 };
+      })();
+    },
+    async json() {
+      return { content: "{}", promptTokens: 0, completionTokens: 0 };
+    },
+  };
+
+  const channel: HandoffChannel = {
+    maxTitleLength: 128,
+    openThread: async () => "thread-1",
+    renameThread: async () => {},
+    post: async () => {},
+    postLocation: async () => {},
+  };
+
+  useFixture({
+    db,
+    redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
+    llm,
+    turn: turnPlugin,
+    handoff: createDefaultHandoffPlugin(),
+    channel,
+  });
+
+  const result = await runAiTurn({
+    session: {
+      id: "00000000-0000-4000-8000-000000000001",
+      channel: "web",
+      locale: "en",
+      mode: "ai",
+      handoff_thread: null,
+      shared_location: null,
+      draft_version: null,
+    },
+    siteLocale: "en",
+    language: "en",
+    messages: [{ role: "user", content: "What are your hours?" }],
+    lastContent: "What are your hours?",
+    stored: "What are your hours?",
+    settings: await turnPlugin.settings(),
+    signal: new AbortController().signal,
+    log: { error: () => {}, warn: () => {} },
+  });
+
+  assert.deepEqual(result, { kind: "reply", text: "Acme is open 9am-5pm." });
+  assert.equal(capturedSystem, "You are Acme's support assistant.");
+  assert.deepEqual(capturedTools, ["transfer_to_human"]);
+  assert.equal(savedMessages.length, 2);
+  assert.equal(savedMessages[0].role, "user");
+  assert.equal(savedMessages[1].content, "Acme is open 9am-5pm.");
+
+  // Verify announced-handoff detection & custom overrides.
+  const custom = createBasicTurnPlugin({
+    system: () => "Dynamic system",
+    handoffTool: false,
+    text: { connecting: { en: "Transferring now." } },
+  });
+  const req = await custom.modelRequest({} as TurnInput, null);
+  assert.equal(req.system, "Dynamic system");
+  assert.equal(req.tools, undefined);
+  assert.equal(req.handoffTool, undefined);
+
+  const finalized = await custom.finalize(
+    { language: "en" } as TurnInput,
+    null,
+    { text: "Connecting you to a colleague now.", handoff: false, calls: [] },
+    1,
+  );
+  assert.equal(finalized.handoff, true);
+  assert.equal(finalized.text, "Connecting you to a colleague now.");
+});
