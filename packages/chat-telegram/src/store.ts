@@ -336,11 +336,27 @@ export function createTelegramStore(db: Pick<ChatDb, "query">, hooks: { bumpSess
     return rows.map((r) => Number(r.telegram_update_id));
   }
 
-  async function finishInbound(updateId: number) {
+  async function finishInbound(updateId: number, attempts?: number) {
+    if (attempts !== undefined) {
+      await db.query(
+        "UPDATE chat_telegram_inbound SET status = 'done', locked_until = NULL, last_error = NULL WHERE telegram_update_id = $1 AND status = 'pending' AND attempts = $2",
+        [updateId, attempts],
+      );
+      return;
+    }
     await db.query("UPDATE chat_telegram_inbound SET status = 'done', locked_until = NULL, last_error = NULL WHERE telegram_update_id = $1", [updateId]);
   }
 
-  async function retryInbound(updateId: number, delaySeconds: number, error: string) {
+  async function retryInbound(updateId: number, delaySeconds: number, error: string, attempts?: number) {
+    if (attempts !== undefined) {
+      await db.query(
+        `UPDATE chat_telegram_inbound
+         SET next_attempt_at = now() + make_interval(secs => $2), locked_until = NULL, last_error = $3
+         WHERE telegram_update_id = $1 AND status = 'pending' AND attempts = $4`,
+        [updateId, delaySeconds, error, attempts],
+      );
+      return;
+    }
     await db.query(
       `UPDATE chat_telegram_inbound
        SET next_attempt_at = now() + make_interval(secs => $2), locked_until = NULL, last_error = $3
@@ -349,11 +365,16 @@ export function createTelegramStore(db: Pick<ChatDb, "query">, hooks: { bumpSess
     );
   }
 
-  async function failInbound(updateId: number, error: string) {
-    const { rowCount } = await db.query(
-      "UPDATE chat_telegram_inbound SET status = 'failed', locked_until = NULL, last_error = $2 WHERE telegram_update_id = $1 AND status = 'pending'",
-      [updateId, error],
-    );
+  async function failInbound(updateId: number, error: string, attempts?: number) {
+    const { rowCount } = attempts !== undefined
+      ? await db.query(
+        "UPDATE chat_telegram_inbound SET status = 'failed', locked_until = NULL, last_error = $2 WHERE telegram_update_id = $1 AND status = 'pending' AND attempts = $3",
+        [updateId, error, attempts],
+      )
+      : await db.query(
+        "UPDATE chat_telegram_inbound SET status = 'failed', locked_until = NULL, last_error = $2 WHERE telegram_update_id = $1 AND status = 'pending'",
+        [updateId, error],
+      );
     return rowCount === 1;
   }
 

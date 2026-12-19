@@ -83,12 +83,12 @@ export const chat = createChat({
   ],
 });
 export const ctx = chatContext(chat);
-ctx.outbox.start();
 
 // Sends the staff replies waiting in the outbox now (rows whose retry is not due yet stay).
 export async function deliverNow() {
-  ctx.outbox.kick();
+  ctx.outbox.start();
   await ctx.outbox.drained();
+  await ctx.outbox.stop();
 }
 
 // Makes every pending outbox row due and sends it.

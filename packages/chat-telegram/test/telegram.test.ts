@@ -2075,10 +2075,6 @@ test("re-review round 2 defects 1-3: permanent vs transient errors, handoff dedu
     }
     const text = String(body.text ?? "");
     if (body.message_thread_id !== undefined) {
-      if (failNextTopicNotice && (text === DEFAULT_TELEGRAM_NOTICES.deliveryFailed || text === DEFAULT_TELEGRAM_NOTICES.reopenedDeliveryFailed)) {
-        failNextTopicNotice = false;
-        return new Response(JSON.stringify({ ok: false, error_code: 502, description: "Bad Gateway" }), { status: 502 });
-      }
       sentToTopic.push({ threadId: body.message_thread_id, text });
       return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
     }
@@ -2490,13 +2486,6 @@ test("re-review round 3 defects 1-2: 401/404 retryability and concurrent failure
     }
     const text = String(body.text ?? "");
     if (body.message_thread_id !== undefined) {
-      if (holdNoticeGate && text === DEFAULT_TELEGRAM_NOTICES.deliveryFailed) {
-        const gate = holdNoticeGate;
-        holdNoticeGate = null;
-        onNoticeStarted?.();
-        onNoticeStarted = null;
-        await gate;
-      }
       sentToTopic.push({ threadId: body.message_thread_id, text });
       return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
     }

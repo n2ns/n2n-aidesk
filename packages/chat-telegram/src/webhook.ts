@@ -1,7 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import type { Chat } from "@n2ns/chat-core";
-import { chatContext } from "@n2ns/chat-core/internal";
+import { chatContext, outsideSessionLock, presenceOf } from "@n2ns/chat-core/internal";
 import type { Place } from "@n2ns/chat-core/store";
 import { isPermanentTelegramError, type SendPartsOptions, type TelegramBot } from "./bot.js";
 import { TELEGRAM_AGENT } from "./channel.js";
@@ -29,6 +29,15 @@ type TelegramMessage = {
 const MAX_HISTORY = 19;
 const GROUP_ANONYMOUS_BOT_ID = 1087968824;
 const MAX_CHARS = 1000;
+const NO_HUMAN_TEXT: Record<string, string> = {
+  en: "Human support is not available in this chat.",
+  zh: "当前暂未开启人工客服。",
+};
+
+// True when text contains Latin letters and no letters from any other script (for example a Latin place name).
+function isLatinOnly(text: string): boolean {
+  return /\p{Script=Latin}/u.test(text) && !/(?!\p{Script=Latin})\p{L}/u.test(text);
+}
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -217,6 +226,9 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
       const msgNotices = supportNotices();
       if (text && /^\/close(@\w+)?$/.test(text)) {
         if (await ctx.queue.runSerially(session.id, () => closeFromTelegram(session, updateId))) {
+          outsideSessionLock(() => {
+            void presenceOf(ctx, session.channel)?.handedBack(session.id).catch((err) => log.error(err));
+          });
           publish(session.id, { type: "mode", mode: "ai" });
           notices.push(() => sendToTopic(threadId, msgNotices.closed));
         }
@@ -251,10 +263,10 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
   async function handlePrivateCustomer(msg: TelegramMessage, updateId: number, log: ChatLogger) {
     const known = await getSessionByTelegramChat(msg.chat.id);
     if (!known) return handlePrivateCustomerSerialized(msg, updateId, log);
-    return ctx.queue.runSerially(known.id, () => handlePrivateCustomerSerialized(msg, updateId, log));
+    return ctx.queue.runSerially(known.id, (lockSignal) => handlePrivateCustomerSerialized(msg, updateId, log, lockSignal));
   }
 
-  async function handlePrivateCustomerSerialized(msg: TelegramMessage, updateId: number, log: ChatLogger) {
+  async function handlePrivateCustomerSerialized(msg: TelegramMessage, updateId: number, log: ChatLogger, lockSignal?: AbortSignal) {
     const chatId = msg.chat.id;
     const previous = privatePending.get(chatId);
     const turn = Promise.withResolvers<void>();
@@ -302,8 +314,8 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
       const fallbackLocale = existing?.locale ?? localeFromCode(msg.from?.language_code);
       const languageSample = startMatch ? undefined : humanMatch ? humanNote : rawText;
       let language = languageSample ? turnPlugin.languageOf(languageSample, fallbackLocale) : fallbackLocale;
-      // Keep the session's language when the customer answers a place prompt with a name in another script or language.
-      if (existing && languageSample && !humanMatch && language !== fallbackLocale) {
+      // Keep the session's language when the customer answers a place prompt with a Latin-only place name (e.g. "Rue de Rivoli").
+      if (existing && languageSample && !humanMatch && language !== fallbackLocale && isLatinOnly(languageSample)) {
         const prev = await lastCompletedReply(existing.id);
         if (turnPlugin.askedForPlace(prev)) {
           language = fallbackLocale;
@@ -381,13 +393,17 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
       };
 
       const runHandoffCommand = async () => {
+        if (!ctx.agent) {
+          await sendReplyAndComplete(NO_HUMAN_TEXT[language] ?? botTexts.unavailable[language]);
+          return;
+        }
         if (humanNote && userMessageId === null) {
           userMessageId = await addCustomerTelegramUserMessage(session.id, updateId, humanNote.slice(0, MAX_CHARS));
         }
         let transitioned = false;
         let handoffFailed = false;
         try {
-          transitioned = await handoff(session.id, undefined, undefined, undefined, ctx.handoff.staff.source.customerRequest);
+          transitioned = await handoff(session.id, undefined, undefined, undefined, ctx.handoff?.staff.source.customerRequest);
         } catch (err) {
           log.error(err);
           handoffFailed = true;
@@ -447,6 +463,10 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
         turnPlugin.limitNotice(language, rejection, limits).message;
 
       if (humanMatch) {
+        if (!ctx.agent) {
+          await sendReplyAndComplete(NO_HUMAN_TEXT[language] ?? botTexts.unavailable[language]);
+          return;
+        }
         if (session.mode === "human") {
           if (humanNote) {
             const limited = await ctx.rateLimit.admit(
@@ -495,7 +515,10 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
           ip: `tg:${chatId}`, session: session.id, action: "message",
           // the same rule as the web channel: the plugin decides whether a turn counts against the daily limits
           countDaily: session.mode !== "human" && (turnPlugin.countsTowardDailyLimit?.({
-            content: place ? botTexts.myLocation[language] : rawText!.slice(0, MAX_CHARS), place, language,
+            channel: "telegram",
+            content: place ? botTexts.myLocation[language] : rawText!.slice(0, MAX_CHARS),
+            place,
+            language,
           }) ?? true),
         },
         limits,
@@ -538,7 +561,7 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
         stored,
         place,
         settings: limits,
-        signal: AbortSignal.timeout(45_000),
+        signal: lockSignal ? AbortSignal.any([AbortSignal.timeout(45_000), lockSignal]) : AbortSignal.timeout(45_000),
         log,
       });
       if (result.kind === "forwarded") {
@@ -618,18 +641,18 @@ export function webhookFor(chat: object, telegramSettings: TelegramChatSettings)
     const parsed = parseWebhookUpdate(claimed.payload);
     try {
       if (parsed.kind === "message") await dispatch(parsed, log);
-      await telegramStore.finishInbound(updateId);
+      await telegramStore.finishInbound(updateId, claimed.attempts);
     } catch (err) {
       log.error(err);
       const error = String((err as Error)?.message ?? err).slice(0, 200);
       if (claimed.age_ms >= GIVE_UP_MS) {
-        if (await telegramStore.failInbound(updateId, error)) {
+        if (await telegramStore.failInbound(updateId, error, claimed.attempts)) {
           ctx.emit({ type: "inbound_failed", channel: "telegram", updateId: String(updateId), error });
         }
         return;
       }
       const delay = Math.min(BASE_DELAY_MS * 2 ** Math.max(0, claimed.attempts - 1), MAX_DELAY_MS);
-      await telegramStore.retryInbound(updateId, delay / 1000, error);
+      await telegramStore.retryInbound(updateId, delay / 1000, error, claimed.attempts);
     }
   }
 
