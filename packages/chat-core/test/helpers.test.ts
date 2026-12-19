@@ -14,9 +14,8 @@ import {
   TRANSFER_TO_HUMAN_TOOL,
   translateReply,
 } from "../dist/helpers/index.js";
-import { runAiTurn } from "../dist/turn.js";
 import type { ChatDb, ChatRedis, HandoffChannel, LlmClient, StreamEvent, TurnInput } from "../dist/types.js";
-import { useFixture } from "./runtime-fixture.ts";
+import { runAiTurn, useFixture } from "./runtime-fixture.ts";
 
 test("TRANSFER_TO_HUMAN_TOOL defines a parameterless function tool", () => {
   assert.equal(TRANSFER_TO_HUMAN_TOOL.name, "transfer_to_human");

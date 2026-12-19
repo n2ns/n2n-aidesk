@@ -22,38 +22,52 @@ SQL files live in [`migrations/`](./migrations): [`migrations/0001_core.sql`](./
 ## Integration
 
 1. **Initialize the database**: apply `migrations/0001_core.sql` (and any subsequent numbered migrations).
-2. **Register the runtime**: call `setChatRuntime()` from `@n2ns/chat-core/runtime` once at startup with all 6 required components (see [`examples/minimal.ts`](./examples/minimal.ts) in the source repository for a complete, typechecked starter; note `examples/` is kept in the repository only and is not included in the npm tarball):
-   - `db` (`ChatDb`): PostgreSQL pool or client exposing `query(text, values)`.
-   - `redis` (`ChatRedis`): Redis client exposing `isReady` and `withCommandOptions(...).eval(...)`, used by `@n2ns/chat-core/rate-limit`. When Redis is unavailable or returns an error, `admitChatRequest()` falls back to a per-process in-memory counter enforcing the same minute and daily limits.
-   - `llm` (`LlmClient`): Model client created via `createOpenAiClient()` from `@n2ns/chat-core/llm` or a custom implementation.
-   - `turn` (`TurnPlugin`): Site locale detection, rate-limit and contact rules, turn lifecycle hooks (`beforeModel`, `keepsPendingAction`, `modelRequest`, `selectCalls`, `finalize`, `failureNote`), and customer-facing notices.
+2. **Create the chat**: call `createChat()` from `@n2ns/chat-core` once per site (see [`examples/minimal.ts`](./examples/minimal.ts) in the source repository for a complete, typechecked starter; `examples/` is not included in the npm tarball). There is no global runtime: everything belongs to the returned `Chat`, so one process can run several chats.
+   - `db` (`ChatDb`): a `pg.Pool` (`query(text, values)` and `connect()`).
+   - `redis` (`ChatRedis`, optional): Redis client exposing `isReady` and `withCommandOptions(...).eval(...)`. Without it, or while it is unavailable or errors, rate limits count in this process with the same minute and daily limits.
+   - `llm` (`LlmClient`): Model client created via `createOpenAiClient()` from `@n2ns/chat-core` or a custom implementation.
+   - `turn` (`TurnPlugin`): Site locale detection, rate-limit and contact rules, turn lifecycle hooks (`beforeModel`, `keepsPendingAction`, `modelRequest`, `selectCalls`, `finalize`, `failureNote`), and customer-facing notices. Every hook receives `turn.store`, the chat's storage functions (`addMessage`, `invalidateDraft`, `getSession`, ...); a hook that answers a turn itself stores messages through it.
      - `limitNotice(locale, rejection, settings)` must return a `LimitNotice` (`{ code: string; message: string }`). Use `code: "chat_rate_limit"` so `@n2ns/chat-widget` displays `message` directly on HTTP 429 responses.
      - `historyContent?(content, role)` (optional): Restores a stored message's text for model context and business logic (for example, stripping metadata appended by `formatStored`). Applies only to history loaded from the database, never to the current turn's message. Without it, content is used as stored.
      - `FinalReply.connecting` (optional): A site-specific text to tell the customer when the handoff this reply asks for starts, instead of `text.connecting`. It applies when a web customer is first asked for contact details: the text is kept with the pending handoff and sent once the customer answers. Without it, `text.connecting` in the pending handoff's locale is used.
-   - `handoff` (`HandoffPlugin`): Handoff topic label resolver and staff-facing copy (including `staff.historyLine(role, content)` to format each transcript line and presence notices).
-   - `channel` (`HandoffChannel`): Handoff channel implementation (`openThread`, `renameThread`, `post`, `postLocation`), such as `telegramChannel` from `@n2ns/chat-telegram/channel`. A method that fails because the channel answered that nothing was posted (for example an API error response that rejected the request) throws an error with `notDelivered: true`; any other error, including one after part of the content was posted, counts as an unknown outcome. `isNotDelivered(err)` from `@n2ns/chat-core/handoff` reads the flag.
-3. **Configure Fastify prerequisites**:
+   - `handoff` (`HandoffPlugin`, required with `agent`): Handoff topic label resolver (`handoffLabel(history, note, label, { sessionId, store })`) and staff-facing copy (including `staff.historyLine(role, content)` to format each transcript line and presence notices).
+   - `agent` (optional): a factory `(chat) => AgentChannel` for the staff desk (`openThread`, `renameThread`, `post`, `postLocation`, optional `routes` and `purge`), such as `telegramChannel({ bot })` from `@n2ns/chat-telegram/channel`. A method that fails because the channel answered that nothing was posted (for example an API error response that rejected the request) throws an error with `notDelivered: true`; any other error, including one after part of the content was posted, counts as an unknown outcome. `isNotDelivered(err)` from `@n2ns/chat-core` reads the flag.
+   - `web` (optional): options of the web routes, `{ maxStreamsPerSession }` (default 3).
+   - `retentionDays` (optional, default 365): the purge horizon.
+   - `logger` (optional, default `console`): `{ error, warn }`.
+   - `onEvent` (optional): receives events after the change they report is committed (see Events).
+3. **Configure Fastify**:
    - Register `@fastify/cors` so cross-origin browsers can call the chat routes and SSE streams inherit CORS headers.
    - Register `@fastify/rate-limit` so the per-route rate limit on `GET /chat/:sessionId/messages` (`30/min`) is enforced.
    - Set `trustProxy` on Fastify when running behind a reverse proxy so `request.ip` reflects the real visitor IP for rate limiting and `chat_sessions.ip`.
-   - Register `chatRoutes` from `@n2ns/chat-core/routes` (optional `{ maxStreamsPerSession }`, default 3).
-4. **Start background jobs**:
-   - Call `startPresence(logger)` from `@n2ns/chat-core/presence` to sweep idle human sessions back to AI and watch open web sessions. Offline notices update `chat_sessions.away_notice` only after the channel post succeeds so failed posts retry on the next sweep without duplicating delivered notices.
-   - Call `purgeChat()` from `@n2ns/chat-core/store` on startup and on a daily schedule. `purgeChat()` retains data for **365 days**: it clears `shared_location` older than 365 days, deletes `chat_messages` older than 365 days, and deletes empty `chat_sessions` inactive for 365 days.
+   - `await app.register(chat.fastify)`: registers the web routes (protocol: [`docs/protocol.md`](https://github.com/n2ns/n2n-chat/blob/main/docs/protocol.md)) and the agent channel's routes, starts the chat on Fastify `onReady` and stops it on `onClose`. Without Fastify, call `await chat.start()` and `await chat.stop()` yourself.
+4. **Background jobs** (run by `chat.start()`):
+   - The presence sweep (when an agent channel is set) hands idle human sessions back to AI and watches open web sessions. Offline notices update `chat_sessions.away_notice` only after the channel post succeeds so failed posts retry on the next sweep without duplicating delivered notices.
+   - The purge runs at start and then daily: it clears `shared_location` older than `retentionDays`, deletes older `chat_messages`, deletes empty `chat_sessions` inactive for that long, and runs the agent channel's `purge` (for example the Telegram update records).
+
+## Events
+
+`onEvent(event)` is called after the change is committed; a throwing or rejecting handler is logged and never affects the conversation:
+
+- `session_created` (`sessionId`, `channel`, `locale`)
+- `turn_completed` (`sessionId`, `channel`, `status`: `reply` / `forwarded` / `error`, `model`, `promptTokens`, `completionTokens`, `latencyMs`)
+- `handoff_started` (`sessionId`, `channel`, `thread`, `source`), `handoff_closed` (`sessionId`), `handback_idle` (`sessionId`, `idleMinutes`)
+- `agent_reply_delivered` (`sessionId`, `channel`, `messageId`), `delivery_failed` (`sessionId`, `channel`, `messageId`, `error`)
+- `rate_limited` (`sessionId`, `channel`, `window`), `llm_error` (`sessionId`, `status` when the provider answered with an HTTP error)
 
 ## Runtime Behavior and Limits
 
-- **Single process only**: per-session serialization (`queue.ts`), SSE pub/sub (`events.ts`), active SSE stream tracking (`routes.ts`), and presence timers (`presence.ts`) live in memory. Run a single API process per site. Calling `setChatRuntime` again with the same object is safe. Passing a different object throws.
+- **Single process only**: per-session serialization, live SSE events, active SSE stream tracking and presence timers live in the memory of the `Chat`. Run a single API process per site.
 - **Message IDs**: PostgreSQL stores bigint IDs. The JavaScript API returns numbers, so IDs must remain within the safe integer range.
 - **Human-mode web delivery**: `POST /chat` stores the message before forwarding it. Clients can supply a top-level `clientMessageId` (1-128 characters). Use a distinct ID per message within the session and reuse it only on retries. A confirmed retry returns HTTP 200 with the current session mode. This also covers messages that start a handoff. When forwarding fails, the outcome decides what a retry with the same ID does:
-  - **Not delivered**: the channel threw an error with `notDelivered: true` (see `HandoffChannel` below). `POST /chat` returns HTTP 502, and a retry forwards the stored message again without storing a second row (or only confirms it when a later handoff summary already showed it to staff). If the session has left human mode by the retry, the stored message keeps no ID and the retry is handled as a new message.
+  - **Not delivered**: the channel threw an error with `notDelivered: true` (see `agent` above). `POST /chat` returns HTTP 502, and a retry forwards the stored message again without storing a second row (or only confirms it when a later handoff summary already showed it to staff). If the session has left human mode by the retry, the stored message keeps no ID and the retry is handled as a new message.
   - **Unknown**: any other error (timeout, network failure, a partly posted message, or an unconfirmed delivery). `POST /chat` returns HTTP 502 with `{ "error": "...", "code": "chat_delivery_unknown" }`, and every retry with that ID gets the same answer without forwarding. Send the retry under a new `clientMessageId` (`@n2ns/chat-widget` does); staff may then receive the message twice. A crash after storage also leaves the outcome unknown even if staff received it.
   - A failed insert before forwarding returns HTTP 502 without a code; nothing was stored. Without an ID, retries are separate messages. This key does not deduplicate AI turns.
 - **Daily limits**: AI-mode web messages including location shares count against the IP and session daily limits. Human-mode messages and replies to active handoff contact prompts only consume the minute allowance. A plugin can keep other web turns out of the daily limits with the optional `TurnPlugin.countsTowardDailyLimit({ content, place, language })`: it is called for each turn that would count, `place` is set for a location share, and returning `false` leaves only the minute allowance (for example, `(input) => !input.place` to stop counting location shares). Without the hook every such turn counts.
-- **SSE limits**: Each session can open three event streams by default; set another limit with `app.register(chatRoutes, { maxStreamsPerSession })`. Additional connections receive HTTP 429. Catch-up reads up to 100 agent messages per page, resuming after the last ID. A stream closes if a write fails to drain within one second, a live write arrives during backpressure, or more than 100 live events queue during catch-up. Reconnect with `Last-Event-ID` or `?after=` to resume.
+- **SSE limits**: Each session can open three event streams by default; set another limit with `createChat({ web: { maxStreamsPerSession } })`. Additional connections receive HTTP 429. Catch-up reads up to 100 agent messages per page, resuming after the last ID. A stream closes if a write fails to drain within one second, a live write arrives during backpressure, or more than 100 live events queue during catch-up. Reconnect with `Last-Event-ID` or `?after=` to resume.
 - **Tool streaming**: Tool names and arguments are assembled by index. At any finish reason (`tool_calls` or `stop`), or at `[DONE]` when the server sent no finish reason, a matching handoff emits one handoff event before the other calls.
 - **Per-session ordering and mid-turn takeover**:
-  - `POST /chat` and `POST /chat/handoff` serialize per `sessionId` via `runSerially(sessionId, fn)` from `@n2ns/chat-core/queue`. Adapters handling the same session should also use `runSerially`. **Call `runSerially` only at outer entry points** (HTTP routes or adapter handlers); never nest `runSerially` for the same `sessionId`, as a nested call waits forever.
+  - `POST /chat` and `POST /chat/handoff` serialize per `sessionId` within the `Chat`. Channel adapters handling the same session use the same queue.
   - Before invoking `plugin.finalize()` and atomically inside the conditional assistant `INSERT` (`addAssistantMessageIfAi`, locking the `chat_sessions` row with `SELECT id FROM chat_sessions WHERE id = $1 AND mode = 'ai' AND last_message_id = $userMessageId FOR UPDATE` so PostgreSQL `READ COMMITTED` re-evaluates both `mode = 'ai'` and `last_message_id` after any concurrent writer commits), `runAiTurn` checks whether the session has been externally taken over or received a newer message. Every path that inserts into `chat_messages` updates `chat_sessions.last_message_id` in the same statement. If a session cycles `ai -> human -> ai` in the database with no new messages and no in-process epoch change, returning the AI reply is accepted behavior. Short-circuit `beforeModel` replies and `keepOnAbort` replies perform the same mode check before returning (for `beforeModel`, messages already written by the plugin are kept and no `aborted` placeholder row is written; only the AI reply is withheld, and returning `{ result, userMessageId }` lets external takeover skip duplicate forwarding when `handoff()` already included `userMessageId` in its summary).
   - When an AI turn is superseded by an external takeover (or aborted mid-stream), an assistant row with `status: "aborted"` and `content: "(no text)"` is stored (excluded from `listRecentMessages` and `listPublicMessages`), and the AI reply is not returned to the customer:
     - If the session is currently in `human` mode and has a `handoff_thread`, the current turn's customer message (including location if present) is forwarded via `forwardToAgent` unless an external `handoff()` already included this turn's user message in its posted summary; `POST /chat` then responds with `200 {"mode":"human"}`. If `handoff_thread` is missing or forwarding fails, `POST /chat` logs the error and returns HTTP `502`.
@@ -77,23 +91,17 @@ SQL files live in [`migrations/`](./migrations): [`migrations/0001_core.sql`](./
   - Built-in `normalizeGenericPhone` folds full-width digits and punctuation (`+`, `(`, `)`, `-`, `.`), accepts E.164 international numbers (`+` followed by 8-15 digits) and plain 8-15 digit numbers, and rejects single-dot decimals (such as GPS coordinates) and `NNNN-NNNN` / `NNNN NNNN` room ranges.
   - National formats without a country code (for example leading-zero local numbers) or non-ASCII numeral scripts require supplying `TurnPlugin.contact` (`normalizePhone`, `foldLocalDigits`, `isPhoneStartToken`).
 
-## Building a Custom `HandoffChannel`
+## Building a Custom `AgentChannel`
 
-In addition to implementing the `HandoffChannel` interface (`openThread`, `renameThread`, `post`, `postLocation`), a custom support-channel adapter should call these exports when staff act:
+Implement `openThread`, `renameThread`, `post` and `postLocation` (and optionally `routes` for the channel's webhook and `purge` for its own records), and pass a factory `(chat) => channel` as `createChat({ agent })`. The channel's inbound staff actions (a reply, ending human support) go through the chat's handoff functions, which `@n2ns/chat-telegram` reaches through `@n2ns/chat-core/internal`; they persist the `agent` message (or the switch back to AI) atomically, publish the SSE `mode`/`message` events and update web presence.
 
-- **Serialize per session**: wrap session mutations with `runSerially(sessionId, fn)` from `@n2ns/chat-core/queue` at the adapter entry point only (never nest `runSerially` for the same `sessionId`, as nested calls wait forever).
-- **When staff send a reply**: call `recordAgentReply(sessionId, content)` from `@n2ns/chat-core/handoff`. Requires the session to already have a `handoff_thread` (throws if missing). Atomically persists the `agent` message, reopens the session from `ai` to `human` if needed, bumps the session epoch, publishes SSE `mode`/`message` events, and updates web presence notices (`watch` / `agentReplied`).
-- **When staff end human support**: call `closeHumanMode(sessionId)` from `@n2ns/chat-core/handoff`. Requires the session to already have a `handoff_thread` (throws if missing). Atomically switches `human -> ai`, bumps the session epoch, and publishes `{ type: "mode", mode: "ai" }` to open SSE streams.
+## Shutdown
 
-## Graceful Shutdown Order
-
-Open SSE connections keep HTTP sockets active and will cause `app.close()` to wait until they end. Shut down in this exact order:
+`chat.stop()` (called on Fastify `onClose` when registered through `chat.fastify`) ends all open SSE responses, stops the presence sweep and the purge timer, and waits for in-flight notices and purges. It does not close the pool or Redis, which the host owns:
 
 ```ts
-closeChatStreams();      // 1. End all open SSE responses and clear heartbeat timers
-await app.close();       // 2. Stop accepting new requests and finish closing HTTP connections
-await stopPresence();    // 3. Clear the idle sweep interval, pending away timers, and wait for in-flight notices
-await pool.end();        // 4. Close the PostgreSQL pool (and Redis client)
+await app.close();   // stops the chat through its onClose hook
+await pool.end();    // then close the PostgreSQL pool (and Redis client)
 ```
 
 ## Helpers (`@n2ns/chat-core/helpers`)
@@ -112,7 +120,9 @@ Optional pure functions and plugin factories so a host site can start with just 
 
 ## Exports
 
-- `@n2ns/chat-core/contact`, `events`, `handoff`, `helpers`, `llm`, `presence`, `queue`, `rate-limit`, `routes`, `runtime`, `store`, `turn`, `types`
+- `@n2ns/chat-core`: `createChat`, `createOpenAiClient`, `isNotDelivered` and the public types
+- `@n2ns/chat-core/contact`, `events`, `handoff`, `helpers`, `llm`, `presence`, `queue`, `rate-limit`, `routes`, `store`, `turn`, `types`
+- `@n2ns/chat-core/internal`: the internals of a `Chat`, for n2n-chat channel packages only (not a public API)
 - `@n2ns/chat-core/migrations/0001_core.sql`, `@n2ns/chat-core/migrations/0002_forward_rejected.sql`
 
 ## Testing

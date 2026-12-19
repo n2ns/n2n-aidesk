@@ -54,7 +54,7 @@ export function createOpenAiClient(options: OpenAiClientOptions): LlmClient {
         signal: AbortSignal.any([signal, AbortSignal.timeout(STREAM_TIMEOUT_MS)]),
       });
       if (!res.ok) options.onHttpError?.(res.status);
-      if (!res.ok || !res.body) throw new Error(`LLM returned HTTP ${res.status}`);
+      if (!res.ok || !res.body) throw Object.assign(new Error(`LLM returned HTTP ${res.status}`), { status: res.status });
       const events = streamEvents(res.body, request.handoffTool);
       const first = await events.next();
       if (first.done) throw new Error("LLM returned nothing");

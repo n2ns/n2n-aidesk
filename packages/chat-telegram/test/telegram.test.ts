@@ -3,25 +3,16 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import Fastify from "fastify";
 import pg from "pg";
-import { subscribe, type ChatEvent } from "@n2ns/chat-core/events";
-import { handoff } from "@n2ns/chat-core/handoff";
-import { stopPresence, streamClosed, streamOpened } from "@n2ns/chat-core/presence";
-import { sessionEpoch } from "@n2ns/chat-core/queue";
-import { setChatRuntime } from "@n2ns/chat-core/runtime";
-import type { ChatRuntime, CoreChatSettings, HandoffPlugin, LlmClient, TurnPlugin } from "@n2ns/chat-core/types";
+import type { CoreChatSettings, HandoffPlugin, LlmClient, TurnPlugin } from "@n2ns/chat-core/types";
 import { createTelegramBot, DEFAULT_TELEGRAM_TIMEOUT_MS } from "../dist/bot.js";
-import { telegramChannel } from "../dist/channel.js";
-import { DEFAULT_TELEGRAM_NOTICES, resetTelegramChat, setTelegramChat, telegramChat, type TelegramBotTexts } from "../dist/settings.js";
-import { addAgentMessage, purgeTelegramUpdates } from "../dist/store.js";
-import { resetWebhookReminders, telegramWebhook } from "../dist/webhook.js";
-
-const runtimeFixture = {} as ChatRuntime;
-function useChatRuntime(runtime: ChatRuntime) {
-  for (const key of Object.keys(runtimeFixture) as Array<keyof ChatRuntime>) {
-    delete runtimeFixture[key];
-  }
-  setChatRuntime(Object.assign(runtimeFixture, runtime));
-}
+import { DEFAULT_TELEGRAM_NOTICES, type TelegramBotTexts } from "../dist/settings.js";
+import { telegramWebhook as createTelegramWebhook } from "../dist/webhook.js";
+import {
+  addAgentMessage, chat, handoff, purgeTelegramUpdates, resetTelegramChat, resetWebhookReminders, sessionEpoch, setTelegramChat,
+  stopPresence, streamClosed, streamOpened, subscribe, telegramChannel, telegramChat, telegramWebhook, useChatRuntime,
+} from "./fixture.ts";
+type ChatRuntime = Parameters<typeof useChatRuntime>[0];
+type ChatEvent = { type: string; [key: string]: unknown };
 
 const BASE_BOT_TEXTS: TelegramBotTexts = {
   welcome: { en: "Welcome!", fr: "Welcome (fr)!" },
@@ -212,15 +203,13 @@ test("setTelegramChat validates bot methods, webhookSecret, supportChatId, and b
   );
   assert.equal(telegramChat().webhookSecret, "secret-check");
 
-  const app = Fastify();
-  await app.register(telegramWebhook);
+  // The webhook checks the bot texts against the chat's locales when it is created.
   useChatRuntime({
     turn: { locales: ["en", "fr", "de"] },
   } as unknown as ChatRuntime);
   try {
-    await assert.rejects(() => app.ready(), /locale "de"/);
+    assert.throws(() => createTelegramWebhook(chat, validConfig), /locale "de"/);
   } finally {
-    await app.close();
     resetTelegramChat();
     useChatRuntime({ turn: { locales: ["en", "fr"] } } as unknown as ChatRuntime);
   }

@@ -1,18 +1,24 @@
-// Live events for open chat windows, per session. Kept in memory: the API runs as a single process.
-export type ChatEvent = { type: "mode"; mode: "ai" | "human" } | { type: "message"; id: number; content: string };
+// Live updates for open chat windows, per session, within one Chat instance.
+export type LiveEvent = { type: "mode"; mode: "ai" | "human" } | { type: "message"; id: number; content: string };
 
-const listeners = new Map<string, Set<(e: ChatEvent) => void>>();
+export type LiveEvents = ReturnType<typeof createLiveEvents>;
 
-export function subscribe(sessionId: string, fn: (e: ChatEvent) => void) {
-  let set = listeners.get(sessionId);
-  if (!set) listeners.set(sessionId, (set = new Set()));
-  set.add(fn);
-  return () => {
-    set.delete(fn);
-    if (!set.size) listeners.delete(sessionId);
-  };
-}
+export function createLiveEvents() {
+  const listeners = new Map<string, Set<(e: LiveEvent) => void>>();
 
-export function publish(sessionId: string, event: ChatEvent) {
-  listeners.get(sessionId)?.forEach((fn) => fn(event));
+  function subscribe(sessionId: string, fn: (e: LiveEvent) => void) {
+    let set = listeners.get(sessionId);
+    if (!set) listeners.set(sessionId, (set = new Set()));
+    set.add(fn);
+    return () => {
+      set.delete(fn);
+      if (!set.size) listeners.delete(sessionId);
+    };
+  }
+
+  function publish(sessionId: string, event: LiveEvent) {
+    listeners.get(sessionId)?.forEach((fn) => fn(event));
+  }
+
+  return { subscribe, publish };
 }

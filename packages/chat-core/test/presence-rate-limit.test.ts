@@ -3,11 +3,12 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import pg from "pg";
-import { closeHumanMode, handoff, recordAgentReply } from "../dist/handoff.js";
-import { agentReplied, returnIdle, startPresence, stopPresence, streamClosed, streamOpened, watch } from "../dist/presence.js";
-import { bumpSessionEpoch, runSerially, sessionEpoch } from "../dist/queue.js";
-import { admitChatRequest, nextDayBoundary, type ChatRateOptions, type ChatRateRejection } from "../dist/rate-limit.js";
-import { runAiTurn } from "../dist/turn.js";
+import { closeHumanMode, handoff, recordAgentReply } from "./runtime-fixture.ts";
+import { agentReplied, returnIdle, startPresence, stopPresence, streamClosed, streamOpened, watch } from "./runtime-fixture.ts";
+import { bumpSessionEpoch, runSerially, sessionEpoch } from "./runtime-fixture.ts";
+import { admitChatRequest } from "./runtime-fixture.ts";
+import { nextDayBoundary, type ChatRateOptions, type ChatRateRejection } from "../dist/rate-limit.js";
+import { runAiTurn } from "./runtime-fixture.ts";
 import { useFixture } from "./runtime-fixture.ts";
 import type { ChatRedis, ChatRuntime, HandoffPlugin, RateLimitOptions, RateLimitRejection, TurnPlugin } from "../dist/types.js";
 

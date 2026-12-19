@@ -25,6 +25,10 @@
     "LICENSE"
   ],
   "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
     "./contact": {
       "types": "./dist/contact.d.ts",
       "import": "./dist/contact.js"
@@ -61,10 +65,6 @@
       "types": "./dist/routes.d.ts",
       "import": "./dist/routes.js"
     },
-    "./runtime": {
-      "types": "./dist/runtime.d.ts",
-      "import": "./dist/runtime.js"
-    },
     "./store": {
       "types": "./dist/store.d.ts",
       "import": "./dist/store.js"
@@ -78,7 +78,11 @@
       "import": "./dist/types.js"
     },
     "./migrations/0001_core.sql": "./migrations/0001_core.sql",
-    "./migrations/0002_forward_rejected.sql": "./migrations/0002_forward_rejected.sql"
+    "./migrations/0002_forward_rejected.sql": "./migrations/0002_forward_rejected.sql",
+    "./internal": {
+      "types": "./dist/internal.d.ts",
+      "import": "./dist/internal.js"
+    }
   },
   "scripts": {
     "build": "tsc",

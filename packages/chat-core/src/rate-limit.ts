@@ -1,5 +1,4 @@
 import { isIP } from "node:net";
-import { chatRuntime } from "./runtime.js";
 import type { ChatRedis, RateLimitOptions, RateLimitRejection } from "./types.js";
 
 const MINUTE_MS = 60_000;
@@ -29,9 +28,7 @@ export type ChatRateOptions = RateLimitOptions;
 type Counter = { key: string; limit: number; expires: number };
 type FallbackEntry = { count: number; expiresAt: number };
 
-const fallbackCounters = new Map<string, FallbackEntry>();
-
-function pruneExpiredFallback(now: number): number {
+function pruneExpiredFallback(fallbackCounters: Map<string, FallbackEntry>, now: number): number {
   let soonestExpiry = Infinity;
   for (const [key, entry] of fallbackCounters) {
     if (entry.expiresAt <= now) {
@@ -44,7 +41,7 @@ function pruneExpiredFallback(now: number): number {
 }
 
 // In-process equivalent of RESERVE used only while Redis is unavailable or errors.
-function reserveFallback(counters: Counter[], now: number): ChatRateRejection | null {
+function reserveFallback(fallbackCounters: Map<string, FallbackEntry>, counters: Counter[], now: number): ChatRateRejection | null {
   let neededNewKeys = 0;
   const seenNew = new Set<string>();
   for (let i = 0; i < counters.length; i++) {
@@ -66,7 +63,7 @@ function reserveFallback(counters: Counter[], now: number): ChatRateRejection | 
     }
   }
   if (neededNewKeys > 0 && fallbackCounters.size + neededNewKeys > MAX_FALLBACK_KEYS) {
-    const soonestExpiry = pruneExpiredFallback(now);
+    const soonestExpiry = pruneExpiredFallback(fallbackCounters, now);
     if (fallbackCounters.size + neededNewKeys > MAX_FALLBACK_KEYS) {
       const ttl = Number.isFinite(soonestExpiry) ? soonestExpiry - now : MINUTE_MS;
       return {
@@ -126,42 +123,50 @@ export function chatRateIp(ip: string) {
   return `${words.slice(0, 4).join(":")}::/64`;
 }
 
-let lastWarning = 0;
+export type ChatRateLimiter = ReturnType<typeof createRateLimiter>;
 
-export async function admitChatRequest(
-  { ip, session, action, countDaily }: ChatRateRequest,
-  limits: ChatRateLimits,
-  options: ChatRateOptions,
-  warn: (message: string) => void,
-  store: ChatRateStore = chatRuntime().redis,
-  now = Date.now(),
-): Promise<ChatRateRejection | null> {
-  const ipKey = chatRateIp(ip);
-  const counters: Counter[] = [{
-    key: `${options.prefix}${action}:ip:${ipKey}`,
-    limit: action === "message" ? limits.messageMinute : limits.handoffMinute,
-    expires: MINUTE_MS,
-  }];
-  if (action === "message" && countDaily) {
-    const midnight = nextDayBoundary(now, options.timezoneOffsetMs);
-    counters.push(
-      { key: `${options.prefix}day:${midnight}:ip:${ipKey}`, limit: limits.ipDaily, expires: midnight },
-      { key: `${options.prefix}day:${midnight}:session:${session}`, limit: limits.sessionDaily, expires: midnight },
-    );
-  }
+// Shared counters in Redis when it is configured and reachable; otherwise counters in this process.
+export function createRateLimiter(store?: ChatRateStore) {
+  const fallbackCounters = new Map<string, FallbackEntry>();
+  let lastWarning = 0;
 
-  try {
-    if (!store.isReady) throw new Error("Redis unavailable");
-    const [index, ttl] = await store.withCommandOptions({ timeout: 300, rejectInFlight: true }).eval(RESERVE, {
-      keys: counters.map(({ key }) => key),
-      arguments: counters.flatMap(({ limit, expires }) => [String(limit), String(expires)]),
-    }) as [number, number];
-    return index ? { window: index === 1 ? "minute" : "day", retryAfter: Math.max(1, Math.ceil(ttl / 1000)) } : null;
-  } catch {
-    if (now - lastWarning >= MINUTE_MS) {
-      lastWarning = now;
-      warn("Redis chat rate counters unavailable; using in-process fallback counters");
+  async function admit(
+    { ip, session, action, countDaily }: ChatRateRequest,
+    limits: ChatRateLimits,
+    options: ChatRateOptions,
+    warn: (message: string) => void,
+    now = Date.now(),
+  ): Promise<ChatRateRejection | null> {
+    const ipKey = chatRateIp(ip);
+    const counters: Counter[] = [{
+      key: `${options.prefix}${action}:ip:${ipKey}`,
+      limit: action === "message" ? limits.messageMinute : limits.handoffMinute,
+      expires: MINUTE_MS,
+    }];
+    if (action === "message" && countDaily) {
+      const midnight = nextDayBoundary(now, options.timezoneOffsetMs);
+      counters.push(
+        { key: `${options.prefix}day:${midnight}:ip:${ipKey}`, limit: limits.ipDaily, expires: midnight },
+        { key: `${options.prefix}day:${midnight}:session:${session}`, limit: limits.sessionDaily, expires: midnight },
+      );
     }
-    return reserveFallback(counters, now);
+
+    try {
+      if (!store) return reserveFallback(fallbackCounters, counters, now);
+      if (!store.isReady) throw new Error("Redis unavailable");
+      const [index, ttl] = await store.withCommandOptions({ timeout: 300, rejectInFlight: true }).eval(RESERVE, {
+        keys: counters.map(({ key }) => key),
+        arguments: counters.flatMap(({ limit, expires }) => [String(limit), String(expires)]),
+      }) as [number, number];
+      return index ? { window: index === 1 ? "minute" : "day", retryAfter: Math.max(1, Math.ceil(ttl / 1000)) } : null;
+    } catch {
+      if (now - lastWarning >= MINUTE_MS) {
+        lastWarning = now;
+        warn("Redis chat rate counters unavailable; using in-process fallback counters");
+      }
+      return reserveFallback(fallbackCounters, counters, now);
+    }
   }
+
+  return { admit };
 }

@@ -61,6 +61,8 @@ await app.register(chat.fastify); // registers every channel's routes and ties s
 - `ChatDb` is `{ query(text, values), connect(): Promise<{ query, release() }> }`; a `pg.Pool` satisfies it. `connect()` is used for advisory locks and `LISTEN`.
 - `chat.start()` starts the delivery worker, the presence sweep (when a channel needs it), the `LISTEN` connection and the daily purge. `chat.stop()` ends open SSE streams, waits for in-flight work, stops timers and releases connections; it does not close the pool or Redis, which the host owns.
 - Channel factories receive the `Chat` instance when `createChat` builds them; they register their routes through `chat.fastify`.
+- Storage belongs to the instance: `chat.store` holds the storage functions bound to its database (`addMessage`, `invalidateDraft`, `getSession`, `lastCompletedReply`, …, same signatures as before). Plugin hooks receive the same object as `turn.store` (and `HandoffPlugin.handoffLabel` as `context.store`) and never read a global; eval and operations scripts use `chat.store`.
+- There is no exported purge function: `chat.start()` runs the purge daily by `retentionDays`, and each channel factory declares the cleanup of its own records (`purge(db, retentionDays)`, for example the Telegram update tables).
 
 ## Channel interfaces
 

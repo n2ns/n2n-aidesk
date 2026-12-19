@@ -1,6 +1,6 @@
 # `@n2ns/chat-telegram`
 
-Telegram handoff and private customer-bot adapter built on `@n2ns/chat-core`, providing a Telegram Bot API client, a forum-topic `HandoffChannel`, Telegram mapping and idempotency storage, and a Fastify webhook plugin.
+Telegram handoff and private customer-bot adapter built on `@n2ns/chat-core`, providing a Telegram Bot API client, a forum-topic `AgentChannel`, Telegram mapping and idempotency storage, and a Fastify webhook plugin.
 
 ## Installation
 
@@ -18,23 +18,22 @@ Apply `@n2ns/chat-core` migrations first, then apply [`migrations/0001_telegram.
 
 ## Deployment Requirements
 
-- **Non-empty webhook secret, support group ID, and valid bot**: `setTelegramChat()` validates at startup that `bot` implements all required methods (`call`, `createTopic`, `editTopic`, `sendToTopic`, `sendToChat`, `sendLocationToTopic`), and that `webhookSecret` and `supportChatId` are non-empty strings. Configure Telegram's `setWebhook` with the exact same `secret_token`. Calling `setTelegramChat()` again with a different settings object throws; passing the same object is a no-op (`resetTelegramChat()` is exported for tests).
-- **Single-process deployment only**: Per-chat turn serialization (`privatePending`), per-topic serialization (`topicPending`), and reminder cooldowns are kept in process memory. Running multiple API processes against the same bot and database is not supported.
-- **Complete `botTexts` for every configured locale**: `botTexts` must provide non-empty strings for all five keys (`welcome`, `unsupported`, `unavailable`, `humanActive`, `myLocation`) across every locale configured in `turn.locales`. `setTelegramChat()` validates locale coverage immediately if the core runtime is already registered, and `telegramWebhook` validates it in Fastify's `onReady` hook so `app.ready()` fails at startup if any locale is missing.
+- **Non-empty webhook secret, support group ID, and valid bot**: `telegramWebhook(chat, settings)` validates when it is created that `bot` implements all required methods (`call`, `createTopic`, `editTopic`, `sendToTopic`, `sendToChat`, `sendLocationToTopic`), and that `webhookSecret` and `supportChatId` are non-empty strings. Configure Telegram's `setWebhook` with the exact same `secret_token`.
+- **Single-process deployment only**: Per-chat turn serialization, per-topic serialization, and reminder cooldowns are kept in the memory of the webhook created for a chat. Running multiple API processes against the same bot and database is not supported.
+- **Complete `botTexts` for every configured locale**: `botTexts` must provide non-empty strings for all five keys (`welcome`, `unsupported`, `unavailable`, `humanActive`, `myLocation`) across every locale configured in `turn.locales`. `telegramWebhook(chat, settings)` checks the coverage against the chat's `turn.locales` and throws if any locale is missing.
 
 ## Integration
 
 1. **Apply migrations**: Run `@n2ns/chat-core` migrations first, then apply [`migrations/0001_telegram.sql`](./migrations/0001_telegram.sql).
-2. **Create the bot and register settings**: At startup (alongside `setChatRuntime()`), call `createTelegramBot()` and `setTelegramChat()`:
+2. **Create the bot and the settings** passed to `telegramWebhook(chat, settings)`:
    - `bot`: Created with `createTelegramBot({ token, chatId, timeoutMs })` from `@n2ns/chat-telegram/bot`. Every Bot API call enforces a per-request timeout defaulting to `DEFAULT_TELEGRAM_TIMEOUT_MS` (10,000 ms). `timeoutMs` must be a positive integer <= `2147483647`.
    - `webhookSecret`: Non-empty secret verified against the `X-Telegram-Bot-Api-Secret-Token` header.
    - `supportChatId`: Non-empty supergroup chat ID string with Forum Topics enabled.
    - `botTexts` (required, `TelegramBotTexts`): Localized customer-facing texts for the private Telegram customer bot (`welcome`, `unsupported`, `unavailable`, `humanActive`, `myLocation`), covering every locale in `turn.locales`.
    - `notices` (optional, `Partial<TelegramSupportNotices>`): Overrides operational notices posted in the support group (`/close`, non-text messages, reopening human mode, failed Telegram delivery, anonymous admin reminder, and main-area reminder). Defaults to neutral English via `DEFAULT_TELEGRAM_NOTICES`.
 3. **Wire into core and Fastify**:
-   - Pass `telegramChannel` from `@n2ns/chat-telegram/channel` into `setChatRuntime({ ..., channel: telegramChannel })`. Its errors follow the core delivery contract: a `TelegramApiError` with a 4xx status (Telegram rejected the request) carries `notDelivered: true`; a 5xx answer, a timeout, a network failure or an error after part of a long message was posted does not.
-   - Register `telegramWebhook` from `@n2ns/chat-telegram/webhook` on Fastify (mounts `POST /telegram/webhook`).
-   - Pass `purgeTelegramUpdates` from `@n2ns/chat-telegram/store` into `purgeChat()` for scheduled cleanup.
+   - Pass `telegramChannel({ bot })` from `@n2ns/chat-telegram/channel` as `createChat({ agent: telegramChannel({ bot }), ... })`. It also purges the Telegram update records older than the chat's `retentionDays` in the daily purge. Its errors follow the core delivery contract: a `TelegramApiError` with a 4xx status (Telegram rejected the request) carries `notDelivered: true`; a 5xx answer, a timeout, a network failure or an error after part of a long message was posted does not.
+   - Register `telegramWebhook(chat, settings)` from `@n2ns/chat-telegram/webhook` on Fastify (`await app.register(telegramWebhook(chat, settings))` mounts `POST /telegram/webhook`).
 
 ## Delivery Semantics and Concurrency
 

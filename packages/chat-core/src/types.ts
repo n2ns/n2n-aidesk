@@ -1,13 +1,20 @@
-// Contracts shared by the generic chat core and the site plugin / handoff channel built on it.
+// Contracts shared by the generic chat core and the site plugin / channels built on it.
+import type { ChatStore } from "./store.js";
+
+export type { ChatStore };
 
 // Subset of pg.Pool / pg.Client used by the chat core and channel stores. Declared structurally so
 // consumers do not need @types/pg. Message ids are bigint in SQL and plain numbers in JS (exact up to 2^53).
-export type ChatDb = {
-  query<R extends Record<string, unknown> = Record<string, any>>(
-    text: string,
-    values?: unknown[],
-  ): Promise<{ rows: R[]; rowCount: number | null }>;
-};
+export type ChatQuery = <R extends Record<string, unknown> = Record<string, any>>(
+  text: string,
+  values?: unknown[],
+) => Promise<{ rows: R[]; rowCount: number | null }>;
+
+// One connection taken from the pool; release(true) destroys it instead of returning it.
+export type ChatDbClient = { query: ChatQuery; release(destroy?: boolean | Error): void };
+
+// A pg.Pool satisfies it. connect() is used for session locks and LISTEN.
+export type ChatDb = { query: ChatQuery; connect(): Promise<ChatDbClient> };
 
 // Subset of the node-redis client used by core/rate-limit.ts.
 export type ChatRedis = {
@@ -67,6 +74,30 @@ export interface LlmClient {
 
 export type Place = { latitude: number; longitude: number; accuracy?: number; timestamp?: number };
 export type ChatLogger = { error: (e: unknown) => void; warn: (message: string) => void };
+
+// What onEvent receives, after the change it reports is committed.
+export type ChatEvent =
+  | { type: "session_created"; sessionId: string; channel: string; locale: string }
+  | {
+    type: "turn_completed";
+    sessionId: string;
+    channel: string;
+    // reply: the assistant answered; forwarded: the message went to staff; error: the turn failed
+    status: "reply" | "forwarded" | "error";
+    model: string;
+    promptTokens: number;
+    completionTokens: number;
+    latencyMs: number;
+  }
+  | { type: "handoff_started"; sessionId: string; channel: string; thread: string; source: string }
+  | { type: "handoff_closed"; sessionId: string }
+  | { type: "handback_idle"; sessionId: string; idleMinutes: number }
+  | { type: "agent_reply_delivered"; sessionId: string; channel: string; messageId: number }
+  | { type: "delivery_failed"; sessionId: string; channel: string; messageId: number; error: string }
+  | { type: "rate_limited"; sessionId: string; channel: string; window: "minute" | "day" }
+  | { type: "llm_error"; sessionId: string; status?: number };
+
+export type ChatEventSink = (event: ChatEvent) => void;
 export type Role = "user" | "assistant" | "agent";
 
 // The settings the core itself reads; a site's settings object carries these and anything else it needs.
@@ -103,6 +134,8 @@ export type TurnSession = {
 // What one turn knows before the model is asked.
 export type TurnInput = {
   session: TurnSession;
+  // the storage of the Chat this turn runs in; a hook that answers the turn itself stores messages through it
+  store: ChatStore;
   siteLocale: string;
   language: string;
   // recent server-stored history followed by the current customer message
@@ -160,7 +193,7 @@ export type FinalReply = {
 };
 
 // Everything that makes the chat one site's assistant: its knowledge, tools, checks and customer-facing texts.
-// A hook that answers a turn itself stores the customer's and its own messages through core/store.ts.
+// A hook that answers a turn itself stores the customer's and its own messages through turn.store.
 export interface TurnPlugin {
   readonly locales: readonly string[];
   settings(): Promise<CoreChatSettings>;
@@ -205,7 +238,13 @@ export interface TurnPlugin {
 // Everything staff read in the handoff channel, in the staff's language.
 export interface HandoffPlugin {
   // a short label for the topic title, from the conversation and the turn's note/label (e.g. a site-specific subject)
-  handoffLabel(history: { role: Role; content: string }[], note?: string, label?: string): Promise<string | null>;
+  // context.store is the storage of the Chat the handoff runs in.
+  handoffLabel(
+    history: { role: Role; content: string }[],
+    note: string | undefined,
+    label: string | undefined,
+    context: { sessionId: string; store: ChatStore },
+  ): Promise<string | null>;
   staff: {
     languageName: Record<string, string>;
     historyLine(role: Role, content: string): string;
@@ -225,23 +264,22 @@ export interface HandoffPlugin {
   };
 }
 
-// Where conversations handed to a person go. A thread is the channel's own id, kept as text in chat_sessions.handoff_thread.
+// A Fastify plugin, typed structurally so the core needs no Fastify dependency.
+export type ChatRoutes = (app: any, options?: any) => Promise<void>;
+
+// The staff desk: where conversations handed to a person go. A thread is the channel's own id, kept as text in
+// chat_sessions.handoff_thread.
 // Delivery errors: a method that fails because the channel answered that nothing was posted (for example an
-// API error response that rejected the request) throws an error with notDelivered: true. Any other error (timeout, network failure, or a
-// failure after part of the content was posted) means the outcome is unknown.
-export interface HandoffChannel {
+// API error response that rejected the request) throws an error with notDelivered: true. Any other error (timeout,
+// network failure, or a failure after part of the content was posted) means the outcome is unknown.
+export interface AgentChannel {
   readonly maxTitleLength: number;
   openThread(title: string): Promise<string>;
   renameThread(thread: string, title: string): Promise<void>;
   post(thread: string, text: string): Promise<void>;
   postLocation(thread: string, place: Place): Promise<void>;
+  // registered by chat.fastify
+  readonly routes?: ChatRoutes;
+  // deletes the channel's own records older than the retention horizon (called by the daily purge)
+  purge?(db: Pick<ChatDb, "query">, retentionDays: number): Promise<void>;
 }
-
-export type ChatRuntime = {
-  db: ChatDb;
-  redis: ChatRedis;
-  llm: LlmClient;
-  turn: TurnPlugin;
-  handoff: HandoffPlugin;
-  channel: HandoffChannel;
-};

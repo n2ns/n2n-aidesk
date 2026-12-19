@@ -1,17 +1,16 @@
-// Minimal TurnPlugin, HandoffPlugin, and in-memory HandoffChannel example for @n2ns/chat-core.
+// Minimal TurnPlugin, HandoffPlugin, and in-memory AgentChannel example for @n2ns/chat-core.
 // Typechecked with: npm run build && npm run typecheck
 
-import { createOpenAiClient } from "@n2ns/chat-core/llm";
-import { setChatRuntime } from "@n2ns/chat-core/runtime";
+import { createChat, createOpenAiClient } from "@n2ns/chat-core";
 import type {
+  AgentChannel,
   ChatDb,
   ChatRedis,
   CoreChatSettings,
-  HandoffChannel,
   HandoffPlugin,
   Role,
   TurnPlugin,
-} from "@n2ns/chat-core/types";
+} from "@n2ns/chat-core";
 
 const SETTINGS: CoreChatSettings = {
   ipDaily: 100,
@@ -47,8 +46,8 @@ export const minimalTurnPlugin: TurnPlugin = {
       : "You have reached today's AI chat limit. Please try again tomorrow.",
   }),
   contact: {},
-  // Return { result, userMessageId } here to short-circuit without calling the model; include userMessageId
-  // whenever beforeModel persists the customer message so external handoff() summaries are not forwarded twice.
+  // Return { result, userMessageId } here to short-circuit without calling the model; store the messages through
+  // turn.store and include userMessageId so external handoff() summaries are not forwarded twice.
   beforeModel: async () => ({ state: null }),
   keepsPendingAction: () => false,
   modelRequest: async () => ({
@@ -96,7 +95,7 @@ export const minimalHandoffPlugin: HandoffPlugin = {
   },
 };
 
-export function createMemoryChannel(): HandoffChannel {
+export function createMemoryChannel(): AgentChannel {
   let seq = 1;
   return {
     maxTitleLength: 128,
@@ -107,8 +106,9 @@ export function createMemoryChannel(): HandoffChannel {
   };
 }
 
-export function registerMinimalChat(db: ChatDb, redis: ChatRedis, apiKey: string) {
-  setChatRuntime({
+// redis is optional: without it, rate limits count per process.
+export function createMinimalChat(db: ChatDb, apiKey: string, redis?: ChatRedis) {
+  return createChat({
     db,
     redis,
     llm: createOpenAiClient({
@@ -119,6 +119,11 @@ export function registerMinimalChat(db: ChatDb, redis: ChatRedis, apiKey: string
     }),
     turn: minimalTurnPlugin,
     handoff: minimalHandoffPlugin,
-    channel: createMemoryChannel(),
+    agent: () => createMemoryChannel(),
+    onEvent: (event) => {
+      if (event.type === "handoff_started") console.log(`handoff ${event.sessionId}`);
+    },
   });
 }
+
+// With Fastify: await app.register(chat.fastify); without it: await chat.start() ... await chat.stop().

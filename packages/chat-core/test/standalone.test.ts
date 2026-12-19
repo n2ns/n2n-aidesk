@@ -4,12 +4,13 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import pg from "pg";
 import { extractCustomerContact } from "../dist/contact.js";
-import { forwardToAgent, handoff } from "../dist/handoff.js";
-import { agentReplied, returnIdle, startPresence, stopPresence, streamClosed, streamOpened, watch } from "../dist/presence.js";
-import { admitChatRequest, chatRateIp } from "../dist/rate-limit.js";
+import { forwardToAgent, handoff } from "./runtime-fixture.ts";
+import { agentReplied, returnIdle, startPresence, stopPresence, streamClosed, streamOpened, watch } from "./runtime-fixture.ts";
+import { admitChatRequest } from "./runtime-fixture.ts";
+import { chatRateIp } from "../dist/rate-limit.js";
 import { useFixture } from "./runtime-fixture.ts";
-import { ensureSession, getSession, listMessages, purgeChat } from "../dist/store.js";
-import { runAiTurn } from "../dist/turn.js";
+import { ensureSession, getSession, listMessages, purgeChat } from "./runtime-fixture.ts";
+import { runAiTurn } from "./runtime-fixture.ts";
 import type {
   ChatDb,
   ChatRedis,

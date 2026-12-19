@@ -1,4 +1,3 @@
-import { chatRuntime } from "@n2ns/chat-core/runtime";
 import type { TelegramBot } from "./bot.js";
 
 // Operational notices sent inside the support group (forum topics and main area).
@@ -33,8 +32,8 @@ export type TelegramBotTexts = Record<
   Record<string, string>
 >;
 
-// The Telegram side of the chat: the bot, its support group id, the webhook secret, customer-facing private bot texts,
-// and optional group notices, registered once at startup via setTelegramChat(), like the core runtime.
+// The Telegram side of a chat: the bot, its support group id, the webhook secret, customer-facing private bot texts,
+// and optional group notices, passed to telegramWebhook().
 export type TelegramChatSettings = {
   bot: TelegramBot;
   webhookSecret: string;
@@ -115,14 +114,8 @@ function checkBotTextsCoverage(texts: TelegramBotTexts, locales: readonly string
   }
 }
 
-let current: ResolvedTelegramChatSettings | undefined;
-let registeredInput: TelegramChatSettings | undefined;
-
-export function setTelegramChat(settings: TelegramChatSettings) {
-  if (registeredInput !== undefined) {
-    if (settings === registeredInput) return;
-    throw new Error("Telegram chat settings are already registered");
-  }
+// Validates the settings against the site's locales and fills in the default notices.
+export function resolveTelegramSettings(settings: TelegramChatSettings, locales: readonly string[]): ResolvedTelegramChatSettings {
   validateBot(settings.bot);
   if (typeof settings.webhookSecret !== "string" || settings.webhookSecret.trim().length === 0) {
     throw new Error("Telegram webhookSecret must be a non-empty string");
@@ -131,42 +124,15 @@ export function setTelegramChat(settings: TelegramChatSettings) {
     throw new Error("Telegram supportChatId must be a non-empty string");
   }
   const botTexts = validateAndCloneBotTexts(settings.botTexts);
-  let locales: readonly string[] | undefined;
-  try {
-    const candidate = chatRuntime()?.turn?.locales;
-    if (Array.isArray(candidate)) locales = candidate;
-  } catch {
-    // Core runtime is not registered yet; telegramWebhook validates locale coverage in Fastify onReady.
+  if (!Array.isArray(locales) || locales.length === 0) {
+    throw new Error("Chat turn.locales must be a non-empty array");
   }
-  if (locales) {
-    checkBotTextsCoverage(botTexts, locales);
-  }
-  registeredInput = settings;
-  current = {
+  checkBotTextsCoverage(botTexts, locales);
+  return {
     bot: settings.bot,
     webhookSecret: settings.webhookSecret,
     supportChatId: settings.supportChatId,
     botTexts,
     notices: mergeNotices(settings.notices),
   };
-}
-
-// Clears registered Telegram chat settings (intended for tests).
-export function resetTelegramChat() {
-  current = undefined;
-  registeredInput = undefined;
-}
-
-export function validateTelegramBotTextsForRuntime() {
-  const settings = telegramChat();
-  const locales = chatRuntime().turn?.locales;
-  if (!Array.isArray(locales) || locales.length === 0) {
-    throw new Error("Chat runtime turn.locales must be a non-empty array");
-  }
-  checkBotTextsCoverage(settings.botTexts, locales);
-}
-
-export function telegramChat(): ResolvedTelegramChatSettings {
-  if (!current) throw new Error("The Telegram chat settings are not registered (call setTelegramChat() first)");
-  return current;
 }

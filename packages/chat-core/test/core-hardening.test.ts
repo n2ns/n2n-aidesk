@@ -4,16 +4,16 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import Fastify from "fastify";
 import pg from "pg";
-import { publish, subscribe, type ChatEvent } from "../dist/events.js";
-import { closeHumanMode, forwardToAgent, handoff, recordAgentReply } from "../dist/handoff.js";
+import { publish, subscribe } from "./runtime-fixture.ts";
+import { closeHumanMode, forwardToAgent, handoff, recordAgentReply } from "./runtime-fixture.ts";
 import { createOpenAiClient } from "../dist/llm.js";
-import { stopPresence } from "../dist/presence.js";
-import { runSerially } from "../dist/queue.js";
-import { chatRoutes, closeChatStreams } from "../dist/routes.js";
-import { setChatRuntime } from "../dist/runtime.js";
+import { stopPresence } from "./runtime-fixture.ts";
+import { runSerially } from "./runtime-fixture.ts";
+import { chatRoutes, closeChatStreams } from "./runtime-fixture.ts";
+import { createChat } from "../dist/chat.js";
 import { fixture, useFixture } from "./runtime-fixture.ts";
-import { agentMessagesAfter, listRecentMessages, addAssistantMessageIfAi, addMessage, ensureSession, getSession, listMessages, listPublicMessages, setCustomerContact, setMode, setThread } from "../dist/store.js";
-import { runAiTurn } from "../dist/turn.js";
+import { agentMessagesAfter, listRecentMessages, addAssistantMessageIfAi, addMessage, ensureSession, getSession, listMessages, listPublicMessages, setCustomerContact, setMode, setThread } from "./runtime-fixture.ts";
+import { runAiTurn } from "./runtime-fixture.ts";
 import type {
   ChatDb,
   ChatMessage,
@@ -1648,9 +1648,20 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
   }
 });
 
-test("a process accepts only its first runtime object", () => {
-  setChatRuntime(fixture);
-  assert.throws(() => setChatRuntime({ ...fixture }), /already registered/);
+test("two chats in one process keep their own sessions, live events and storage", async () => {
+  const queries: string[][] = [[], []];
+  const make = (i: number) => createChat({
+    db: { query: async (text: string) => { queries[i].push(text); return { rows: [], rowCount: 0 }; }, connect: async () => { throw new Error("unused"); } },
+    llm: fixture.llm,
+    turn: createBaseTurnPlugin(),
+  });
+  const [a, b] = [make(0), make(1)];
+  await a.store.getSession(randomUUID());
+  assert.equal(queries[0].length, 1);
+  assert.equal(queries[1].length, 0);
+  await b.store.getSession(randomUUID());
+  assert.equal(queries[1].length, 1);
+  await Promise.all([a.stop(), b.stop()]);
 });
 
 test("tool calls count when the stream ends with finish_reason stop or without a finish reason", async t => {
