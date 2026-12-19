@@ -2,7 +2,10 @@
 // plus the global-style Telegram settings the tests were written against.
 import { createChat } from "@n2ns/chat-core";
 import { chatContext } from "@n2ns/chat-core/internal";
-import { WEB_INTERNALS, webChannel } from "@n2ns/chat-web";
+import { webChannel } from "@n2ns/chat-web";
+
+// chat-web keeps its internals under this symbol for tests; it is not part of the public exports
+const WEB_INTERNALS = Symbol.for("n2n-chat.web-internals");
 import type { ChatDb } from "@n2ns/chat-core/types";
 import { telegramChannel as createTelegramChannel, telegramCustomerChannel, TELEGRAM_AGENT } from "../dist/channel.js";
 import { resolveTelegramSettings, type ResolvedTelegramChatSettings, type TelegramChatSettings } from "../dist/settings.js";
