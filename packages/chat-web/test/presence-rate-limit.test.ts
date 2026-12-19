@@ -1525,3 +1525,40 @@ test("throwing logger.error does not prevent registering pendingPost or pendingW
     t.mock.timers.reset();
   }
 });
+
+test("a left notice whose post outlived the presence lock is recorded but never posted again", async (t) => {
+  const sessionId = "sess-lock-timeout-left";
+  const sessions = new Map<string, { mode: "ai" | "human"; away_notice: string | null; handoff_thread: string | null }>([
+    [sessionId, { mode: "human", away_notice: null, handoff_thread: "thread-lock-timeout" }],
+  ]);
+  const posted: string[] = [];
+  let finishFirstPost!: () => void;
+  const firstPostStarted = Promise.withResolvers<void>();
+  useFixture(makePresenceRuntime({
+    sessions,
+    post: async (_thread, text) => {
+      if (posted.length === 0 && !finishFirstPost) {
+        firstPostStarted.resolve();
+        await new Promise<void>((resolve) => { finishFirstPost = resolve; });
+      }
+      posted.push(text);
+    },
+  }));
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  try {
+    await startPresence({ error: () => {}, warn: () => {} } as any);
+    t.mock.timers.tick(60_000); // the customer has been away a minute: "left" is posted, and the post hangs
+    await firstPostStarted.promise;
+    t.mock.timers.tick(30_000); // the presence lock times out while the post is in flight
+    await flushAsync();
+    await returnIdle(); // the retry sweep runs while the first post is still in flight
+    finishFirstPost(); // the first post went through after all
+    await flushAsync();
+    await returnIdle();
+    assert.deepEqual(posted, ["Customer left."], "the notice is not posted a second time");
+    assert.equal(sessions.get(sessionId)?.away_notice, "left", "the notice counts as posted");
+  } finally {
+    await stopPresence();
+    t.mock.timers.reset();
+  }
+});

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { agentOf, outsideSessionLock, withJobLock, withSessionLock, type ChatContext } from "@n2ns/chat-core/internal";
+import { agentOf, outsideSessionLock, SessionLockTimeout, withJobLock, withSessionLock, type ChatContext } from "@n2ns/chat-core/internal";
 
 const AWAY_AFTER_MS = 60_000; // loading another page or a short network drop is not leaving
 const SWEEP_MS = 60_000;
@@ -188,6 +188,7 @@ export function createWebPresence(ctx: ChatContext, channelId: string) {
     const { set, when } = NOTICE_SQL[kind];
     return enqueue(sessionId, async () => {
       let posted = false;
+      let postStarted = false;
       let rowHumanSince: string | null | undefined = expectedHumanSince;
       try {
         if (sessionEpoch(sessionId) !== triggerEpoch) {
@@ -243,6 +244,7 @@ export function createWebPresence(ctx: ChatContext, channelId: string) {
             clearPendingPost(sessionId, kind, triggerEpoch);
             return;
           }
+          postStarted = true;
           await channel.post(thread, text);
           posted = true;
           clearPendingPost(sessionId, kind, triggerEpoch);
@@ -256,7 +258,9 @@ export function createWebPresence(ctx: ChatContext, channelId: string) {
         if (sessionEpoch(sessionId) !== triggerEpoch) {
           clearPendingPost(sessionId, kind, triggerEpoch);
         } else if (runGen === generation) {
-          if (posted) {
+          // a post still in flight when the presence lock timed out may yet arrive: it counts as posted, so the
+          // notice is only recorded and never posted again (missing one notice is better than a duplicate)
+          if (posted || (postStarted && err instanceof SessionLockTimeout)) {
             setPendingWrite(sessionId, kind, rowHumanSince ?? null, triggerEpoch);
           } else if (kind === "left" && !streams.has(sessionId)) {
             setPendingPost(sessionId, "left", rowHumanSince, triggerEpoch);
