@@ -319,7 +319,7 @@ test("offline notice retry persists away_notice only after post succeeds in Post
   await admin.connect();
   await admin.query(`CREATE SCHEMA ${schema}`);
   const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
-  const migrationSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8");
+  const migrationSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8");
   const sessionId = randomUUID();
   const posted: Array<{ thread: string; text: string }> = [];
   let failPost = true;
@@ -827,7 +827,7 @@ test("case A: stale pendingWrite='left' after closeHumanMode + recordAgentReply 
   await admin.connect();
   await admin.query(`CREATE SCHEMA ${schema}`);
   const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
-  const migrationSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8");
+  const migrationSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8");
   const sessionId = randomUUID();
   const posted: string[] = [];
   let failAwayWrite = true;
@@ -902,7 +902,7 @@ test("case B: stale pendingWrite='left' + pendingPost='back' after closeHumanMod
   await admin.connect();
   await admin.query(`CREATE SCHEMA ${schema}`);
   const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
-  const migrationSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8");
+  const migrationSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8");
   const sessionId = randomUUID();
   const posted: string[] = [];
   let failAwayWrite = true;
@@ -969,7 +969,7 @@ test("re-review 1a: new episode left after closeHumanMode + reopen does not inhe
   await admin.connect();
   await admin.query(`CREATE SCHEMA ${schema}`);
   const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
-  const migrationSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8");
+  const migrationSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8");
   const sessionId = randomUUID();
   const posted: string[] = [];
   let failAwayWrite = true;
@@ -1037,7 +1037,7 @@ test("re-review 1b: flushPendingWrite failure on an external episode change does
   await admin.connect();
   await admin.query(`CREATE SCHEMA ${schema}`);
   const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
-  const migrationSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8");
+  const migrationSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8");
   const sessionId = randomUUID();
   const posted: string[] = [];
   let failAwayWrite = true;
@@ -1106,7 +1106,7 @@ test("re-review 2: failed back retry aborts before channel.post when session clo
   await admin.connect();
   await admin.query(`CREATE SCHEMA ${schema}`);
   const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
-  const migrationSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8");
+  const migrationSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8");
   const sessionId = randomUUID();
   const posted: string[] = [];
   let failFirstBackPost = true;
@@ -1169,7 +1169,7 @@ test("epoch eviction of 10000 other sessions does not drop a pending left post o
   await admin.connect();
   await admin.query(`CREATE SCHEMA ${schema}`);
   const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
-  const migrationSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8");
+  const migrationSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8");
   const sPost = randomUUID();
   const sWrite = randomUUID();
   const posted: Array<{ thread: string; text: string }> = [];

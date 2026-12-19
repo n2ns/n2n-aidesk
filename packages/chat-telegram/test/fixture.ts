@@ -4,10 +4,10 @@ import { createChat } from "@n2ns/chat-core";
 import { chatContext } from "@n2ns/chat-core/internal";
 import { WEB_INTERNALS, webChannel } from "@n2ns/chat-web";
 import type { ChatDb } from "@n2ns/chat-core/types";
-import { telegramChannel as createTelegramChannel, TELEGRAM_AGENT } from "../dist/channel.js";
+import { telegramChannel as createTelegramChannel, telegramCustomerChannel, TELEGRAM_AGENT } from "../dist/channel.js";
 import { resolveTelegramSettings, type ResolvedTelegramChatSettings, type TelegramChatSettings } from "../dist/settings.js";
-import { createTelegramStore } from "../dist/store.js";
-import { telegramWebhook as createTelegramWebhook } from "../dist/webhook.js";
+import { purgeTelegramRecords } from "../dist/purge.js";
+import { TELEGRAM_WEBHOOK_RETRY, telegramWebhook as createTelegramWebhook } from "../dist/webhook.js";
 
 type Runtime = { db?: any; redis?: any; llm?: any; turn?: any; handoff?: any; channel?: any };
 const runtimeFixture: Runtime = {};
@@ -15,6 +15,34 @@ const runtimeFixture: Runtime = {};
 export function useChatRuntime(runtime: Runtime) {
   for (const key of Object.keys(runtimeFixture) as (keyof Runtime)[]) delete runtimeFixture[key];
   Object.assign(runtimeFixture, runtime);
+  if (runtime.db && typeof runtime.db.connect !== "function") runtimeFixture.db = withMemoryInbound(runtime.db);
+}
+
+// Fake databases of the unit tests know nothing of chat_telegram_inbound: keep its rows in memory.
+function withMemoryInbound(fake: { query(text: string, values?: unknown[]): Promise<any> }) {
+  const rows = new Map<number, { payload: unknown; status: string; attempts: number; locked: boolean }>();
+  return {
+    ...fake,
+    async query(text: string, values: unknown[] = []) {
+      if (!text.includes("chat_telegram_inbound") || text.startsWith("DELETE")) return fake.query(text, values);
+      const id = Number(values[0]);
+      if (text.startsWith("INSERT INTO chat_telegram_inbound")) {
+        if (!rows.has(id)) rows.set(id, { payload: JSON.parse(String(values[1])), status: "pending", attempts: 0, locked: false });
+        return { rows: [], rowCount: 1 };
+      }
+      const row = rows.get(id);
+      if (text.includes("SET attempts = attempts + 1")) {
+        if (!row || row.status !== "pending" || row.locked) return { rows: [], rowCount: 0 };
+        row.attempts++;
+        row.locked = true;
+        return { rows: [{ payload: row.payload, attempts: row.attempts, age_ms: 0 }], rowCount: 1 };
+      }
+      if (text.includes("SET status = 'done'") && row) row.status = "done";
+      if (text.includes("SET status = 'failed'") && row) row.status = "failed";
+      if (row) row.locked = false;
+      return { rows: [], rowCount: row ? 1 : 0 };
+    },
+  };
 }
 
 const delegate = (key: keyof Runtime) => new Proxy({}, {
@@ -28,6 +56,9 @@ const db = {
   connect: () => runtimeFixture.db.connect(),
 } as ChatDb;
 
+// what the shared chat reported through onEvent
+export const chatEvents: { type: string; [key: string]: unknown }[] = [];
+
 export const chat = createChat({
   db,
   redis: delegate("redis") as any,
@@ -35,9 +66,33 @@ export const chat = createChat({
   turn: delegate("turn") as any,
   handoff: delegate("handoff") as any,
   agent: () => delegate("channel") as any,
-  customers: [webChannel()],
+  onEvent: (event) => { chatEvents.push(event); },
+  customers: [
+    webChannel(),
+    telegramCustomerChannel({ bot: { sendToChat: (...args: any[]) => (telegramChat().bot.sendToChat as any)(...args) } }),
+  ],
 });
 export const ctx = chatContext(chat);
+ctx.outbox.start();
+
+// Sends the staff replies waiting in the outbox now (rows whose retry is not due yet stay).
+export async function deliverNow() {
+  ctx.outbox.kick();
+  await ctx.outbox.drained();
+}
+
+// Makes every pending outbox row due and sends it.
+export async function deliverDue() {
+  await ctx.db.query("UPDATE chat_deliveries SET next_attempt_at = now() WHERE status = 'pending'");
+  await deliverNow();
+}
+
+let lastWebhook: any;
+// Retries the stored webhook updates whose handling failed, as the sweeper does when their backoff is over.
+export async function retryStoredUpdates() {
+  await ctx.db.query("UPDATE chat_telegram_inbound SET next_attempt_at = now() WHERE status = 'pending'");
+  await lastWebhook?.[TELEGRAM_WEBHOOK_RETRY]();
+}
 const web = (ctx.customers.get("web") as any)[WEB_INTERNALS] as { presence: any };
 export const { subscribe } = ctx.live;
 export const { handoff } = ctx.handoffs;
@@ -77,7 +132,8 @@ export function resetWebhookReminders() {}
 // The webhook of the shared chat with the settings registered when Fastify loads it.
 export const telegramWebhook = async (app: any) => {
   if (!registered) throw new Error("The Telegram chat settings are not registered");
-  await app.register(createTelegramWebhook(chat, registered));
+  lastWebhook = createTelegramWebhook(chat, registered);
+  await app.register(lastWebhook);
 };
 
 // The support-group channel bound to the registered bot, looked up on every call.
@@ -91,7 +147,4 @@ export const telegramChannel = {
   postLocation: (thread: string, place: any) => channelFor().postLocation(thread, place),
 };
 
-const storeFor = (target: any) => createTelegramStore(target, { bumpSessionEpoch: ctx.queue.bumpSessionEpoch, emit: ctx.emit });
-export const addAgentMessage = (...args: Parameters<ReturnType<typeof createTelegramStore>["addAgentMessage"]>) =>
-  storeFor(db).addAgentMessage(...args);
-export const purgeTelegramUpdates = (target: any = db) => storeFor(target).purgeTelegramUpdates(365);
+export const purgeTelegramUpdates = (target: any = db) => purgeTelegramRecords(target, 365);

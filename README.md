@@ -42,8 +42,8 @@ npm i @n2ns/chat-widget react react-dom
 ## Integration Overview
 
 1. **Initialize PostgreSQL migrations**:
-   - For new databases, run all numbered SQL files in `@n2ns/chat-core`'s `migrations/` (`node_modules/@n2ns/chat-core/migrations/`) in ascending numeric order starting from `0001_core.sql` (`chat_sessions`, `chat_messages`). Packages do not ship a migration runner; the host application's migration tool executes and tracks applied files.
-   - If using Telegram, run `node_modules/@n2ns/chat-telegram/migrations/0001_telegram.sql` next (`chat_telegram_customers`, `chat_telegram_agent_updates`, `chat_telegram_closes`, `chat_telegram_rejections`, `chat_telegram_customer_updates`).
+   - For new databases, run all numbered SQL files in `@n2ns/chat-core`'s `migrations/` (`node_modules/@n2ns/chat-core/migrations/`) in ascending numeric order (`0001_core.sql`: `chat_sessions`, `chat_messages`; `0002_forward_rejected.sql`; `0003_deliveries.sql`: the delivery outbox). Packages do not ship a migration runner; the host application's migration tool executes and tracks applied files.
+   - If using Telegram, run `node_modules/@n2ns/chat-telegram/migrations/` next, in order (`0001_telegram.sql`: `chat_telegram_customers`, `chat_telegram_agent_updates`, `chat_telegram_closes`, `chat_telegram_rejections`, `chat_telegram_customer_updates`; `0002_inbound_outbox.sql`: `chat_telegram_inbound` and the move of pending staff deliveries to the outbox).
 2. **Create the chat once per site**:
    - Call `createChat({ db, redis, llm, turn, handoff, agent, retentionDays, logger, onEvent })` from `@n2ns/chat-core` (see [`packages/chat-core/examples/minimal.ts`](./packages/chat-core/examples/minimal.ts) in this repository for a complete, typechecked example; `examples/` is not included in the npm tarball):
      - `db` (`ChatDb`): a `pg.Pool` (`query` and `connect`).

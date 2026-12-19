@@ -95,7 +95,9 @@ export type ChatEvent =
   | { type: "agent_reply_delivered"; sessionId: string; channel: string; messageId: number }
   | { type: "delivery_failed"; sessionId: string; channel: string; messageId: number; error: string }
   | { type: "rate_limited"; sessionId: string; channel: string; window: "minute" | "day" }
-  | { type: "llm_error"; sessionId: string; status?: number };
+  | { type: "llm_error"; sessionId: string; status?: number }
+  // a channel gave up on an inbound update it stored but could not process (for example after 24 h of retries)
+  | { type: "inbound_failed"; channel: string; updateId: string; error: string };
 
 export type ChatEventSink = (event: ChatEvent) => void;
 export type Role = "user" | "assistant" | "agent";
@@ -261,6 +263,8 @@ export interface HandoffPlugin {
     customer(text: string): string;
     customerLocation(place: Place): string;
     presence: { left: string; back: string; notThere: string; idle(minutes: number): string };
+    // posted once in the thread when a staff reply could not be delivered to the customer (default English text)
+    deliveryFailed?: string;
   };
 }
 

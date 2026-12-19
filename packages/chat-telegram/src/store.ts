@@ -38,13 +38,6 @@ export type CustomerTelegramUpdate = {
   user_message_id: number | null;
 };
 
-export type PendingAgentTelegramUpdate = {
-  id: number;
-  content: string;
-  reopened: boolean;
-  sentParts: number;
-  failureNotified: boolean;
-};
 
 export type TelegramStore = ReturnType<typeof createTelegramStore>;
 
@@ -281,134 +274,93 @@ export function createTelegramStore(db: Pick<ChatDb, "query">, hooks: { bumpSess
     return closed;
   }
 
-  // Lock the session row before inserting so a staff reply after an idle handback or /close
-  // atomically reopens the session to human mode. Retries of an already recorded (or legacy
-  // rejected) update_id do not insert a duplicate chat_messages row or reopen again; callers
-  // check getPendingAgentTelegramUpdate() to recover an unfinished outbound delivery.
-  async function addAgentMessage(session: ThreadSession, content: string, updateId: number) {
-    try {
-      const { rows } = await db.query<{ id: string | number | null; reopened: boolean }>(
-        `WITH target AS (
-           SELECT id, mode FROM chat_sessions WHERE id=$1 FOR UPDATE
-         ), eligible AS (
-           SELECT id, mode FROM target
-           WHERE NOT EXISTS (SELECT 1 FROM chat_telegram_rejections WHERE telegram_update_id=$3)
-             AND NOT EXISTS (SELECT 1 FROM chat_telegram_agent_updates WHERE telegram_update_id=$3)
-         ), m AS (
-           INSERT INTO chat_messages (session_id, role, content)
-           SELECT id, 'agent', $2 FROM eligible
-           RETURNING id
-         ), u AS (
-           INSERT INTO chat_telegram_agent_updates (telegram_update_id, message_id, reopened)
-           SELECT $3, id, ((SELECT mode FROM target) = 'ai') FROM m
-           RETURNING message_id
-         ), s AS (
-           UPDATE chat_sessions
-           SET last_message_at = now(),
-               last_message_id = GREATEST(COALESCE(last_message_id, 0), (SELECT id FROM m)),
-               mode = 'human',
-               shared_location = CASE WHEN mode = 'ai' THEN NULL ELSE shared_location END,
-               pending_action = CASE WHEN mode = 'ai' THEN NULL ELSE pending_action END,
-               pending_handoff = CASE WHEN mode = 'ai' THEN NULL ELSE pending_handoff END,
-               human_since = CASE WHEN mode = 'ai' THEN now() ELSE human_since END,
-               away_notice = CASE WHEN mode = 'ai' THEN NULL ELSE away_notice END
-           WHERE id = $1 AND EXISTS (SELECT 1 FROM u)
-         )
-         SELECT (SELECT id::bigint FROM m) AS id,
-                (EXISTS (SELECT 1 FROM u) AND (SELECT mode FROM target) = 'ai') AS reopened`,
-        [session.id, content, updateId],
-      );
-      const row = rows[0];
-      if (row?.id == null) return null;
-      if (row.reopened) bumpSessionEpoch(session.id);
-      return { id: Number(row.id), reopened: row.reopened };
-    } catch (err) {
-      const pgErr = err as { code?: string; constraint?: string };
-      if (pgErr.code === "23505" && pgErr.constraint === "chat_telegram_agent_updates_pkey") return null;
-      throw err;
-    }
-  }
 
 
-  async function getPendingAgentTelegramUpdate(
-    sessionId: string,
-    updateId: number,
-  ): Promise<PendingAgentTelegramUpdate | null> {
-    const { rows } = await db.query<{
-      id: string | number;
-      content: string;
-      reopened: boolean;
-      sent_parts: string | number;
-      failure_notified: boolean;
-    }>(
-      `SELECT u.message_id::bigint AS id, m.content, u.reopened, u.sent_parts, u.failure_notified
-       FROM chat_telegram_agent_updates u
-       JOIN chat_messages m ON m.id = u.message_id
-       WHERE u.telegram_update_id = $1
-         AND m.session_id = $2
-         AND u.delivery_status = 'pending'`,
-      [updateId, sessionId],
-    );
-    const row = rows[0];
-    if (!row) return null;
-    return {
-      id: Number(row.id),
-      content: row.content,
-      reopened: row.reopened,
-      sentParts: Number(row.sent_parts),
-      failureNotified: row.failure_notified,
-    };
-  }
 
-  async function recordAgentTelegramSentParts(updateId: number, sentParts: number) {
-    await db.query(
-      `UPDATE chat_telegram_agent_updates
-       SET sent_parts = GREATEST(sent_parts, $2)
-       WHERE telegram_update_id = $1 AND delivery_status = 'pending'`,
-      [updateId, sentParts],
-    );
-  }
 
-  async function claimAgentTelegramFailureNotice(updateId: number): Promise<boolean> {
-    const { rowCount } = await db.query(
-      `UPDATE chat_telegram_agent_updates
-       SET failure_notified = true
-       WHERE telegram_update_id = $1 AND failure_notified = false`,
+
+
+
+
+
+  // True when a staff update was already handled (recorded, or rejected by an earlier version).
+  async function agentUpdateSeen(updateId: number) {
+    const { rows } = await db.query(
+      `SELECT 1 FROM chat_telegram_agent_updates WHERE telegram_update_id = $1
+       UNION ALL SELECT 1 FROM chat_telegram_rejections WHERE telegram_update_id = $1 LIMIT 1`,
       [updateId],
+    );
+    return rows.length > 0;
+  }
+
+  // Remembers which stored staff reply a support-group update became.
+  async function recordAgentUpdate(updateId: number, messageId: number, reopened: boolean) {
+    await db.query(
+      `INSERT INTO chat_telegram_agent_updates (telegram_update_id, message_id, reopened) VALUES ($1, $2, $3)
+       ON CONFLICT (telegram_update_id) DO NOTHING`,
+      [updateId, messageId, reopened],
+    );
+  }
+
+  // Stores a webhook update before it is handled; an update already stored keeps its row.
+  async function storeInbound(updateId: number, payload: unknown) {
+    await db.query(
+      "INSERT INTO chat_telegram_inbound (telegram_update_id, payload) VALUES ($1, $2::jsonb) ON CONFLICT (telegram_update_id) DO NOTHING",
+      [updateId, JSON.stringify(payload)],
+    );
+  }
+
+  // Takes a pending update for handling unless another process handles it now (lease of lockMinutes).
+  // due: only when its retry is due (the sweeper); otherwise at once (a webhook delivery of the same update).
+  async function claimInbound(updateId: number, lockMinutes: number, due: boolean) {
+    const { rows } = await db.query<{ payload: unknown; attempts: number; age_ms: number }>(
+      `UPDATE chat_telegram_inbound
+       SET attempts = attempts + 1, locked_until = now() + make_interval(mins => $2)
+       WHERE telegram_update_id = $1 AND status = 'pending'
+         AND (locked_until IS NULL OR locked_until < now())
+         AND (NOT $3 OR next_attempt_at <= now())
+       RETURNING payload, attempts, (extract(epoch from now() - created_at) * 1000)::float8 AS age_ms`,
+      [updateId, lockMinutes, due],
+    );
+    return rows[0];
+  }
+
+  // The pending updates whose retry is due, oldest first (each is then claimed with claimInbound).
+  async function dueInbound(limit: number) {
+    const { rows } = await db.query<{ telegram_update_id: string }>(
+      `SELECT telegram_update_id::text FROM chat_telegram_inbound
+       WHERE status = 'pending' AND next_attempt_at <= now() AND (locked_until IS NULL OR locked_until < now())
+       ORDER BY next_attempt_at, telegram_update_id LIMIT $1`,
+      [limit],
+    );
+    return rows.map((r) => Number(r.telegram_update_id));
+  }
+
+  async function finishInbound(updateId: number) {
+    await db.query("UPDATE chat_telegram_inbound SET status = 'done', locked_until = NULL, last_error = NULL WHERE telegram_update_id = $1", [updateId]);
+  }
+
+  async function retryInbound(updateId: number, delaySeconds: number, error: string) {
+    await db.query(
+      `UPDATE chat_telegram_inbound
+       SET next_attempt_at = now() + make_interval(secs => $2), locked_until = NULL, last_error = $3
+       WHERE telegram_update_id = $1 AND status = 'pending'`,
+      [updateId, delaySeconds, error],
+    );
+  }
+
+  async function failInbound(updateId: number, error: string) {
+    const { rowCount } = await db.query(
+      "UPDATE chat_telegram_inbound SET status = 'failed', locked_until = NULL, last_error = $2 WHERE telegram_update_id = $1 AND status = 'pending'",
+      [updateId, error],
     );
     return rowCount === 1;
   }
 
-  async function resetAgentTelegramFailureNotice(updateId: number) {
-    await db.query(
-      `UPDATE chat_telegram_agent_updates
-       SET failure_notified = false
-       WHERE telegram_update_id = $1`,
-      [updateId],
-    );
-  }
-
-  async function completeAgentTelegramUpdate(updateId: number) {
-    await db.query(
-      `UPDATE chat_telegram_agent_updates
-       SET delivery_status = 'sent'
-       WHERE telegram_update_id = $1`,
-      [updateId],
-    );
-  }
-
-  async function failAgentTelegramUpdate(updateId: number) {
-    await db.query(
-      `UPDATE chat_telegram_agent_updates
-       SET delivery_status = 'failed'
-       WHERE telegram_update_id = $1`,
-      [updateId],
-    );
-  }
-
-  async function purgeTelegramUpdates(retentionDays: number) {
-    await db.query("DELETE FROM chat_telegram_customer_updates WHERE created_at < now() - make_interval(days => $1)", [retentionDays]);
-  }
-
-  return { ensureTelegramSession, getSessionByTelegramChat, getCustomerTelegramUpdate, claimCustomerTelegramUpdate, setCustomerTelegramUpdateKind, markCustomerTelegramHandoffDone, saveCustomerTelegramReply, addCustomerTelegramUserMessage, recordCustomerTelegramSentParts, completeCustomerTelegramUpdate, failCustomerTelegramUpdate, sessionByThread, closeFromTelegram, addAgentMessage, getPendingAgentTelegramUpdate, recordAgentTelegramSentParts, claimAgentTelegramFailureNotice, resetAgentTelegramFailureNotice, completeAgentTelegramUpdate, failAgentTelegramUpdate, purgeTelegramUpdates };
+  return {
+    ensureTelegramSession, getSessionByTelegramChat, getCustomerTelegramUpdate, claimCustomerTelegramUpdate,
+    setCustomerTelegramUpdateKind, markCustomerTelegramHandoffDone, saveCustomerTelegramReply, addCustomerTelegramUserMessage,
+    recordCustomerTelegramSentParts, completeCustomerTelegramUpdate, failCustomerTelegramUpdate, sessionByThread, closeFromTelegram,
+    agentUpdateSeen, recordAgentUpdate, storeInbound, claimInbound, dueInbound, finishInbound, retryInbound, failInbound,
+  };
 }

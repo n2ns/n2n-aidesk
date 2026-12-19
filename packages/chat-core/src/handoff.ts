@@ -1,5 +1,5 @@
 import { extractCustomerContact, stripContactFromLabel } from "./contact.js";
-import { agentOf, capabilitiesOf, customerOf, presenceOf, type ChatContext } from "./context.js";
+import { agentOf, capabilitiesOf, presenceOf, type ChatContext } from "./context.js";
 import type { Channel, Place, StoredMessage } from "./store.js";
 
 // Passes a customer's message to the person answering the conversation (its handoff thread).
@@ -180,8 +180,8 @@ export function createHandoffs(ctx: ChatContext) {
     ].join("\n");
   }
 
-  // Records a staff reply: atomically stores it (reopening the session to human mode if it was with the AI), then
-  // delivers it through the session's customer channel and updates presence. Throws if the session has no handoff thread.
+  // Records a staff reply: atomically stores it with its delivery row (reopening the session to human mode if it was
+  // with the AI), wakes the outbox and updates presence. Throws if the session has no handoff thread.
   async function recordAgentReply(
     sessionId: string,
     content: string,
@@ -199,19 +199,8 @@ export function createHandoffs(ctx: ChatContext) {
       publish(id, { type: "mode", mode: "human" });
       presence?.handedOver(id);
     }
-    const customer = customerOf(ctx, saved.channel);
-    if (customer) {
-      try {
-        await customer.deliver({ sessionId: id }, { id: saved.id, content }, { sentParts: 0, onPart: async () => {} });
-        ctx.emit({ type: "agent_reply_delivered", sessionId: id, channel: saved.channel, messageId: saved.id });
-      } catch (err) {
-        ctx.logger.error(err);
-        ctx.emit({
-          type: "delivery_failed", sessionId: id, channel: saved.channel, messageId: saved.id,
-          error: String((err as Error)?.message ?? err).slice(0, 200),
-        });
-      }
-    }
+    // the reply was stored with its delivery row; the outbox sends it
+    ctx.outbox.kick();
     if (!saved.reopened) await presence?.agentReplied(id);
     return { id: saved.id, reopened: saved.reopened };
   }

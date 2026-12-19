@@ -38,6 +38,13 @@ export const chat = createChat({
 });
 export const ctx = chatContext(chat);
 const web = (ctx.customers.get("web") as any)[WEB_INTERNALS] as { presence: any; routes: any };
+ctx.outbox.start();
+
+// Sends the staff replies waiting in the outbox now.
+export async function deliverNow() {
+  ctx.outbox.kick();
+  await ctx.outbox.drained();
+}
 
 export function useFixture(runtime: Runtime) {
   Object.assign(fixture, runtime);

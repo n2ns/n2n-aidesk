@@ -8,7 +8,7 @@ import { createTelegramBot, DEFAULT_TELEGRAM_TIMEOUT_MS } from "../dist/bot.js";
 import { DEFAULT_TELEGRAM_NOTICES, type TelegramBotTexts } from "../dist/settings.js";
 import { telegramWebhook as createTelegramWebhook } from "../dist/webhook.js";
 import {
-  addAgentMessage, chat, handoff, purgeTelegramUpdates, resetTelegramChat, resetWebhookReminders, sessionEpoch, setTelegramChat,
+  chat, chatEvents, deliverDue, deliverNow, handoff, purgeTelegramUpdates, retryStoredUpdates, resetTelegramChat, resetWebhookReminders, sessionEpoch, setTelegramChat,
   stopPresence, streamClosed, streamOpened, subscribe, telegramChannel, telegramChat, telegramWebhook, useChatRuntime,
 } from "./fixture.ts";
 type ChatRuntime = Parameters<typeof useChatRuntime>[0];
@@ -521,7 +521,49 @@ test("a first private /start picks the site language that matches the Telegram l
   }
 });
 
-test("telegram store reads the shared @n2ns/chat-core runtime singleton", async () => {
+test("the webhook answers 500 only when the update could not be stored, and 200 when its handling fails", async () => {
+  resetTelegramChat();
+  let failStore = true;
+  let failHandling = true;
+  const bot = {
+    call: async () => ({}),
+    createTopic: async () => 1,
+    editTopic: async () => {},
+    sendToTopic: async () => {},
+    sendToChat: async () => { if (failHandling) throw new Error("network down"); },
+    sendLocationToTopic: async () => {},
+  };
+  useChatRuntime({
+    db: {
+      async query(text: string) {
+        if (failStore && text.startsWith("INSERT INTO chat_telegram_inbound")) throw new Error("database down");
+        return { rows: [], rowCount: 0 };
+      },
+      connect: async () => { throw new Error("unused"); },
+    },
+    turn: { locales: ["en"] },
+  } as unknown as ChatRuntime);
+  setTelegramChat({ bot, webhookSecret: "store-secret", supportChatId: "-100321", botTexts: { welcome: { en: "Hi" }, unsupported: { en: "U" }, unavailable: { en: "N" }, humanActive: { en: "H" }, myLocation: { en: "L" } } });
+  const app = Fastify();
+  await app.register(telegramWebhook);
+  const post = () => app.inject({
+    method: "POST",
+    url: "/telegram/webhook",
+    headers: { "x-telegram-bot-api-secret-token": "store-secret" },
+    payload: { update_id: 77, message: { chat: { id: -100321, type: "supergroup" }, from: { id: 5, is_bot: false }, text: "hello" } },
+  });
+  try {
+    assert.equal((await post()).statusCode, 500, "an update that was not stored makes Telegram redeliver it");
+    failStore = false;
+    assert.equal((await post()).statusCode, 200, "a stored update answers 200 even when its handling fails");
+  } finally {
+    await app.close();
+    resetTelegramChat();
+    useChatRuntime({ turn: { locales: ["en", "fr"] } } as unknown as ChatRuntime);
+  }
+});
+
+test("the Telegram purge deletes the chat's own Telegram records older than the retention horizon", async () => {
   const queries: string[] = [];
   useChatRuntime({
     db: {
@@ -533,16 +575,17 @@ test("telegram store reads the shared @n2ns/chat-core runtime singleton", async 
   } as unknown as ChatRuntime);
 
   await purgeTelegramUpdates();
-  assert.equal(queries.length, 1);
+  assert.equal(queries.length, 2);
   assert.match(queries[0], /chat_telegram_customer_updates/);
+  assert.match(queries[1], /chat_telegram_inbound/);
 });
 
 const testDbUrl = process.env.CHAT_TELEGRAM_TEST_DATABASE_URL;
 
 test("private delivery retries, mid-processing recovery, concurrent duplicates, and agent idempotency against PostgreSQL migrations", { skip: !testDbUrl }, async () => {
   const pool = new pg.Pool({ connectionString: testDbUrl });
-  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8");
-  const mig0001 = readFileSync(new URL("../migrations/0001_telegram.sql", import.meta.url), "utf8");
+  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8");
+  const mig0001 = readFileSync(new URL("../migrations/0001_telegram.sql", import.meta.url), "utf8") + readFileSync(new URL("../migrations/0002_inbound_outbox.sql", import.meta.url), "utf8");
 
   const coreSettings: CoreChatSettings = {
     ipDaily: 20,
@@ -720,7 +763,7 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
       update_id: 3001,
       message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false, language_code: "en" }, text: "/start" },
     });
-    assert.equal(startFail.statusCode, 500);
+    assert.equal(startFail.statusCode, 200);
     assert.equal(sentToChat.length, 0);
 
     const { rows: [startPending] } = await pool.query<{ status: string; reply: string | null }>(
@@ -748,7 +791,7 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
       update_id: 3002,
       message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "Hello AI" },
     });
-    assert.equal(aiFail.statusCode, 500);
+    assert.equal(aiFail.statusCode, 200);
     assert.equal(llmCalls, 1);
     assert.equal(sentToChat.length, 1);
 
@@ -803,7 +846,7 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
       update_id: 3010,
       message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "Question A" },
     });
-    assert.equal(turnAFail.statusCode, 500);
+    assert.equal(turnAFail.statusCode, 200);
     const llmAfterA = llmCalls;
 
     const turnBOk = await postUpdate({
@@ -833,7 +876,7 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
       update_id: 3015,
       message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "AI then human" },
     });
-    assert.equal(aiBeforeHumanFail.statusCode, 500);
+    assert.equal(aiBeforeHumanFail.statusCode, 200);
     const { rows: [row3015Pending] } = await pool.query<{ status: string; kind: string | null; reply: string | null }>(
       "SELECT status, kind, reply FROM chat_telegram_customer_updates WHERE telegram_update_id = 3015",
     );
@@ -845,7 +888,7 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
       update_id: 3012,
       message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "Before handoff" },
     });
-    assert.equal(preHandoffFail.statusCode, 500);
+    assert.equal(preHandoffFail.statusCode, 200);
 
     const { rows: [sessionRow] } = await pool.query<{ session_id: string }>(
       "SELECT session_id FROM chat_telegram_customers WHERE telegram_chat_id = 1001",
@@ -909,7 +952,7 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
       update_id: 3013,
       message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "Human msg 1" },
     });
-    assert.equal(forwardFail.statusCode, 500);
+    assert.equal(forwardFail.statusCode, 200);
     assert.equal(sentToChat.length, chatCountBeforeHuman, "must not send unavailable on forwarding failure");
     const { rows: [row3013Pending] } = await pool.query<{ status: string; kind: string | null; reply: string | null }>(
       "SELECT status, kind, reply FROM chat_telegram_customer_updates WHERE telegram_update_id = 3013",
@@ -938,7 +981,7 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
       update_id: 3014,
       message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "Human msg 2" },
     });
-    assert.equal(dbFailAfterForward.statusCode, 500);
+    assert.equal(dbFailAfterForward.statusCode, 200);
     assert.equal(
       sentToTopic.filter((m) => m.text === "Customer: Human msg 2").length,
       topicCountBefore3014,
@@ -972,7 +1015,7 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
       update_id: 3016,
       message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "Human then AI" },
     });
-    assert.equal(forwardBeforeAiFail.statusCode, 500);
+    assert.equal(forwardBeforeAiFail.statusCode, 200);
 
     await pool.query("UPDATE chat_sessions SET mode = 'ai' WHERE id = $1", [sessionRow.session_id]);
     const llmBefore3016Retry = llmCalls;
@@ -1005,8 +1048,10 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
         text: "Staff reply one",
       },
     });
-    assert.equal(agentFirst.statusCode, 500);
-    assert.ok(sentToTopic.some((m) => m.threadId === threadId && m.text === DEFAULT_TELEGRAM_NOTICES.deliveryFailed));
+    // the reply is stored with its delivery row; the failed send waits in the outbox for its retry
+    assert.equal(agentFirst.statusCode, 200);
+    await deliverNow();
+    assert.ok(!sentToChat.some((m) => m.text === "Staff reply one"));
 
     const agentRetry = await postUpdate({
       update_id: 4001,
@@ -1018,7 +1063,9 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
       },
     });
     assert.equal(agentRetry.statusCode, 200);
+    await deliverDue();
     assert.deepEqual(sentToChat.at(-1), { chatId: 1001, text: "Staff reply one" });
+    assert.equal(sentToChat.filter((m) => m.text === "Staff reply one").length, 1);
 
     // 6. Private Telegram history passes through turn.historyContent so stored map links do not re-enter the model.
     capturedLlmMessages.length = 0;
@@ -1050,14 +1097,10 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
     );
     assert.equal(agentMsgs.length, 1, "redelivered staff update must not insert duplicate agent message");
 
-    // 7. addAgentMessage supports bigint chat_messages.id values exceeding 32-bit INT4 max.
+    // 7. Staff replies support bigint chat_messages.id values exceeding 32-bit INT4 max.
     await pool.query("SELECT setval(pg_get_serial_sequence('chat_messages', 'id'), 3000000000, false)");
-    const bigReply = await addAgentMessage(
-      { id: sessionRow.session_id, channel: "telegram", mode: "human", human_since: null, telegram_chat_id: 1001 },
-      "Bigint reply",
-      4002,
-    );
-    assert.deepEqual(bigReply, { id: 3_000_000_000, reopened: false });
+    const bigReply = await chat.agentReply(String(threadId), "Bigint reply", "telegram:4002");
+    assert.deepEqual(bigReply, { kind: "stored", sessionId: sessionRow.session_id, messageId: 3_000_000_000, reopened: false });
   } finally {
     await app.close();
     resetTelegramChat();
@@ -1071,8 +1114,8 @@ test("multi-part long replies and forwards persist sent_parts so retries deliver
   await admin.connect();
   await admin.query(`CREATE SCHEMA ${schema}`);
   const scopedPool = new pg.Pool({ connectionString: testDbUrl, options: `-c search_path=${schema}` });
-  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8");
-  const mig0001 = readFileSync(new URL("../migrations/0001_telegram.sql", import.meta.url), "utf8");
+  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8");
+  const mig0001 = readFileSync(new URL("../migrations/0001_telegram.sql", import.meta.url), "utf8") + readFileSync(new URL("../migrations/0002_inbound_outbox.sql", import.meta.url), "utf8");
 
   const part1 = "a".repeat(3000);
   const part2 = "b".repeat(3000);
@@ -1199,7 +1242,7 @@ test("multi-part long replies and forwards persist sent_parts so retries deliver
       update_id: 6001,
       message: { chat: { id: 3001, type: "private" }, from: { id: 3001, is_bot: false }, text: "Give long answer" },
     });
-    assert.equal(r1.statusCode, 500);
+    assert.equal(r1.statusCode, 200);
     assert.deepEqual(sentPartsToChat, [part1]);
     const { rows: [row6001Mid] } = await scopedPool.query<{ status: string; sent_parts: number }>(
       "SELECT status, sent_parts FROM chat_telegram_customer_updates WHERE telegram_update_id = 6001",
@@ -1230,7 +1273,7 @@ test("multi-part long replies and forwards persist sent_parts so retries deliver
       update_id: 6003,
       message: { chat: { id: 3001, type: "private" }, from: { id: 3001, is_bot: false }, text: longUserText },
     });
-    assert.equal(f1.statusCode, 500);
+    assert.equal(f1.statusCode, 200);
     assert.deepEqual(sentPartsToTopic, [`Customer: ${fwdPart1}`]);
     const { rows: [row6003Mid] } = await scopedPool.query<{ status: string; sent_parts: number }>(
       "SELECT status, sent_parts FROM chat_telegram_customer_updates WHERE telegram_update_id = 6003",
@@ -1349,8 +1392,8 @@ test("defects 1, 2, and 5: atomic user message binding, /human handoff stage rec
   await admin.connect();
   await admin.query(`CREATE SCHEMA ${schema}`);
   const scopedPool = new pg.Pool({ connectionString: testDbUrl, options: `-c search_path=${schema}` });
-  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8");
-  const mig0001 = readFileSync(new URL("../migrations/0001_telegram.sql", import.meta.url), "utf8");
+  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8");
+  const mig0001 = readFileSync(new URL("../migrations/0001_telegram.sql", import.meta.url), "utf8") + readFileSync(new URL("../migrations/0002_inbound_outbox.sql", import.meta.url), "utf8");
 
   let failNextUserBinding = false;
   let failNextReplySave = false;
@@ -1488,7 +1531,7 @@ test("defects 1, 2, and 5: atomic user message binding, /human handoff stage rec
         update_id: 7101,
         message: { chat: { id: 4001, type: "private" }, from: { id: 4001, is_bot: false }, text: "/human help" },
       });
-      assert.equal(first.statusCode, 500);
+      assert.equal(first.statusCode, 200);
       assert.equal(sentToTopic.length, 1, "handoff summary should have been posted once");
       assert.match(sentToTopic[0].text, /user: help/);
 
@@ -1515,7 +1558,7 @@ test("defects 1, 2, and 5: atomic user message binding, /human handoff stage rec
         update_id: 7102,
         message: { chat: { id: 4001, type: "private" }, from: { id: 4001, is_bot: false }, text: "Atomic human msg" },
       });
-      assert.equal(failRes.statusCode, 500);
+      assert.equal(failRes.statusCode, 200);
       assert.equal(sentToTopic.length, 0);
       const { rows: midRows } = await scopedPool.query(
         `SELECT m.id FROM chat_messages m
@@ -1549,16 +1592,12 @@ test("defects 1, 2, and 5: atomic user message binding, /human handoff stage rec
       const threadId = Number(sess.handoff_thread);
       sentToChat.length = 0;
 
-      // Simulate process crash right after addAgentMessage commits and before sendToChat runs.
-      const committed = await addAgentMessage(
-        { id: sess.id, channel: "telegram", mode: "human", human_since: null, telegram_chat_id: 4001 },
-        "Recovered staff reply",
-        7201,
-      );
-      assert.ok(committed !== null);
-      assert.equal(sentToChat.length, 0);
+      // The reply of update 7201 is stored (as if the process stopped right after); the outbox delivers it once.
+      const committed = await chat.agentReply(String(threadId), "Recovered staff reply", "telegram:7201");
+      assert.equal(committed.kind, "stored");
+      await deliverNow();
 
-      // Redelivery of update 7201 must deliver the reply to the customer without duplicating chat_messages.
+      // Redelivery of update 7201 stores and sends nothing more.
       const redeliver1 = await post({
         update_id: 7201,
         message: {
@@ -1605,9 +1644,10 @@ test("defects 1, 2, and 5: atomic user message binding, /human handoff stage rec
           text: longStaffText,
         },
       });
-      assert.equal(partFail.statusCode, 500);
+      assert.equal(partFail.statusCode, 200);
+      await deliverNow();
       assert.deepEqual(sentToChat, [{ chatId: 4001, text: p1 }]);
-      assert.ok(sentToTopic.some((m) => m.text === DEFAULT_TELEGRAM_NOTICES.deliveryFailed));
+      assert.equal(sentToTopic.length, 0, "a transient failure tells staff nothing");
 
       const partRetry = await post({
         update_id: 7202,
@@ -1619,6 +1659,7 @@ test("defects 1, 2, and 5: atomic user message binding, /human handoff stage rec
         },
       });
       assert.equal(partRetry.statusCode, 200);
+      await deliverDue();
       assert.deepEqual(sentToChat, [{ chatId: 4001, text: p1 }, { chatId: 4001, text: p2 }]);
 
       const partDone = await post({
@@ -1631,6 +1672,7 @@ test("defects 1, 2, and 5: atomic user message binding, /human handoff stage rec
         },
       });
       assert.equal(partDone.statusCode, 200);
+      await deliverDue();
       assert.equal(sentToChat.length, 2);
     });
   } finally {
@@ -1648,8 +1690,8 @@ test("re-review defects 1-4: handoff completion, lost note delivery, web recover
   await admin.connect();
   await admin.query(`CREATE SCHEMA ${schema}`);
   const scopedPool = new pg.Pool({ connectionString: testDbUrl, options: `-c search_path=${schema}` });
-  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8");
-  const mig0001 = readFileSync(new URL("../migrations/0001_telegram.sql", import.meta.url), "utf8");
+  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8");
+  const mig0001 = readFileSync(new URL("../migrations/0001_telegram.sql", import.meta.url), "utf8") + readFileSync(new URL("../migrations/0002_inbound_outbox.sql", import.meta.url), "utf8");
 
   let failNextReplySave = false;
   let failNextAgentComplete = false;
@@ -1791,7 +1833,7 @@ test("re-review defects 1-4: handoff completion, lost note delivery, web recover
         update_id: 8101,
         message: { chat: { id: 5001, type: "private" }, from: { id: 5001, is_bot: false }, text: "/human again" },
       });
-      assert.equal(first.statusCode, 500);
+      assert.equal(first.statusCode, 200);
       assert.equal(sentToTopic.length, 1);
       assert.match(sentToTopic[0].text, /user: again/);
 
@@ -1860,6 +1902,7 @@ test("re-review defects 1-4: handoff completion, lost note delivery, web recover
         },
       });
       assert.equal(staffReopen.statusCode, 200);
+      await deliverNow();
       sentToChat.length = 0;
       sentToTopic.length = 0;
 
@@ -1914,7 +1957,7 @@ test("re-review defects 1-4: handoff completion, lost note delivery, web recover
             text: "Web staff reply",
           },
         });
-        assert.equal(first.statusCode, 500);
+        assert.equal(first.statusCode, 200);
 
         const closeRes = await post({
           update_id: 8202,
@@ -1950,9 +1993,9 @@ test("re-review defects 1-4: handoff completion, lost note delivery, web recover
       }
     });
 
-    // Re-review defect 4: multi-part staff message to Telegram customer failing on part 2 must return non-2xx
-    // so Telegram retries, notify staff only once per update, and resume remaining parts on redelivery.
-    await t.test("re-review defect 4: pending staff Telegram delivery returns 500, notifies staff once, and resumes on retry", async () => {
+    // Re-review defect 4 (outbox): a multi-part staff message to a Telegram customer failing on part 2 is stored with
+    // its delivery row (the webhook answers 200), waits in the outbox without telling staff, and resumes after part 1.
+    await t.test("re-review defect 4: a staff reply failing on part 2 waits in the outbox and resumes after part 1", async () => {
       const p1 = "p".repeat(3000);
       const p2 = "q".repeat(2000);
       const longStaffText = `${p1}\n${p2}`;
@@ -1960,8 +2003,7 @@ test("re-review defects 1-4: handoff completion, lost note delivery, web recover
       sentToTopic.length = 0;
       failChatTextTarget = p2;
       failChatTextRemaining = 2;
-
-      const attempt1 = await post({
+      const update = {
         update_id: 8301,
         message: {
           chat: { id: -100850, type: "supergroup" },
@@ -1969,62 +2011,33 @@ test("re-review defects 1-4: handoff completion, lost note delivery, web recover
           from: { id: 99, is_bot: false },
           text: longStaffText,
         },
-      });
-      assert.ok(attempt1.statusCode >= 500, `expected non-2xx while delivery is pending, got ${attempt1.statusCode}`);
+      };
+
+      assert.equal((await post(update)).statusCode, 200);
+      await deliverNow();
       assert.deepEqual(sentToChat, [{ chatId: 5001, text: p1 }]);
-      assert.equal(
-        sentToTopic.filter((m) => m.text === DEFAULT_TELEGRAM_NOTICES.deliveryFailed).length,
-        1,
-        "staff should be notified on the first delivery failure",
-      );
+      assert.equal(sentToTopic.length, 0, "a transient failure tells staff nothing");
 
-      // Second attempt fails again: must still return non-2xx, must NOT resend p1, and must NOT notify staff a second time.
-      const attempt2 = await post({
-        update_id: 8301,
-        message: {
-          chat: { id: -100850, type: "supergroup" },
-          message_thread_id: tgThreadId,
-          from: { id: 99, is_bot: false },
-          text: longStaffText,
-        },
-      });
-      assert.ok(attempt2.statusCode >= 500, `expected non-2xx on repeated failure, got ${attempt2.statusCode}`);
+      // A redelivered update stores nothing new; the outbox retry fails again and does not resend part 1.
+      assert.equal((await post(update)).statusCode, 200);
+      await deliverDue();
       assert.deepEqual(sentToChat, [{ chatId: 5001, text: p1 }], "retry must skip already-sent part 1");
-      assert.equal(
-        sentToTopic.filter((m) => m.text === DEFAULT_TELEGRAM_NOTICES.deliveryFailed).length,
-        1,
-        "staff failure notice must be sent only once per update",
-      );
 
-      // Third attempt succeeds: sends only p2, marks sent, returns 200.
-      const attempt3 = await post({
-        update_id: 8301,
-        message: {
-          chat: { id: -100850, type: "supergroup" },
-          message_thread_id: tgThreadId,
-          from: { id: 99, is_bot: false },
-          text: longStaffText,
-        },
-      });
-      assert.equal(attempt3.statusCode, 200);
+      // The next retry sends only part 2.
+      await deliverDue();
       assert.deepEqual(sentToChat, [{ chatId: 5001, text: p1 }, { chatId: 5001, text: p2 }]);
-      const { rows: [agentRow] } = await scopedPool.query<{ delivery_status: string; sent_parts: number }>(
-        "SELECT delivery_status, sent_parts FROM chat_telegram_agent_updates WHERE telegram_update_id = 8301",
+      const { rows: [delivery] } = await scopedPool.query<{ status: string; sent_parts: number }>(
+        `SELECT d.status, d.sent_parts FROM chat_deliveries d
+         JOIN chat_telegram_agent_updates u ON u.message_id = d.message_id WHERE u.telegram_update_id = 8301`,
       );
-      assert.deepEqual(agentRow, { delivery_status: "sent", sent_parts: 2 });
+      assert.deepEqual(delivery, { status: "sent", sent_parts: 2 });
 
-      // Fourth attempt after sent is a 200 no-op.
-      const attempt4 = await post({
-        update_id: 8301,
-        message: {
-          chat: { id: -100850, type: "supergroup" },
-          message_thread_id: tgThreadId,
-          from: { id: 99, is_bot: false },
-          text: longStaffText,
-        },
-      });
-      assert.equal(attempt4.statusCode, 200);
+      // A delivery after sent is a 200 no-op.
+      assert.equal((await post(update)).statusCode, 200);
+      await deliverDue();
       assert.equal(sentToChat.length, 2);
+      const { rows: agentRows } = await scopedPool.query("SELECT id FROM chat_messages WHERE role = 'agent' AND content = $1", [longStaffText]);
+      assert.equal(agentRows.length, 1);
     });
   } finally {
     await app.close();
@@ -2041,8 +2054,8 @@ test("re-review round 2 defects 1-3: permanent vs transient errors, handoff dedu
   await admin.connect();
   await admin.query(`CREATE SCHEMA ${schema}`);
   const scopedPool = new pg.Pool({ connectionString: testDbUrl, options: `-c search_path=${schema}` });
-  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8");
-  const mig0001 = readFileSync(new URL("../migrations/0001_telegram.sql", import.meta.url), "utf8");
+  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8");
+  const mig0001 = readFileSync(new URL("../migrations/0001_telegram.sql", import.meta.url), "utf8") + readFileSync(new URL("../migrations/0002_inbound_outbox.sql", import.meta.url), "utf8");
 
   let nextTopicId = 900;
   let nextChatError: { status: number; error_code: number; description: string; parameters?: { retry_after?: number } } | null = null;
@@ -2200,10 +2213,10 @@ test("re-review round 2 defects 1-3: permanent vs transient errors, handoff dedu
       payload,
     });
 
-    // Defect 1: Permanent Telegram errors (403/400) mark terminal failed status and return 200;
-    // transient errors (429/5xx) stay pending and return 500.
-    await t.test("defect 1: permanent 403/400 errors are terminal (200) while transient 429 stays retryable (500)", async () => {
-      // 1a. Private customer reply fails with permanent 400 chat not found -> 200 + terminal status, redelivery is no-op.
+    // Defect 1: a permanent Telegram error (403/400) ends a private reply or a staff delivery for good, with one staff
+    // notice for the staff reply; a transient 429 waits for its retry_after in the outbox. The webhook always answers 200.
+    await t.test("defect 1: permanent 403/400 errors are terminal while a transient 429 is retried by the outbox", async () => {
+      // 1a. Private customer reply fails with permanent 400 chat not found -> terminal status, redelivery is no-op.
       sentToChat.length = 0;
       nextChatError = { status: 400, error_code: 400, description: "Bad Request: chat not found" };
       const privPerm = await post({
@@ -2235,70 +2248,43 @@ test("re-review round 2 defects 1-3: permanent vs transient errors, handoff dedu
          WHERE tc.telegram_chat_id = 6001`,
       );
       const threadId = Number(sess.handoff_thread);
+      const staffUpdate = (id: number, text: string) => ({
+        update_id: id,
+        message: { chat: { id: -100900, type: "supergroup" }, message_thread_id: threadId, from: { id: 99, is_bot: false }, text },
+      });
+      const deliveryOf = async (text: string) => (await scopedPool.query<{ status: string }>(
+        "SELECT d.status FROM chat_deliveries d JOIN chat_messages m ON m.id = d.message_id WHERE m.content = $1",
+        [text],
+      )).rows[0]?.status;
 
-      // 1b. Staff reply fails with permanent 403 bot blocked -> 200, delivery_status='failed', staff notified once.
+      // 1b. Staff reply fails with permanent 403 bot blocked -> delivery failed, staff notified once.
       sentToChat.length = 0;
       sentToTopic.length = 0;
       nextChatError = { status: 403, error_code: 403, description: "Forbidden: bot was blocked by the user" };
-      const staffBlocked = await post({
-        update_id: 9103,
-        message: {
-          chat: { id: -100900, type: "supergroup" },
-          message_thread_id: threadId,
-          from: { id: 99, is_bot: false },
-          text: "Blocked reply",
-        },
-      });
-      assert.equal(staffBlocked.statusCode, 200, "permanent 403 bot blocked must return 200");
-      assert.deepEqual(sentToTopic.map((m) => m.text), [DEFAULT_TELEGRAM_NOTICES.deliveryFailed]);
-      const { rows: [blockedRow] } = await scopedPool.query<{ delivery_status: string; failure_notified: boolean }>(
-        "SELECT delivery_status, failure_notified FROM chat_telegram_agent_updates WHERE telegram_update_id = 9103",
-      );
-      assert.deepEqual(blockedRow, { delivery_status: "failed", failure_notified: true });
-
-      const staffBlockedRetry = await post({
-        update_id: 9103,
-        message: {
-          chat: { id: -100900, type: "supergroup" },
-          message_thread_id: threadId,
-          from: { id: 99, is_bot: false },
-          text: "Blocked reply",
-        },
-      });
-      assert.equal(staffBlockedRetry.statusCode, 200);
+      assert.equal((await post(staffUpdate(9103, "Blocked reply"))).statusCode, 200);
+      await deliverNow();
+      assert.equal(await deliveryOf("Blocked reply"), "failed");
+      assert.deepEqual(sentToTopic.map((m) => m.text), ["The message was saved, but it could not be delivered to the customer."]);
+      assert.equal((await post(staffUpdate(9103, "Blocked reply"))).statusCode, 200);
+      await deliverDue();
       assert.equal(sentToChat.length, 0);
       assert.equal(sentToTopic.length, 1);
 
-      // 1c. Transient 429 rate-limit stays pending, returns 500, and succeeds on retry.
+      // 1c. Transient 429 stays pending until its retry and is then delivered.
       sentToChat.length = 0;
       sentToTopic.length = 0;
       nextChatError = { status: 429, error_code: 429, description: "Too Many Requests: retry after 1", parameters: { retry_after: 1 } };
-      const staff429 = await post({
-        update_id: 9104,
-        message: {
-          chat: { id: -100900, type: "supergroup" },
-          message_thread_id: threadId,
-          from: { id: 99, is_bot: false },
-          text: "Rate limited reply",
-        },
-      });
-      assert.equal(staff429.statusCode, 500, "transient 429 error must return 500 for retry");
-      const { rows: [row429Pending] } = await scopedPool.query<{ delivery_status: string }>(
-        "SELECT delivery_status FROM chat_telegram_agent_updates WHERE telegram_update_id = 9104",
+      assert.equal((await post(staffUpdate(9104, "Rate limited reply"))).statusCode, 200);
+      await deliverNow();
+      assert.equal(await deliveryOf("Rate limited reply"), "pending");
+      const { rows: [waiting] } = await scopedPool.query<{ waits: boolean }>(
+        "SELECT d.next_attempt_at > now() + interval '500 milliseconds' AS waits FROM chat_deliveries d JOIN chat_messages m ON m.id = d.message_id WHERE m.content = 'Rate limited reply'",
       );
-      assert.equal(row429Pending.delivery_status, "pending");
-
-      const staff429Retry = await post({
-        update_id: 9104,
-        message: {
-          chat: { id: -100900, type: "supergroup" },
-          message_thread_id: threadId,
-          from: { id: 99, is_bot: false },
-          text: "Rate limited reply",
-        },
-      });
-      assert.equal(staff429Retry.statusCode, 200);
+      assert.equal(waiting.waits, true, "a 429 waits for its retry_after");
+      await deliverDue();
+      assert.equal(await deliveryOf("Rate limited reply"), "sent");
       assert.deepEqual(sentToChat, [{ chatId: 6001, text: "Rate limited reply" }]);
+      assert.equal(sentToTopic.length, 0);
     });
 
     // Defect 2a: handoff() posts summary with humanNote, then markCustomerTelegramHandoffDone fails ->
@@ -2311,7 +2297,7 @@ test("re-review round 2 defects 1-3: permanent vs transient errors, handoff dedu
         update_id: 9201,
         message: { chat: { id: 6002, type: "private" }, from: { id: 6002, is_bot: false }, text: "/human coveredNote" },
       });
-      assert.equal(first.statusCode, 500);
+      assert.equal(first.statusCode, 200);
       assert.equal(sentToTopic.length, 1);
       assert.match(sentToTopic[0].text, /user: coveredNote/);
 
@@ -2344,108 +2330,6 @@ test("re-review round 2 defects 1-3: permanent vs transient errors, handoff dedu
       assert.equal(sentToTopic.length, 2, "expected concurrent summary plus forwarded concurrentNote");
       assert.equal(sentToTopic[1].text, "Customer: concurrentNote");
       assert.deepEqual(sentToChat, [{ chatId: 6003, text: "Connecting you to support." }]);
-    });
-
-    // Defect 3a & 3b: failure_notified is only set after sendToTopic succeeds; and after /close,
-    // a failed recovery posts deliveryFailed rather than reopenedDeliveryFailed.
-    await t.test("defect 3a & 3b: failure_notified waits for sendToTopic success and post-/close failure avoids reopenedDeliveryFailed", async () => {
-      const { rows: [sess] } = await scopedPool.query<{ id: string; handoff_thread: string }>(
-        `SELECT s.id, s.handoff_thread FROM chat_sessions s
-         JOIN chat_telegram_customers tc ON tc.session_id = s.id
-         WHERE tc.telegram_chat_id = 6002`,
-      );
-      const threadId = Number(sess.handoff_thread);
-
-      // 3a: Both sendToChat and the deliveryFailed notice fail on attempt 1 -> failure_notified must remain false.
-      sentToChat.length = 0;
-      sentToTopic.length = 0;
-      nextChatError = { status: 503, error_code: 503, description: "Service Unavailable" };
-      failNextTopicNotice = true;
-      const a1 = await post({
-        update_id: 9301,
-        message: {
-          chat: { id: -100900, type: "supergroup" },
-          message_thread_id: threadId,
-          from: { id: 99, is_bot: false },
-          text: "Notice retry test",
-        },
-      });
-      assert.equal(a1.statusCode, 500);
-      assert.equal(sentToTopic.length, 0);
-      const { rows: [rowA1] } = await scopedPool.query<{ failure_notified: boolean }>(
-        "SELECT failure_notified FROM chat_telegram_agent_updates WHERE telegram_update_id = 9301",
-      );
-      assert.equal(rowA1.failure_notified, false, "failure_notified must stay false when posting the notice failed");
-
-      // Attempt 2: sendToChat still fails, notice succeeds -> staff IS notified and failure_notified becomes true.
-      nextChatError = { status: 503, error_code: 503, description: "Service Unavailable" };
-      const a2 = await post({
-        update_id: 9301,
-        message: {
-          chat: { id: -100900, type: "supergroup" },
-          message_thread_id: threadId,
-          from: { id: 99, is_bot: false },
-          text: "Notice retry test",
-        },
-      });
-      assert.equal(a2.statusCode, 500);
-      assert.deepEqual(sentToTopic.map((m) => m.text), [DEFAULT_TELEGRAM_NOTICES.deliveryFailed]);
-      const { rows: [rowA2] } = await scopedPool.query<{ failure_notified: boolean }>(
-        "SELECT failure_notified FROM chat_telegram_agent_updates WHERE telegram_update_id = 9301",
-      );
-      assert.equal(rowA2.failure_notified, true);
-
-      // Attempt 3: sendToChat succeeds -> 200, no duplicate notice.
-      const a3 = await post({
-        update_id: 9301,
-        message: {
-          chat: { id: -100900, type: "supergroup" },
-          message_thread_id: threadId,
-          from: { id: 99, is_bot: false },
-          text: "Notice retry test",
-        },
-      });
-      assert.equal(a3.statusCode, 200);
-      assert.equal(sentToTopic.length, 1);
-
-      // 3b: Close session to ai, simulate crash after addAgentMessage reopened it, then /close again;
-      // on recovery failure, notice must be deliveryFailed (NOT reopenedDeliveryFailed).
-      await scopedPool.query("UPDATE chat_sessions SET mode = 'ai', human_since = NULL WHERE id = $1", [sess.id]);
-      const reopenedCommit = await addAgentMessage(
-        { id: sess.id, channel: "telegram", mode: "ai", human_since: null, telegram_chat_id: 6002 },
-        "Reopened then closed reply",
-        9302,
-      );
-      assert.ok(reopenedCommit && reopenedCommit.reopened === true);
-
-      const closeRes = await post({
-        update_id: 9303,
-        message: {
-          chat: { id: -100900, type: "supergroup" },
-          message_thread_id: threadId,
-          from: { id: 99, is_bot: false },
-          text: "/close",
-        },
-      });
-      assert.equal(closeRes.statusCode, 200);
-
-      sentToTopic.length = 0;
-      nextChatError = { status: 403, error_code: 403, description: "Forbidden: bot was blocked by the user" };
-      const recoveryFail = await post({
-        update_id: 9302,
-        message: {
-          chat: { id: -100900, type: "supergroup" },
-          message_thread_id: threadId,
-          from: { id: 99, is_bot: false },
-          text: "Reopened then closed reply",
-        },
-      });
-      assert.equal(recoveryFail.statusCode, 200);
-      assert.deepEqual(
-        sentToTopic.map((m) => m.text),
-        [DEFAULT_TELEGRAM_NOTICES.deliveryFailed],
-        "failure after /close must post deliveryFailed, not reopenedDeliveryFailed",
-      );
     });
 
     // Defect 4 (epoch): closeFromTelegram and addAgentMessage must bump sessionEpoch when closing or reopening
@@ -2506,7 +2390,7 @@ test("re-review round 2 defects 1-3: permanent vs transient errors, handoff dedu
             text: "Reopen web session",
           },
         });
-        assert.equal(reopenFirst.statusCode, 500);
+        assert.equal(reopenFirst.statusCode, 200);
         const epochAfterReopen = sessionEpoch(webId);
         assert.ok(epochAfterReopen > epochAfterClose, "addAgentMessage must bump sessionEpoch when reopening");
 
@@ -2546,14 +2430,51 @@ test("re-review round 2 defects 1-3: permanent vs transient errors, handoff dedu
   }
 });
 
+test("0002_inbound_outbox moves undelivered staff replies to the core outbox and keeps update idempotency", { skip: !testDbUrl }, async () => {
+  const schema = `tg_migrate_${Date.now()}`;
+  const admin = new pg.Client({ connectionString: testDbUrl });
+  await admin.connect();
+  await admin.query(`CREATE SCHEMA ${schema}`);
+  const scopedPool = new pg.Pool({ connectionString: testDbUrl, options: `-c search_path=${schema}` });
+  const core = (name: string) => readFileSync(new URL(`../../chat-core/migrations/${name}`, import.meta.url), "utf8");
+  try {
+    await scopedPool.query(core("0001_core.sql") + core("0002_forward_rejected.sql"));
+    await scopedPool.query(readFileSync(new URL("../migrations/0001_telegram.sql", import.meta.url), "utf8"));
+    const sessionId = "55555555-5555-4555-8555-555555555555";
+    await scopedPool.query("INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread) VALUES ($1, 'telegram', 'en', 'human', '77')", [sessionId]);
+    const { rows: [sent] } = await scopedPool.query<{ id: string }>("INSERT INTO chat_messages (session_id, role, content) VALUES ($1, 'agent', 'delivered') RETURNING id", [sessionId]);
+    const { rows: [pending] } = await scopedPool.query<{ id: string }>("INSERT INTO chat_messages (session_id, role, content) VALUES ($1, 'agent', 'half sent') RETURNING id", [sessionId]);
+    await scopedPool.query(
+      `INSERT INTO chat_telegram_agent_updates (telegram_update_id, message_id, reopened, delivery_status, sent_parts, failure_notified)
+       VALUES (1, $1, false, 'sent', 1, false), (2, $2, true, 'pending', 1, true)`,
+      [sent.id, pending.id],
+    );
+    await scopedPool.query(core("0003_deliveries.sql"));
+    await scopedPool.query(readFileSync(new URL("../migrations/0002_inbound_outbox.sql", import.meta.url), "utf8"));
+    const { rows: deliveries } = await scopedPool.query("SELECT session_id, message_id::text, channel, status, sent_parts FROM chat_deliveries");
+    assert.deepEqual(deliveries, [{ session_id: sessionId, message_id: pending.id, channel: "telegram", status: "pending", sent_parts: 1 }]);
+    const { rows: columns } = await scopedPool.query(
+      "SELECT column_name FROM information_schema.columns WHERE table_schema = $1 AND table_name = 'chat_telegram_agent_updates' ORDER BY column_name",
+      [schema],
+    );
+    assert.deepEqual(columns.map((c) => c.column_name), ["message_id", "reopened", "telegram_update_id"]);
+    const { rows: updates } = await scopedPool.query("SELECT telegram_update_id::int AS id FROM chat_telegram_agent_updates ORDER BY 1");
+    assert.deepEqual(updates.map((u) => u.id), [1, 2]);
+  } finally {
+    await scopedPool.end();
+    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});
+    await admin.end().catch(() => {});
+  }
+});
+
 test("re-review round 3 defects 1-2: 401/404 retryability and concurrent failure notice deduplication", { skip: !testDbUrl }, async (t) => {
   const schema = `tg_rereview3_${Date.now()}`;
   const admin = new pg.Client({ connectionString: testDbUrl });
   await admin.connect();
   await admin.query(`CREATE SCHEMA ${schema}`);
   const scopedPool = new pg.Pool({ connectionString: testDbUrl, options: `-c search_path=${schema}` });
-  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8");
-  const mig0001 = readFileSync(new URL("../migrations/0001_telegram.sql", import.meta.url), "utf8");
+  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8");
+  const mig0001 = readFileSync(new URL("../migrations/0001_telegram.sql", import.meta.url), "utf8") + readFileSync(new URL("../migrations/0002_inbound_outbox.sql", import.meta.url), "utf8");
 
   let nextTopicId = 970;
   const chatErrorQueue: Array<{ status: number; error_code: number; description: string }> = [];
@@ -2677,33 +2598,46 @@ test("re-review round 3 defects 1-2: 401/404 retryability and concurrent failure
       payload,
     });
 
-    // Defect 1: 401/404 (wrong or rotated bot token) must be treated as retryable (500, pending/processing), never dropped as failed.
+    // Defect 1: 401/404 (wrong or rotated bot token) are retryable: the private update is retried from its stored copy
+    // and the staff reply waits in the outbox, never dropped as failed.
     await t.test("round 3 defect 1: 401 and 404 bot token errors stay retryable instead of marking failed", async () => {
       sentToChat.length = 0;
       chatErrorQueue.push({ status: 401, error_code: 401, description: "Unauthorized" });
-      const priv401 = await post({
-        update_id: 9501,
-        message: { chat: { id: 7001, type: "private" }, from: { id: 7001, is_bot: false }, text: "/start" },
-      });
-      assert.equal(priv401.statusCode, 500, "401 Unauthorized on private reply must return 500 for retry");
+      const start = { update_id: 9501, message: { chat: { id: 7001, type: "private" }, from: { id: 7001, is_bot: false }, text: "/start" } };
+      assert.equal((await post(start)).statusCode, 200, "a failed handling still answers 200");
       const { rows: [privRow] } = await scopedPool.query<{ status: string }>(
         "SELECT status FROM chat_telegram_customer_updates WHERE telegram_update_id = 9501",
       );
       assert.equal(privRow.status, "processing", "401 must keep private update in processing, not failed");
+      const { rows: [stored] } = await scopedPool.query<{ status: string; last_error: string }>(
+        "SELECT status, last_error FROM chat_telegram_inbound WHERE telegram_update_id = 9501",
+      );
+      assert.equal(stored.status, "pending");
+      assert.match(stored.last_error, /Unauthorized/);
 
-      const privRetry = await post({
-        update_id: 9501,
-        message: { chat: { id: 7001, type: "private" }, from: { id: 7001, is_bot: false }, text: "/start" },
-      });
-      assert.equal(privRetry.statusCode, 200);
+      await retryStoredUpdates();
+      assert.deepEqual(sentToChat, [{ chatId: 7001, text: "Welcome" }]);
+      const { rows: [done] } = await scopedPool.query<{ status: string }>("SELECT status FROM chat_telegram_inbound WHERE telegram_update_id = 9501");
+      assert.equal(done.status, "done");
+      // the same update again (a late redelivery or a sweeper pass) is handled once only
+      assert.equal((await post(start)).statusCode, 200);
+      await retryStoredUpdates();
       assert.deepEqual(sentToChat, [{ chatId: 7001, text: "Welcome" }]);
 
-      // Hand off 7001 to human so we can test staff-to-customer 404 and 401.
-      const ho = await post({
-        update_id: 9502,
-        message: { chat: { id: 7001, type: "private" }, from: { id: 7001, is_bot: false }, text: "/human" },
-      });
-      assert.equal(ho.statusCode, 200);
+      // an update that still fails after 24 h is given up, with an inbound_failed event
+      chatErrorQueue.push({ status: 503, error_code: 503, description: "Service Unavailable" }, { status: 503, error_code: 503, description: "Service Unavailable" });
+      const late = { update_id: 9599, message: { chat: { id: 7009, type: "private" }, from: { id: 7009, is_bot: false }, text: "/start" } };
+      assert.equal((await post(late)).statusCode, 200);
+      await scopedPool.query("UPDATE chat_telegram_inbound SET created_at = now() - interval '25 hours' WHERE telegram_update_id = 9599");
+      await retryStoredUpdates();
+      const { rows: [gaveUp] } = await scopedPool.query<{ status: string }>("SELECT status FROM chat_telegram_inbound WHERE telegram_update_id = 9599");
+      assert.equal(gaveUp.status, "failed");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.ok(chatEvents.some((e) => e.type === "inbound_failed" && e.updateId === "9599" && e.channel === "telegram"));
+      sentToChat.length = 0;
+
+      // Hand off 7001 to human so we can test staff-to-customer 404.
+      assert.equal((await post({ update_id: 9502, message: { chat: { id: 7001, type: "private" }, from: { id: 7001, is_bot: false }, text: "/human" } })).statusCode, 200);
       const { rows: [sess] } = await scopedPool.query<{ handoff_thread: string }>(
         `SELECT s.handoff_thread FROM chat_sessions s
          JOIN chat_telegram_customers tc ON tc.session_id = s.id
@@ -2715,86 +2649,59 @@ test("re-review round 3 defects 1-2: 401/404 retryability and concurrent failure
       chatErrorQueue.push({ status: 404, error_code: 404, description: "Not Found" });
       const staff404 = await post({
         update_id: 9503,
-        message: {
-          chat: { id: -100970, type: "supergroup" },
-          message_thread_id: threadId,
-          from: { id: 99, is_bot: false },
-          text: "Reply during token rotation",
-        },
+        message: { chat: { id: -100970, type: "supergroup" }, message_thread_id: threadId, from: { id: 99, is_bot: false }, text: "Reply during token rotation" },
       });
-      assert.equal(staff404.statusCode, 500, "404 Not Found on staff reply must return 500 for retry");
-      const { rows: [row404] } = await scopedPool.query<{ delivery_status: string }>(
-        "SELECT delivery_status FROM chat_telegram_agent_updates WHERE telegram_update_id = 9503",
-      );
-      assert.equal(row404.delivery_status, "pending", "404 must keep agent update pending, not failed");
-
-      const staff404Retry = await post({
-        update_id: 9503,
-        message: {
-          chat: { id: -100970, type: "supergroup" },
-          message_thread_id: threadId,
-          from: { id: 99, is_bot: false },
-          text: "Reply during token rotation",
-        },
-      });
-      assert.equal(staff404Retry.statusCode, 200);
+      assert.equal(staff404.statusCode, 200);
+      await deliverNow();
+      const status = async () => (await scopedPool.query<{ status: string }>(
+        "SELECT d.status FROM chat_deliveries d JOIN chat_messages m ON m.id = d.message_id WHERE m.content = 'Reply during token rotation'",
+      )).rows[0].status;
+      assert.equal(await status(), "pending", "404 must keep the delivery pending, not failed");
+      await deliverDue();
+      assert.equal(await status(), "sent");
       assert.deepEqual(sentToChat, [{ chatId: 7001, text: "Reply during token rotation" }]);
     });
 
-    // Defect 2: Two concurrent duplicate deliveries of the same failing staff update must post deliveryFailed only once,
-    // even when the second request arrives after topicPending is released while the first notice post is still in flight.
-    await t.test("round 3 defect 2: concurrent duplicate failing staff updates post deliveryFailed only once", async () => {
+    // Defect 2: a customer that cannot be reached never holds up the support group: staff updates are stored and
+    // answered 200 at once, the same update_id (concurrent or later) is handled once, and the replies go out in order
+    // once the customer is reachable again.
+    await t.test("round 3 defect 2: failing customer delivery never holds up the support group and duplicate updates are handled once", async () => {
       chatErrorQueue.length = 0;
-      const ho2 = await post({
-        update_id: 9504,
-        message: { chat: { id: 7002, type: "private" }, from: { id: 7002, is_bot: false }, text: "/human" },
-      });
-      assert.equal(ho2.statusCode, 200);
+      assert.equal((await post({ update_id: 9504, message: { chat: { id: 7002, type: "private" }, from: { id: 7002, is_bot: false }, text: "/human" } })).statusCode, 200);
       const { rows: [sess] } = await scopedPool.query<{ handoff_thread: string }>(
         `SELECT s.handoff_thread FROM chat_sessions s
          JOIN chat_telegram_customers tc ON tc.session_id = s.id
          WHERE tc.telegram_chat_id = 7002`,
       );
       const threadId = Number(sess.handoff_thread);
-      sentToTopic.length = 0;
+      const staffUpdate = (id: number, text: string) => ({
+        update_id: id,
+        message: { chat: { id: -100970, type: "supergroup" }, message_thread_id: threadId, from: { id: 99, is_bot: false }, text },
+      });
+      sentToChat.length = 0;
+      for (let i = 0; i < 20; i++) chatErrorQueue.push({ status: 503, error_code: 503, description: "Service Unavailable" });
 
-      let releaseNotice!: () => void;
-      holdNoticeGate = new Promise<void>((r) => { releaseNotice = r; });
-      const noticeStarted = new Promise<void>((r) => { onNoticeStarted = r; });
+      const [first, duplicate] = await Promise.all([post(staffUpdate(9505, "First reply")), post(staffUpdate(9505, "First reply"))]);
+      assert.equal(first.statusCode, 200);
+      assert.equal(duplicate.statusCode, 200);
+      await deliverNow();
+      const started = Date.now();
+      const next = await post(staffUpdate(9506, "Second reply"));
+      assert.equal(next.statusCode, 200);
+      assert.ok(Date.now() - started < 2000, "the next support-group update is handled without waiting for the customer");
+      assert.equal((await post(staffUpdate(9505, "First reply"))).statusCode, 200);
 
-      chatErrorQueue.push(
-        { status: 503, error_code: 503, description: "Service Unavailable" },
-        { status: 503, error_code: 503, description: "Service Unavailable" },
+      const { rows } = await scopedPool.query<{ content: string; status: string }>(
+        `SELECT m.content, d.status FROM chat_messages m JOIN chat_deliveries d ON d.message_id = m.id
+         WHERE m.role = 'agent' AND m.content IN ('First reply', 'Second reply') ORDER BY m.id`,
       );
+      assert.deepEqual(rows.map((r) => [r.content, r.status]), [["First reply", "pending"], ["Second reply", "pending"]]);
+      assert.equal(sentToChat.length, 0);
 
-      const payload = {
-        update_id: 9505,
-        message: {
-          chat: { id: -100970, type: "supergroup" },
-          message_thread_id: threadId,
-          from: { id: 99, is_bot: false },
-          text: "Concurrent failing reply",
-        },
-      };
-
-      try {
-        const req1 = post(payload);
-        await noticeStarted;
-
-        // req1 has released topicPending and is currently awaiting sendToTopic(deliveryFailed).
-        // Fire duplicate req2 concurrently while req1's notice is still in flight.
-        const req2 = await post(payload);
-        assert.equal(req2.statusCode, 500);
-
-        releaseNotice();
-        const res1 = await req1;
-        assert.equal(res1.statusCode, 500);
-
-        const failureNotices = sentToTopic.filter((m) => m.text === DEFAULT_TELEGRAM_NOTICES.deliveryFailed);
-        assert.equal(failureNotices.length, 1, "concurrent duplicate failing updates must post deliveryFailed only once");
-      } finally {
-        releaseNotice();
-      }
+      chatErrorQueue.length = 0;
+      await deliverDue();
+      await deliverDue();
+      assert.deepEqual(sentToChat, [{ chatId: 7002, text: "First reply" }, { chatId: 7002, text: "Second reply" }]);
     });
   } finally {
     await app.close();

@@ -11,7 +11,7 @@ import { stopPresence } from "./runtime-fixture.ts";
 import { runSerially } from "./runtime-fixture.ts";
 import { chatRoutes, closeChatStreams } from "./runtime-fixture.ts";
 import { createChat } from "@n2ns/chat-core";
-import { fixture, useFixture } from "./runtime-fixture.ts";
+import { deliverNow, fixture, useFixture } from "./runtime-fixture.ts";
 import { agentMessagesAfter, listRecentMessages, addAssistantMessageIfAi, addMessage, ensureSession, getSession, listMessages, listPublicMessages, setCustomerContact, setMode, setThread } from "./runtime-fixture.ts";
 import { runAiTurn } from "./runtime-fixture.ts";
 import type {
@@ -323,7 +323,7 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
   await admin.connect();
   await admin.query(`CREATE SCHEMA ${schema}`);
   const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
-  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8");
+  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8");
   const { channel, posts } = createMemoryChannel();
   const capturedRequests: ModelRequest[] = [];
   let finalizeCalls = 0;
@@ -1241,7 +1241,8 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
     const unsub = subscribe(histId, (e) => sseEvents.push(e));
     try {
       const reply = await recordAgentReply(histId.toUpperCase(), "Hello from staff");
-      assert.ok(reply && reply.reopened === true);
+      assert.ok(reply && "reopened" in reply && reply.reopened === true);
+      await deliverNow();
       assert.equal(await closeHumanMode(histId.toUpperCase()), true);
       assert.equal(await closeHumanMode(histId.toUpperCase()), false);
     } finally {

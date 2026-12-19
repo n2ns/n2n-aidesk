@@ -1,5 +1,6 @@
 import type { ChatContext } from "./context.js";
 import { createLiveEvents } from "./events.js";
+import { createOutbox } from "./outbox.js";
 import { createHandoffs } from "./handoff.js";
 import { registerContext } from "./internal.js";
 import { createIdleHandback } from "./idle.js";
@@ -94,6 +95,7 @@ export function createChat(options: ChatOptions): Chat {
   ctx.handoffs = createHandoffs(ctx);
   ctx.turns = createTurns(ctx);
   ctx.inbound = createInbound(ctx);
+  ctx.outbox = createOutbox(ctx);
 
   let purgeTimer: NodeJS.Timeout | undefined;
   let purging: Promise<void> | undefined;
@@ -125,6 +127,7 @@ export function createChat(options: ChatOptions): Chat {
       if (started) return;
       started = true;
       await ctx.idle.start();
+      ctx.outbox.start();
       for (const customer of ctx.customers.values()) await customer.start?.();
       void runPurge();
       purgeTimer = setInterval(() => void runPurge(), DAY_MS);
@@ -138,6 +141,7 @@ export function createChat(options: ChatOptions): Chat {
       started = false;
       if (purgeTimer) clearInterval(purgeTimer);
       purgeTimer = undefined;
+      await ctx.outbox.stop();
       for (const customer of ctx.customers.values()) await customer.stop?.();
       await ctx.idle.stop();
       await purging;

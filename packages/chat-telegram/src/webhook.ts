@@ -1,6 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import type { FastifyInstance } from "fastify";
-import { chatContext, presenceOf } from "@n2ns/chat-core/internal";
+import type { Chat } from "@n2ns/chat-core";
+import { chatContext } from "@n2ns/chat-core/internal";
 import type { Place } from "@n2ns/chat-core/store";
 import { isPermanentTelegramError, type SendPartsOptions } from "./bot.js";
 import { TELEGRAM_AGENT } from "./channel.js";
@@ -133,18 +134,14 @@ function parseTelegramLocation(loc?: TelegramLocation, dateSec?: number): Place 
 function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSettings) {
   const ctx = chatContext(chat);
   const settings = resolveTelegramSettings(telegramSettings, ctx.turn.locales);
+  const telegramStore = createTelegramStore(ctx.db, { bumpSessionEpoch: ctx.queue.bumpSessionEpoch, emit: ctx.emit });
   const {
-    addAgentMessage, addCustomerTelegramUserMessage, claimAgentTelegramFailureNotice,
-    claimCustomerTelegramUpdate, closeFromTelegram, completeAgentTelegramUpdate,
-    completeCustomerTelegramUpdate, ensureTelegramSession, failAgentTelegramUpdate,
-    failCustomerTelegramUpdate, getCustomerTelegramUpdate, getPendingAgentTelegramUpdate,
-    getSessionByTelegramChat, markCustomerTelegramHandoffDone, recordAgentTelegramSentParts,
-    recordCustomerTelegramSentParts, resetAgentTelegramFailureNotice, saveCustomerTelegramReply,
-    sessionByThread, setCustomerTelegramUpdateKind,
-  } = createTelegramStore(ctx.db, { bumpSessionEpoch: ctx.queue.bumpSessionEpoch, emit: ctx.emit });
+    addCustomerTelegramUserMessage, agentUpdateSeen, claimCustomerTelegramUpdate, closeFromTelegram,
+    completeCustomerTelegramUpdate, ensureTelegramSession, failCustomerTelegramUpdate, getCustomerTelegramUpdate,
+    getSessionByTelegramChat, markCustomerTelegramHandoffDone, recordAgentUpdate, recordCustomerTelegramSentParts,
+    saveCustomerTelegramReply, sessionByThread, setCustomerTelegramUpdateKind,
+  } = telegramStore;
   const publish = ctx.live.publish;
-  // presence notices for sessions of channels that want them (web conversations answered in the support group)
-  const presence = (channel: string | undefined) => presenceOf(ctx, channel);
   const { forwardToAgent, handoff, handoffSummaryMaxMessageId } = ctx.handoffs;
   const { runAiTurn } = ctx.turns;
   const { lastCompletedReply, listRecentMessages } = ctx.store;
@@ -207,7 +204,6 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
     // lookup must wait its turn before releasing the next writer.
     const [, snapshot] = await Promise.allSettled([previous, sessionByThread(String(threadId))]);
     const notices: (() => Promise<void>)[] = [];
-    let deliveryError: unknown;
     try {
       if (snapshot.status === "rejected") throw snapshot.reason;
       // If a queued update arrived while the session was in AI mode and an earlier queued reply in this
@@ -226,82 +222,26 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
       } else if (!text) {
         notices.push(() => sendToTopic(threadId, session.mode === "human" ? msgNotices.humanNonText : msgNotices.closedNonText));
       } else {
-        const saved = await addAgentMessage(session, text, updateId);
-        const isRecovery = saved === null;
-        const pending = saved
-          ? { id: saved.id, content: text, reopened: saved.reopened, sentParts: 0, failureNotified: false }
-          : await getPendingAgentTelegramUpdate(session.id, updateId);
-        if (pending) {
-          // On recovery, inspect the live DB session mode so a redelivered staff update never replays
-          // a stale mode='human' switch or reopen notice after a later /close.
-          const liveMode = isRecovery ? (await sessionByThread(String(threadId)))?.mode : "human";
-          let delivered = false;
-          if (session.channel === "telegram" && session.telegram_chat_id !== null && session.telegram_chat_id !== undefined) {
-            // Deliver to the customer's Telegram chat inside the topic lock so replies and /close stay strictly ordered.
-            try {
-              let sentParts = pending.sentParts;
-              await sendToChat(session.telegram_chat_id, pending.content, {
-                skipParts: sentParts,
-                onPartSent: async (count) => {
-                  sentParts = count;
-                  await recordAgentTelegramSentParts(updateId, count);
-                },
-              });
-              delivered = true;
-            } catch (err) {
-              log.error(err);
-              const permanent = isPermanentTelegramError(err);
-              if (permanent) {
-                await failAgentTelegramUpdate(updateId);
-                ctx.emit({ type: "delivery_failed", sessionId: session.id, channel: "telegram", messageId: pending.id, error: String((err as Error)?.message ?? err).slice(0, 200) });
-              } else {
-                deliveryError = err;
-              }
-              if (await claimAgentTelegramFailureNotice(updateId)) {
-                const noticeText = pending.reopened && liveMode === "human"
-                  ? msgNotices.reopenedDeliveryFailed
-                  : msgNotices.deliveryFailed;
-                notices.push(async () => {
-                  try {
-                    await sendToTopic(threadId, noticeText);
-                  } catch (noticeErr) {
-                    log.error(noticeErr);
-                    await resetAgentTelegramFailureNotice(updateId).catch((resetErr) => log.error(resetErr));
-                  }
-                });
-              }
-            }
-            if (delivered) {
-              await completeAgentTelegramUpdate(updateId);
-              ctx.emit({ type: "agent_reply_delivered", sessionId: session.id, channel: "telegram", messageId: pending.id });
-              if (pending.reopened && liveMode === "human") {
-                notices.push(() => sendToTopic(threadId, msgNotices.reopenedTelegram));
-              }
-            }
-          } else {
-            if (pending.reopened && liveMode === "human") {
-              publish(session.id, { type: "mode", mode: "human" });
-              presence(session.channel)?.handedOver(session.id);
-            }
-            publish(session.id, { type: "message", id: pending.id, content: pending.content });
-            await completeAgentTelegramUpdate(updateId);
-            delivered = true;
-            ctx.emit({ type: "agent_reply_delivered", sessionId: session.id, channel: session.channel ?? "web", messageId: pending.id });
-            if (liveMode === "human") {
-              notices.push(pending.reopened ? () => sendToTopic(threadId, msgNotices.reopenedWeb) : async () => { await presence(session.channel)?.agentReplied(session.id); });
-            }
-          }
-          if (delivered && isAnonymousAdmin && shouldRemindAnon(threadId)) {
-            notices.push(() => sendToTopic(threadId, msgNotices.anonymousAdminReminder).catch((err) => log.error(err)));
-          }
+        // a redelivered or retried update, or one an earlier version already handled, stores nothing
+        if (await agentUpdateSeen(updateId)) return;
+        // stored with its delivery row in one statement; the core outbox sends it to the customer
+        const stored = await (chat as Chat).agentReply(String(threadId), text, `telegram:${updateId}`);
+        if (stored.kind !== "stored") return;
+        await recordAgentUpdate(updateId, stored.messageId, stored.reopened);
+        if (stored.reopened) {
+          const reopenedText = session.channel === "telegram" ? msgNotices.reopenedTelegram : msgNotices.reopenedWeb;
+          notices.push(() => sendToTopic(threadId, reopenedText));
+        }
+        if (isAnonymousAdmin && shouldRemindAnon(threadId)) {
+          notices.push(() => sendToTopic(threadId, msgNotices.anonymousAdminReminder));
         }
       }
     } finally {
       turn.resolve();
       if (topicPending.get(threadId) === turn.promise) topicPending.delete(threadId);
     }
-    for (const sendNotice of notices) await sendNotice();
-    if (deliveryError) throw deliveryError;
+    // notices in the support group never fail the update: the staff action is already stored
+    for (const sendNotice of notices) await sendNotice().catch((err) => log.error(err));
   }
 
   async function handlePrivateCustomer(msg: TelegramMessage, updateId: number, log: ChatLogger) {
@@ -599,16 +539,103 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
     }
   }
 
-  return { handleSupportTopic, handlePrivateCustomer, isSecret, sendToChat, supportNotices, settings, shouldRemindMainArea };
+  return { handleSupportTopic, handlePrivateCustomer, isSecret, sendToChat, supportNotices, settings, shouldRemindMainArea, ctx, telegramStore };
 }
+
+// For this package's tests: retries the due stored updates of a webhook now instead of on the next sweep.
+export const TELEGRAM_WEBHOOK_RETRY = Symbol.for("n2n-chat.telegram-webhook-retry");
+
+const LOCK_MINUTES = 5; // an update being handled is left alone for this long, unless the handler finishes
+const BASE_DELAY_MS = 2_000;
+const MAX_DELAY_MS = 5 * 60_000;
+const GIVE_UP_MS = 24 * 60 * 60_000;
+const SWEEP_MS = 5_000;
 
 // POST /telegram/webhook - handles both:
 // 1) private customer messages to the bot (same AI rules as website chat, plus location sharing and /human), and
 // 2) support staff replies and /close in forum topics of the support supergroup.
+// Every update is stored first (only a failed store answers 500, so Telegram redelivers it) and then handled; a failed
+// handling still answers 200 and is retried from the stored update with backoff, so one failing update never holds up
+// the bot's queue. Staff replies reach customers through the core delivery outbox, never inside this request.
 export function telegramWebhook(chat: object, telegramSettings: TelegramChatSettings) {
-  const { handleSupportTopic, handlePrivateCustomer, isSecret, sendToChat, supportNotices, settings, shouldRemindMainArea } =
-    createTelegramHandlers(chat, telegramSettings);
-  return async (app: FastifyInstance) => {
+  const handlers = createTelegramHandlers(chat, telegramSettings);
+  const { handleSupportTopic, handlePrivateCustomer, isSecret, sendToChat, supportNotices, settings, shouldRemindMainArea, ctx, telegramStore } = handlers;
+  let sweep: NodeJS.Timeout | undefined;
+  let sweeping: Promise<void> | undefined;
+
+  async function dispatch(parsed: { updateId: number; message: TelegramMessage }, log: ChatLogger) {
+    const { updateId, message: msg } = parsed;
+
+    const isSupportGroup = String(msg.chat.id) === settings.supportChatId;
+    // Allow anonymous admins posting as the support supergroup itself (GroupAnonymousBot + sender_chat == chat),
+    // while ignoring our own bot, other bots, and any external/channel sender_chat posts (even when `from` is omitted).
+    const isAnonymousSupportAdmin = Boolean(
+      isSupportGroup &&
+      msg.sender_chat?.id === msg.chat.id &&
+      (!msg.from || msg.from.id === GROUP_ANONYMOUS_BOT_ID || msg.from.username === "GroupAnonymousBot"),
+    );
+    if (msg.sender_chat && !isAnonymousSupportAdmin) return;
+    if (msg.from?.is_bot && !isAnonymousSupportAdmin) return;
+
+    if (msg.chat.type === "private") {
+      await handlePrivateCustomer(msg, updateId, log);
+      return;
+    }
+
+    if (!isSupportGroup) return;
+    const text = msg.text?.trim();
+    if (!msg.message_thread_id || msg.message_thread_id === 1) {
+      if (text && !text.startsWith("/") && shouldRemindMainArea()) {
+        await sendToChat(settings.supportChatId, supportNotices().mainAreaReminder).catch((err) => log.error(err));
+      }
+      return;
+    }
+    await handleSupportTopic(msg, updateId, log, isAnonymousSupportAdmin);
+  }
+
+  // Handles a stored update once: a second delivery while it is being handled, or after it is done, does nothing.
+  async function handleStored(updateId: number, log: ChatLogger, due: boolean) {
+    const claimed = await telegramStore.claimInbound(updateId, LOCK_MINUTES, due);
+    if (!claimed) return;
+    const parsed = parseWebhookUpdate(claimed.payload);
+    try {
+      if (parsed.kind === "message") await dispatch(parsed, log);
+      await telegramStore.finishInbound(updateId);
+    } catch (err) {
+      log.error(err);
+      const error = String((err as Error)?.message ?? err).slice(0, 200);
+      if (claimed.age_ms >= GIVE_UP_MS) {
+        if (await telegramStore.failInbound(updateId, error)) {
+          ctx.emit({ type: "inbound_failed", channel: "telegram", updateId: String(updateId), error });
+        }
+        return;
+      }
+      const delay = Math.min(BASE_DELAY_MS * 2 ** Math.max(0, claimed.attempts - 1), MAX_DELAY_MS);
+      await telegramStore.retryInbound(updateId, delay / 1000, error);
+    }
+  }
+
+  // Retries the stored updates whose handling failed, when their backoff is over.
+  async function retryDue() {
+    for (const updateId of await telegramStore.dueInbound(20)) {
+      await handleStored(updateId, ctx.logger, true).catch((err) => ctx.logger.error(err));
+    }
+  }
+
+  const plugin = async (app: FastifyInstance) => {
+    app.addHook("onReady", async () => {
+      if (sweep) clearInterval(sweep);
+      sweep = setInterval(() => {
+        if (!sweeping) sweeping = retryDue().catch((err) => ctx.logger.error(err)).finally(() => { sweeping = undefined; });
+      }, SWEEP_MS);
+      sweep.unref?.();
+    });
+    app.addHook("onClose", async () => {
+      if (sweep) clearInterval(sweep);
+      sweep = undefined;
+      await sweeping;
+    });
+
     app.post("/telegram/webhook", async (request, reply) => {
       if (!isSecret(request.headers["x-telegram-bot-api-secret-token"])) return reply.code(401).send();
 
@@ -618,35 +645,15 @@ export function telegramWebhook(chat: object, telegramSettings: TelegramChatSett
         return reply.send();
       }
       if (parsed.kind === "ignore") return reply.send();
-
-      const { updateId, message: msg } = parsed;
-
-      const isSupportGroup = String(msg.chat.id) === settings.supportChatId;
-      // Allow anonymous admins posting as the support supergroup itself (GroupAnonymousBot + sender_chat == chat),
-      // while ignoring our own bot, other bots, and any external/channel sender_chat posts (even when `from` is omitted).
-      const isAnonymousSupportAdmin = Boolean(
-        isSupportGroup &&
-        msg.sender_chat?.id === msg.chat.id &&
-        (!msg.from || msg.from.id === GROUP_ANONYMOUS_BOT_ID || msg.from.username === "GroupAnonymousBot"),
-      );
-      if (msg.sender_chat && !isAnonymousSupportAdmin) return reply.send();
-      if (msg.from?.is_bot && !isAnonymousSupportAdmin) return reply.send();
-
-      if (msg.chat.type === "private") {
-        await handlePrivateCustomer(msg, updateId, request.log);
-        return reply.send();
+      try {
+        await telegramStore.storeInbound(parsed.updateId, request.body);
+      } catch (err) {
+        request.log.error(err);
+        return reply.code(500).send();
       }
-
-      if (!isSupportGroup) return reply.send();
-      const text = msg.text?.trim();
-      if (!msg.message_thread_id || msg.message_thread_id === 1) {
-        if (text && !text.startsWith("/") && shouldRemindMainArea()) {
-          await sendToChat(settings.supportChatId, supportNotices().mainAreaReminder).catch((err) => request.log.error(err));
-        }
-        return reply.send();
-      }
-      await handleSupportTopic(msg, updateId, request.log, isAnonymousSupportAdmin);
+      await handleStored(parsed.updateId, request.log, false).catch((err) => request.log.error(err));
       return reply.send();
     });
   };
+  return Object.assign(plugin, { [TELEGRAM_WEBHOOK_RETRY]: retryDue });
 }

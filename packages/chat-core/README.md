@@ -14,7 +14,7 @@ The package ships compiled ESM (`.js` and `.d.ts` in `dist/`) and its SQL migrat
 
 ## Database Migrations
 
-SQL files live in [`migrations/`](./migrations): [`migrations/0001_core.sql`](./migrations/0001_core.sql) (`chat_sessions` and `chat_messages`) and [`migrations/0002_forward_rejected.sql`](./migrations/0002_forward_rejected.sql) (`chat_messages.forward_rejected_at`, used by human-mode delivery retries). Existing databases apply `0002` on top of `0001`.
+SQL files live in [`migrations/`](./migrations): [`migrations/0001_core.sql`](./migrations/0001_core.sql) (`chat_sessions` and `chat_messages`), [`migrations/0002_forward_rejected.sql`](./migrations/0002_forward_rejected.sql) (`chat_messages.forward_rejected_at`, used by human-mode delivery retries) and [`migrations/0003_deliveries.sql`](./migrations/0003_deliveries.sql) (`chat_deliveries`, the delivery outbox). Existing databases apply the newer files on top of the ones they have.
 
 - **New databases**: apply every file in `migrations/` in ascending numeric order.
 - **No built-in runner**: this package does not ship a migration runner. Your host application's migration tool is responsible for executing and tracking which migration files have been applied.
@@ -30,7 +30,7 @@ SQL files live in [`migrations/`](./migrations): [`migrations/0001_core.sql`](./
      - `limitNotice(locale, rejection, settings)` must return a `LimitNotice` (`{ code: string; message: string }`). Use `code: "chat_rate_limit"` so `@n2ns/chat-widget` displays `message` directly on HTTP 429 responses.
      - `historyContent?(content, role)` (optional): Restores a stored message's text for model context and business logic (for example, stripping metadata appended by `formatStored`). Applies only to history loaded from the database, never to the current turn's message. Without it, content is used as stored.
      - `FinalReply.connecting` (optional): A site-specific text to tell the customer when the handoff this reply asks for starts, instead of `text.connecting`. It applies when a web customer is first asked for contact details: the text is kept with the pending handoff and sent once the customer answers. Without it, `text.connecting` in the pending handoff's locale is used.
-   - `handoff` (`HandoffPlugin`, required with `agent`): Handoff topic label resolver (`handoffLabel(history, note, label, { sessionId, store })`) and staff-facing copy (including `staff.historyLine(role, content)` to format each transcript line and presence notices).
+   - `handoff` (`HandoffPlugin`, required with `agent`): Handoff topic label resolver (`handoffLabel(history, note, label, { sessionId, store })`) and staff-facing copy (including `staff.historyLine(role, content)` to format each transcript line, presence notices, and the optional `staff.deliveryFailed` notice for a reply that could not be delivered).
    - `agent` (optional): a factory `(chat) => AgentChannel` for the staff desk (`openThread`, `renameThread`, `post`, `postLocation`, optional `routes` and `purge`), such as `telegramChannel({ bot })` from `@n2ns/chat-telegram/channel`. A method that fails because the channel answered that nothing was posted (for example an API error response that rejected the request) throws an error with `notDelivered: true`; any other error, including one after part of the content was posted, counts as an unknown outcome. `isNotDelivered(err)` from `@n2ns/chat-core` reads the flag.
    - `customers` (optional): factories `(chat) => CustomerChannel` for the platforms customers write on, such as `webChannel()` from `@n2ns/chat-web`.
    - `retentionDays` (optional, default 365): the purge horizon.
@@ -39,6 +39,7 @@ SQL files live in [`migrations/`](./migrations): [`migrations/0001_core.sql`](./
 3. **Register the routes**: with Fastify, `await app.register(chat.fastify)` registers every channel's routes (for the web channel see its README) and starts the chat on Fastify `onReady` and stops it on `onClose`. Without Fastify, call `await chat.start()` and `await chat.stop()` yourself.
 4. **Background jobs** (run by `chat.start()`):
    - The idle handback sweep runs every minute: human sessions of any channel in which neither side wrote for `idleMinutes` go back to the AI and their thread is told (`staff.presence.idle`).
+   - The delivery outbox worker sends staff replies to customers (see Delivery Outbox).
    - Channels start their own jobs (for example the web channel's presence notices).
    - The purge runs at start and then daily: it clears `shared_location` older than `retentionDays`, deletes older `chat_messages`, deletes empty `chat_sessions` inactive for that long, and runs every channel's `purge` (for example the Telegram update records).
 
@@ -51,6 +52,15 @@ SQL files live in [`migrations/`](./migrations): [`migrations/0001_core.sql`](./
 - `handoff_started` (`sessionId`, `channel`, `thread`, `source`), `handoff_closed` (`sessionId`), `handback_idle` (`sessionId`, `idleMinutes`, from the idle sweep)
 - `agent_reply_delivered` (`sessionId`, `channel`, `messageId`), `delivery_failed` (`sessionId`, `channel`, `messageId`, `error`)
 - `rate_limited` (`sessionId`, `channel`, `window`), `llm_error` (`sessionId`, `status` when the provider answered with an HTTP error)
+- `inbound_failed` (`channel`, `updateId`, `error`): a channel gave up on an inbound update it stored but could not handle (for example the Telegram webhook after 24 hours of retries)
+
+## Delivery Outbox
+
+Every staff reply is written together with a row in `chat_deliveries` (one statement), and the worker of every running chat sends it through the session's customer channel (`CustomerChannel.deliver`):
+
+- A session's messages go out in order: only its oldest pending row is taken; sessions never wait for each other (up to 4 deliveries at a time per process). A row taken by a process that dies is taken again after 5 minutes.
+- `deliver` gets `progress.sentParts` and reports `progress.onPart(n)`, so a long message resumes after the parts already sent.
+- Errors are retried with backoff from 2 seconds doubling to 5 minutes, or after `DeliveryError.retryAfterSeconds` when the platform said so. A `DeliveryError` with `permanent: true`, or a row pending for 24 hours, becomes `failed`; the thread is told once with `HandoffPlugin.staff.deliveryFailed` (default: "The message was saved, but it could not be delivered to the customer.") and a `delivery_failed` event is sent. A delivered row sends `agent_reply_delivered`.
 
 ## Runtime Behavior and Limits
 
@@ -85,7 +95,7 @@ SQL files live in [`migrations/`](./migrations): [`migrations/0001_core.sql`](./
 
 Implement `openThread`, `renameThread`, `post` and `postLocation` (and optionally `routes` for the channel's webhook and `purge` for its own records), and pass a factory `(chat) => channel` as `createChat({ agent })`. When staff act, call:
 
-- `chat.agentReply(thread, text, idempotencyKey?)`: stores the staff reply (reopening the session if it was with the AI), delivers it through the session's customer channel and updates presence. A repeated `idempotencyKey` stores nothing (`{ kind: "duplicate" }`).
+- `chat.agentReply(thread, text, idempotencyKey?)`: stores the staff reply with its delivery row (reopening the session if it was with the AI) and updates presence; the outbox delivers it through the session's customer channel. A repeated `idempotencyKey` stores nothing (`{ kind: "duplicate" }`).
 - `chat.closeHuman(thread)`: ends human support and tells open chat windows.
 
 A method that fails because the channel answered that nothing was posted throws an error with `notDelivered: true`; any other error, including one after part of the content was posted, counts as an unknown outcome.
@@ -125,7 +135,7 @@ Optional pure functions and plugin factories so a host site can start with just 
 - `@n2ns/chat-core`: `createChat`, `createOpenAiClient`, `isNotDelivered`, `DeliveryError`, `DELIVERY_UNKNOWN` and the public types
 - `@n2ns/chat-core/contact`, `events`, `handoff`, `helpers`, `llm`, `queue`, `rate-limit`, `store`, `turn`, `types`
 - `@n2ns/chat-core/internal`: the internals of a `Chat`, for n2n-chat channel packages only (not a public API)
-- `@n2ns/chat-core/migrations/0001_core.sql`, `@n2ns/chat-core/migrations/0002_forward_rejected.sql`
+- `@n2ns/chat-core/migrations/0001_core.sql`, `0002_forward_rejected.sql`, `0003_deliveries.sql`
 
 ## Testing
 

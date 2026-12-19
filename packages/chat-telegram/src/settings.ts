@@ -8,8 +8,6 @@ export type TelegramSupportNotices = {
   closedNonText: string;
   reopenedWeb: string;
   reopenedTelegram: string;
-  deliveryFailed: string;
-  reopenedDeliveryFailed: string;
   anonymousAdminReminder: string;
   mainAreaReminder: string;
 };
@@ -20,8 +18,6 @@ export const DEFAULT_TELEGRAM_NOTICES: Readonly<TelegramSupportNotices> = {
   closedNonText: "Only text messages can be forwarded; the customer did not receive this message. Send a text reply to automatically reopen human support.",
   reopenedWeb: "Human support has been reopened. Your reply was saved and sent to the customer. Send /close to return to AI.",
   reopenedTelegram: "Human support has been reopened. Future messages will be handled by staff. Send /close to return to AI.",
-  deliveryFailed: "The message was saved, but could not be delivered to the customer on Telegram (the customer may have blocked or stopped the bot).",
-  reopenedDeliveryFailed: "Human support has been reopened (send /close to return to AI), and this message was saved, but it could not be delivered to the customer on Telegram (the customer may have blocked or stopped the bot).",
   anonymousAdminReminder: "This reply was sent as an anonymous admin and has been forwarded to the customer. Consider replying under your personal account so the team can see who is handling the conversation.",
   mainAreaReminder: "Please reply inside the customer's topic. Messages in the main group chat are not sent to customers.",
 };

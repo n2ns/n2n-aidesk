@@ -2,6 +2,7 @@ import type { LiveEvents } from "./events.js";
 import type { Handoffs } from "./handoff.js";
 import type { IdleHandback } from "./idle.js";
 import type { Inbound } from "./inbound.js";
+import type { Outbox } from "./outbox.js";
 import type { SessionQueue } from "./queue.js";
 import type { ChatRateLimiter } from "./rate-limit.js";
 import type { ChatStore } from "./store.js";
@@ -30,6 +31,7 @@ export type ChatContext = {
   handoffs: Handoffs;
   turns: Turns;
   inbound: Inbound;
+  outbox: Outbox;
 };
 
 const NO_CAPABILITIES = { presence: false, asksContactBeforeHandoff: false } as const;

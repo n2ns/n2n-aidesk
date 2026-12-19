@@ -142,6 +142,9 @@ export function createStore(db: Queryable, hooks: { bumpSessionEpoch(sessionId: 
          SELECT id, 'agent', $2, $3 FROM target WHERE handoff_thread IS NOT NULL
          ON CONFLICT (session_id, client_message_id) WHERE client_message_id IS NOT NULL DO NOTHING
          RETURNING id
+       ), d AS (
+         INSERT INTO chat_deliveries (session_id, message_id, channel)
+         SELECT $1, m.id, target.channel FROM m, target
        ), s AS (
          UPDATE chat_sessions
          SET last_message_at = now(),

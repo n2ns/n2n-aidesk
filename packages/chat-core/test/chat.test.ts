@@ -70,7 +70,7 @@ async function withSchema(run: (pool: pg.Pool) => Promise<void>) {
   await admin.query(`CREATE SCHEMA ${schema}`);
   const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
   try {
-    for (const file of ["0001_core.sql", "0002_forward_rejected.sql"]) {
+    for (const file of ["0001_core.sql", "0002_forward_rejected.sql", "0003_deliveries.sql"]) {
       await pool.query(readFileSync(new URL(`../migrations/${file}`, import.meta.url), "utf8"));
     }
     await run(pool);
@@ -162,9 +162,11 @@ test("inbound calls: a channel without contact prompts hands over at once, staff
     assert.match(posts[0].text, /Wants a person/);
     const thread = posts[0].thread;
 
+    await chat.start();
     const first = await chat.agentReply(thread, "Hello from staff", "staff-update-1");
     assert.equal(first.kind, "stored");
     assert.deepEqual(await chat.agentReply(thread, "Hello from staff", "staff-update-1"), { kind: "duplicate", sessionId });
+    await waitFor(() => delivered.length === 1);
     assert.deepEqual(delivered.map((d) => d.content), ["Hello from staff"]);
     assert.deepEqual(await chat.agentReply("no-such-thread", "Hi"), { kind: "unknown-thread" });
 
@@ -175,5 +177,84 @@ test("inbound calls: a channel without contact prompts hands over at once, staff
     assert.deepEqual(await chat.closeHuman(thread), { kind: "closed", sessionId });
     assert.deepEqual(await chat.closeHuman(thread), { kind: "not-human", sessionId });
     assert.equal((await chat.store.getSession(sessionId))?.mode, "ai");
+    await chat.stop();
+  });
+});
+
+async function waitFor(check: () => boolean | Promise<boolean>, ms = 15000) {
+  const end = Date.now() + ms;
+  while (!(await check())) {
+    if (Date.now() > end) throw new Error("timed out waiting");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+test("the outbox delivers staff replies in order per session, resumes after sent parts, backs off and gives up once", { skip: !dbUrl }, async () => {
+  await withSchema(async (pool) => {
+    const posts: { thread: string; text: string }[] = [];
+    const events: ChatEvent[] = [];
+    const sent: string[] = [];
+    let failures: { [content: string]: unknown[] } = {};
+    const app: CustomerChannel = {
+      id: "app",
+      capabilities: { presence: false, asksContactBeforeHandoff: false },
+      deliver: async (_target, message, progress) => {
+        const queued = failures[message.content];
+        if (queued?.length) {
+          const next = queued.shift();
+          if (next === "part") {
+            await progress.onPart(1);
+            throw new Error("second part failed");
+          }
+          throw next;
+        }
+        sent.push(`${message.content}@${progress.sentParts}`);
+      },
+    };
+    const chat = createChat({
+      db: pool, llm, turn: turnPlugin(), agent: () => memoryAgent(posts), customers: [() => app],
+      handoff: { ...handoffPlugin, staff: { ...handoffPlugin.staff, deliveryFailed: "Could not deliver." } },
+      onEvent: (event) => { events.push(event); },
+    });
+    const a = randomUUID();
+    const b = randomUUID();
+    for (const id of [a, b]) {
+      await chat.requestHandoff({ channel: "app", sessionId: id, locale: "en", rateKey: id });
+    }
+    const threadOf = async (id: string) => (await chat.store.getSession(id))!.handoff_thread!;
+    await chat.start();
+    // a: the first reply fails twice transiently (once after its first part); the second waits behind it
+    failures = { "a1": ["part", new Error("timeout")] };
+    await chat.agentReply(await threadOf(a), "a1");
+    await chat.agentReply(await threadOf(a), "a2");
+    // b is not held up by a
+    await chat.agentReply(await threadOf(b), "b1");
+    await waitFor(() => sent.includes("b1@0"));
+    assert.ok(!sent.some((s) => s.startsWith("a2")), "a2 waits for a1");
+    // let the retries come due now instead of after the backoff
+    await waitFor(async () => (await pool.query("SELECT d.attempts FROM chat_deliveries d JOIN chat_messages m ON m.id = d.message_id WHERE m.content = 'a1'")).rows[0].attempts >= 1);
+    for (let i = 0; i < 3 && !sent.includes("a1@1"); i++) {
+      await pool.query("UPDATE chat_deliveries SET next_attempt_at = now() WHERE status = 'pending'");
+      await waitFor(async () => (await pool.query("SELECT count(*)::int AS n FROM chat_deliveries WHERE status = 'pending' AND next_attempt_at <= now()")).rows[0].n === 0 || sent.includes("a1@1"));
+    }
+    await waitFor(() => sent.includes("a2@0"));
+    // a1 resumed after its first part, before a2
+    assert.ok(sent.indexOf("a1@1") >= 0 && sent.indexOf("a1@1") < sent.indexOf("a2@0"));
+
+    // a permanent error fails the row and tells the thread once
+    failures = { "b2": [Object.assign(new Error("blocked"), { permanent: true })] };
+    await chat.agentReply(await threadOf(b), "b2");
+    await waitFor(async () => (await pool.query("SELECT d.status FROM chat_deliveries d JOIN chat_messages m ON m.id = d.message_id WHERE m.content = 'b2'")).rows[0].status === "failed");
+    await waitFor(() => posts.some((p) => p.text === "Could not deliver."));
+    // a row pending for 24 h is given up on its next failure
+    failures = { "a3": [new Error("down"), new Error("down")] };
+    await chat.agentReply(await threadOf(a), "a3");
+    await pool.query("UPDATE chat_deliveries SET created_at = now() - interval '25 hours' FROM chat_messages m WHERE m.id = chat_deliveries.message_id AND m.content = 'a3'");
+    await waitFor(async () => (await pool.query("SELECT d.status FROM chat_deliveries d JOIN chat_messages m ON m.id = d.message_id WHERE m.content = 'a3'")).rows[0].status === "failed");
+    await chat.stop();
+    assert.equal(posts.filter((p) => p.text === "Could not deliver.").length, 2);
+    await settle();
+    assert.equal(events.filter((e) => e.type === "delivery_failed").length, 2);
+    assert.ok(events.some((e) => e.type === "agent_reply_delivered"));
   });
 });

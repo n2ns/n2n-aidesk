@@ -117,7 +117,8 @@ Every message the core sends to a customer outside the web request that produced
 
 - The worker in every process takes due rows with `FOR UPDATE SKIP LOCKED`, only the oldest pending row of each session, so a session's messages arrive in order and sessions never wait for each other.
 - Backoff: 2 s doubling to 5 min; a rate-limit answer waits its `retry_after`. A row pending for 24 h or a permanent error becomes `failed`, and staff get one notice in the thread.
-- Platform webhooks answer 200 as soon as the inbound update is stored; they never fail to make the platform redeliver.
+- Platform webhooks store every inbound update first (only a failed store answers an error, so the platform redelivers it), handle it in the same request and answer 200 also when the handling fails; a failed handling is retried from the stored update with the same backoff and given up after 24 h (`inbound_failed` event). The same update id is handled once. Support-group updates only write the reply and its `chat_deliveries` row; every network call to the customer is made by the outbox worker, so a customer that cannot be reached never holds up the support group.
+- A row is taken with a lease (5 minutes), so a row whose process died while sending is taken again; `sent_parts` is written as each part goes out. The failure notice text is `HandoffPlugin.staff.deliveryFailed` (optional; the core has an English default).
 - The Telegram-specific delivery columns on `chat_telegram_agent_updates` move to this table; that table keeps only update idempotency.
 
 ## Multiple processes
@@ -143,7 +144,7 @@ The SSE stream limit per session (`maxStreamsPerSession`, default 3) counts per 
 
 ## Events
 
-`onEvent(event)` receives, after the change is committed: `session_created`, `turn_completed` (tokens, latency, status), `handoff_started`, `handoff_closed`, `handback_idle` (from the core's idle sweep), `agent_reply_delivered`, `delivery_failed`, `rate_limited`, `llm_error` (HTTP status). A throwing handler is logged and never affects the conversation. Hosts use it for notifications, webhooks and metrics.
+`onEvent(event)` receives, after the change is committed: `session_created`, `turn_completed` (tokens, latency, status), `handoff_started`, `handoff_closed`, `handback_idle` (from the core's idle sweep), `agent_reply_delivered`, `delivery_failed`, `rate_limited`, `llm_error` (HTTP status), `inbound_failed` (a channel gave up on a stored inbound update). A throwing handler is logged and never affects the conversation. Hosts use it for notifications, webhooks and metrics.
 
 ## Helpers (`@n2ns/chat-core/helpers`)
 
