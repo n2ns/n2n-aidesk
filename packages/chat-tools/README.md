@@ -1,0 +1,25 @@
+# `@n2ns/chat-tools`
+
+Site business-logic tool providers for `n2n-chat`:
+
+- **`createMcpToolProvider({ url, secret })`**: connects to a site's MCP server over Streamable HTTP using `@modelcontextprotocol/sdk`, discovers its tools, and calls them.
+- **`createOpenApiToolProvider({ document, baseUrl, secret })`**: turns an OpenAPI 3.x document into tools and calls the site's HTTP endpoints.
+
+## Authentication and Safety
+
+- Every outbound request carries `Authorization: Bearer <secret>`. Sites should verify it with constant-time comparison (`timingSafeEqual` / `hash_equals`).
+- Endpoints must use `https:`; `http:` is allowed only for loopback addresses (`localhost`, `127.0.0.0/8`, `::1`).
+- Requests are pinned to the configured `url` / `baseUrl` origin (`protocol + host + port`). OpenAPI `servers`, absolute URLs in paths, external `$ref` pointers, and cross-origin redirects are rejected.
+- Every request enforces a timeout (`timeoutMs`, default 15 s) and a streaming response byte cap (`maxResponseBytes`, default 1 MiB).
+
+## Testing
+
+```bash
+npm run build -w packages/chat-core -w packages/chat-tools
+npm run typecheck -w packages/chat-tools
+npm test -w packages/chat-tools
+```
+
+## License
+
+[Apache-2.0](./LICENSE)

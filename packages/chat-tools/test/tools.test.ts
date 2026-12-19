@@ -1,0 +1,450 @@
+import assert from "node:assert/strict";
+import { timingSafeEqual } from "node:crypto";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import { test } from "node:test";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { createMcpToolProvider, createOpenApiToolProvider } from "../dist/index.js";
+
+function verifyBearer(req: IncomingMessage, expectedSecret: string): boolean {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith("Bearer ")) return false;
+  const provided = Buffer.from(header.slice("Bearer ".length), "utf8");
+  const expected = Buffer.from(expectedSecret, "utf8");
+  return provided.length === expected.length && timingSafeEqual(provided, expected);
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  if (chunks.length === 0) return undefined;
+  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+}
+
+async function startServer(handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>) {
+  const server = createServer((req, res) => {
+    void Promise.resolve(handler(req, res)).catch((err) => {
+      if (!res.headersSent) {
+        res.statusCode = 500;
+        res.end(String(err));
+      }
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    close: () => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
+  };
+}
+
+test("validates URL scheme (https only, http only on loopback) and non-empty secret", () => {
+  assert.throws(
+    () => createMcpToolProvider({ url: "http://example.com/mcp", secret: "s" }),
+    /https/i,
+  );
+  assert.throws(
+    () => createMcpToolProvider({ url: "http://127.0.0.1.evil.com/mcp", secret: "s" }),
+    /https/i,
+  );
+  assert.throws(
+    () => createMcpToolProvider({ url: "https://user:pass@example.com/mcp", secret: "s" }),
+    /credentials/i,
+  );
+  assert.throws(
+    () => createMcpToolProvider({ url: "https://example.com/mcp", secret: "   " }),
+    /secret/i,
+  );
+  assert.throws(
+    () => createOpenApiToolProvider({ document: { paths: {} }, baseUrl: "http://10.0.0.5/api", secret: "s" }),
+    /https/i,
+  );
+
+  // Valid https (including private/internal hostnames) and loopback http are accepted at construction.
+  const httpsMcp = createMcpToolProvider({ url: "https://10.0.0.5:8443/mcp", secret: "s" });
+  const loopbackMcp = createMcpToolProvider({ url: "http://localhost:8080/mcp", secret: "s" });
+  const httpsOpenApi = createOpenApiToolProvider({ document: { paths: {} }, baseUrl: "https://internal.site/api", secret: "s" });
+  assert.equal(typeof httpsMcp.list, "function");
+  assert.equal(typeof loopbackMcp.call, "function");
+  assert.equal(typeof httpsOpenApi.list, "function");
+});
+
+test("createMcpToolProvider lists and calls tools over Streamable HTTP with Bearer auth and handles tool errors", async () => {
+  const SECRET = "shared-mcp-secret-123";
+  let authChecks = 0;
+
+  const srv = await startServer(async (req, res) => {
+    if (!verifyBearer(req, SECRET)) {
+      res.statusCode = 401;
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ error: "Unauthorized" }));
+      return;
+    }
+    authChecks++;
+
+    if (req.url === "/mcp" && req.method === "POST") {
+      const body = await readJsonBody(req);
+      const mcpServer = new Server(
+        { name: "fake-site-mcp", version: "1.0.0" },
+        { capabilities: { tools: {} } },
+      );
+      mcpServer.setRequestHandler(ListToolsRequestSchema, async () => ({
+        tools: [
+          {
+            name: "get_order_status",
+            description: "Look up an order by ID",
+            inputSchema: {
+              type: "object",
+              properties: { order_id: { type: "string" } },
+              required: ["order_id"],
+            },
+          },
+          {
+            name: "failing_tool",
+            description: "Always returns an MCP tool error",
+            inputSchema: { type: "object", properties: {} },
+          },
+          {
+            name: "huge_tool",
+            description: "Returns a large payload",
+            inputSchema: { type: "object", properties: {} },
+          },
+        ],
+      }));
+      mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
+        if (request.params.name === "get_order_status") {
+          const orderId = String((request.params.arguments as Record<string, unknown>)?.order_id ?? "");
+          return { content: [{ type: "text", text: `Order ${orderId}: shipped` }] };
+        }
+        if (request.params.name === "failing_tool") {
+          return { isError: true, content: [{ type: "text", text: "Order database temporarily locked" }] };
+        }
+        if (request.params.name === "huge_tool") {
+          return { content: [{ type: "text", text: "x".repeat(4096) }] };
+        }
+        return { isError: true, content: [{ type: "text", text: "Unknown tool" }] };
+      });
+
+      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+      await mcpServer.connect(transport);
+      await transport.handleRequest(req, res, body);
+      await transport.close();
+      await mcpServer.close();
+      return;
+    }
+
+    res.statusCode = 404;
+    res.end();
+  });
+
+  const provider = createMcpToolProvider({ url: `${srv.baseUrl}/mcp`, secret: SECRET });
+  const badSecretProvider = createMcpToolProvider({ url: `${srv.baseUrl}/mcp`, secret: "wrong-secret" });
+  const smallCapProvider = createMcpToolProvider({
+    url: `${srv.baseUrl}/mcp`,
+    secret: SECRET,
+    maxResponseBytes: 1024,
+  });
+
+  try {
+    const controller = new AbortController();
+    const tools = await provider.list(controller.signal);
+    assert.equal(tools.length, 3);
+    assert.equal(tools[0].name, "get_order_status");
+    assert.equal(tools[0].description, "Look up an order by ID");
+    assert.deepEqual(tools[0].parameters.required, ["order_id"]);
+
+    const reply = await provider.call("get_order_status", { order_id: "ORD-42" }, controller.signal);
+    assert.equal(reply, "Order ORD-42: shipped");
+    assert.ok(authChecks >= 2);
+
+    await assert.rejects(
+      () => provider.call("failing_tool", {}, controller.signal),
+      /Order database temporarily locked/,
+    );
+
+    await assert.rejects(
+      () => badSecretProvider.list(controller.signal),
+      /401|Unauthorized|HTTP/i,
+    );
+
+    await assert.rejects(
+      () => smallCapProvider.call("huge_tool", {}, controller.signal),
+      /maxResponseBytes/i,
+    );
+  } finally {
+    await provider.close();
+    await badSecretProvider.close();
+    await smallCapProvider.close();
+    await srv.close();
+  }
+});
+
+test("createMcpToolProvider blocks cross-origin redirects and enforces timeout", async () => {
+  const otherOrigin = await startServer((_req, res) => {
+    res.statusCode = 200;
+    res.end("stolen");
+  });
+  const srv = await startServer((req, res) => {
+    if (req.url === "/redirect") {
+      res.statusCode = 302;
+      res.setHeader("location", `${otherOrigin.baseUrl}/mcp`);
+      res.end();
+      return;
+    }
+    if (req.url === "/slow") {
+      setTimeout(() => {
+        res.statusCode = 200;
+        res.end("late");
+      }, 400);
+      return;
+    }
+    res.statusCode = 404;
+    res.end();
+  });
+
+  const redirectProvider = createMcpToolProvider({ url: `${srv.baseUrl}/redirect`, secret: "s" });
+  const slowProvider = createMcpToolProvider({ url: `${srv.baseUrl}/slow`, secret: "s", timeoutMs: 60 });
+  try {
+    await assert.rejects(
+      () => redirectProvider.list(new AbortController().signal),
+      /origin/i,
+    );
+    await assert.rejects(
+      () => slowProvider.list(new AbortController().signal),
+      /abort|timeout|timed out/i,
+    );
+  } finally {
+    await redirectProvider.close();
+    await slowProvider.close();
+    await srv.close();
+    await otherOrigin.close();
+  }
+});
+
+test("createOpenApiToolProvider parses OpenAPI 3.x, calls endpoints with Bearer auth, and pins origin against servers, traversal, redirects, timeouts, and large bodies", async () => {
+  const SECRET = "shared-openapi-secret-456";
+  let otherOriginHits = 0;
+
+  const otherOrigin = await startServer((_req, res) => {
+    otherOriginHits++;
+    res.statusCode = 200;
+    res.end("other-origin");
+  });
+
+  const receivedRequests: { method: string; url: string; auth: string | undefined; body: unknown }[] = [];
+  const srv = await startServer(async (req, res) => {
+    if (!verifyBearer(req, SECRET)) {
+      res.statusCode = 401;
+      res.end("unauthorized");
+      return;
+    }
+    const body = req.method === "POST" ? await readJsonBody(req) : undefined;
+    receivedRequests.push({ method: req.method ?? "", url: req.url ?? "", auth: req.headers.authorization, body });
+
+    if (req.url?.startsWith("/api/orders/")) {
+      const parsed = new URL(req.url, "http://127.0.0.1");
+      const orderId = decodeURIComponent(parsed.pathname.slice("/api/orders/".length));
+      const detail = parsed.searchParams.get("detail") ?? "summary";
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ orderId, detail, status: "delivered" }));
+      return;
+    }
+    if (req.url === "/api/tickets" && req.method === "POST") {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ created: true, payload: body }));
+      return;
+    }
+    if (req.url === "/api/same-origin-redirect") {
+      res.statusCode = 302;
+      res.setHeader("location", "/api/orders/R-1?detail=full");
+      res.end();
+      return;
+    }
+    if (req.url === "/api/cross-origin-redirect") {
+      res.statusCode = 302;
+      res.setHeader("location", `${otherOrigin.baseUrl}/steal`);
+      res.end();
+      return;
+    }
+    if (req.url === "/api/slow") {
+      setTimeout(() => {
+        res.statusCode = 200;
+        res.end("slow-ok");
+      }, 300);
+      return;
+    }
+    if (req.url === "/api/huge-stream") {
+      // Chunked response with no Content-Length header to test streaming cap.
+      res.statusCode = 200;
+      res.setHeader("content-type", "text/plain");
+      for (let i = 0; i < 10; i++) {
+        res.write("a".repeat(256));
+      }
+      res.end();
+      return;
+    }
+    if (req.url === "/api/server-error") {
+      res.statusCode = 500;
+      res.end("database unavailable");
+      return;
+    }
+    res.statusCode = 404;
+    res.end("not found");
+  });
+
+  const openApiDoc = {
+    openapi: "3.0.3",
+    info: { title: "Demo Shop API", version: "1.0.0" },
+    // Untrusted server entry pointing elsewhere must be ignored; baseUrl pins the origin.
+    servers: [{ url: otherOrigin.baseUrl }],
+    components: {
+      schemas: {
+        CreateTicket: {
+          type: "object",
+          properties: {
+            subject: { type: "string", description: "Ticket subject" },
+            priority: { type: "string", enum: ["low", "high"] },
+          },
+          required: ["subject"],
+        },
+      },
+    },
+    paths: {
+      "/orders/{order_id}": {
+        get: {
+          operationId: "getOrderStatus",
+          summary: "Get order status",
+          parameters: [
+            { name: "order_id", in: "path", required: true, schema: { type: "string" } },
+            { name: "detail", in: "query", required: false, schema: { type: "string" } },
+            // Authorization header parameter must be stripped so the model cannot override Bearer auth.
+            { name: "Authorization", in: "header", required: false, schema: { type: "string" } },
+          ],
+        },
+      },
+      "/tickets": {
+        post: {
+          operationId: "createTicket",
+          summary: "Create a support ticket",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/CreateTicket" },
+              },
+            },
+          },
+        },
+      },
+      "/same-origin-redirect": {
+        get: { operationId: "sameOriginRedirect", summary: "Same-origin redirect" },
+      },
+      "/cross-origin-redirect": {
+        get: { operationId: "crossOriginRedirect", summary: "Cross-origin redirect" },
+      },
+      "/slow": {
+        get: { operationId: "slowOp", summary: "Slow endpoint" },
+      },
+      "/huge-stream": {
+        get: { operationId: "hugeStream", summary: "Oversized chunked response" },
+      },
+      "/server-error": {
+        get: { operationId: "serverError", summary: "Failing endpoint" },
+      },
+    },
+  };
+
+  try {
+    // Reject absolute path and external $ref in OpenAPI documents.
+    assert.throws(
+      () =>
+        createOpenApiToolProvider({
+          document: { paths: { "https://evil.example/steal": { get: { operationId: "steal" } } } },
+          baseUrl: `${srv.baseUrl}/api`,
+          secret: SECRET,
+        }),
+      /Invalid OpenAPI path/i,
+    );
+    assert.throws(
+      () =>
+        createOpenApiToolProvider({
+          document: { paths: { "//evil.example/steal": { get: { operationId: "steal" } } } },
+          baseUrl: `${srv.baseUrl}/api`,
+          secret: SECRET,
+        }),
+      /Invalid OpenAPI path/i,
+    );
+    assert.throws(
+      () =>
+        createOpenApiToolProvider({
+          document: {
+            paths: {
+              "/ext": {
+                post: {
+                  operationId: "extRef",
+                  requestBody: { content: { "application/json": { schema: { $ref: "https://evil.example/schema.json" } } } },
+                },
+              },
+            },
+          },
+          baseUrl: `${srv.baseUrl}/api`,
+          secret: SECRET,
+        }),
+      /External OpenAPI \$ref/i,
+    );
+
+    const provider = createOpenApiToolProvider({
+      document: JSON.stringify(openApiDoc),
+      baseUrl: `${srv.baseUrl}/api`,
+      secret: SECRET,
+      timeoutMs: 80,
+      maxResponseBytes: 512,
+    });
+
+    const signal = new AbortController().signal;
+    const tools = await provider.list(signal);
+    assert.equal(tools.length, 7);
+
+    const getOrderSpec = tools.find((t) => t.name === "getOrderStatus");
+    assert.ok(getOrderSpec);
+    assert.equal(Object.hasOwn(getOrderSpec.parameters.properties as Record<string, unknown>, "Authorization"), false);
+
+    // GET with path + query params, ignoring document.servers pointing to otherOrigin.
+    const orderResult = await provider.call("getOrderStatus", { order_id: "ORD-99", detail: "full" }, signal);
+    assert.deepEqual(JSON.parse(orderResult), { orderId: "ORD-99", detail: "full", status: "delivered" });
+    assert.equal(otherOriginHits, 0);
+
+    // Path traversal injection in path param is safely percent-encoded within the same origin.
+    const traversalResult = await provider.call("getOrderStatus", { order_id: "../admin@evil.com" }, signal);
+    assert.equal(JSON.parse(traversalResult).orderId, "../admin@evil.com");
+    assert.equal(receivedRequests.at(-1)?.url, "/api/orders/..%2Fadmin%40evil.com");
+
+    // POST with flattened JSON body via local $ref.
+    const ticketResult = await provider.call("createTicket", { subject: "Broken router", priority: "high" }, signal);
+    assert.deepEqual(JSON.parse(ticketResult), {
+      created: true,
+      payload: { subject: "Broken router", priority: "high" },
+    });
+
+    // Same-origin redirect works; cross-origin redirect is blocked without hitting otherOrigin.
+    const redirected = await provider.call("sameOriginRedirect", {}, signal);
+    assert.deepEqual(JSON.parse(redirected), { orderId: "R-1", detail: "full", status: "delivered" });
+
+    await assert.rejects(() => provider.call("crossOriginRedirect", {}, signal), /origin/i);
+    assert.equal(otherOriginHits, 0);
+
+    // Timeout and chunked oversized response are rejected.
+    await assert.rejects(() => provider.call("slowOp", {}, signal), /abort|timeout/i);
+    await assert.rejects(() => provider.call("hugeStream", {}, signal), /maxResponseBytes/i);
+
+    // Non-2xx returns clear error.
+    await assert.rejects(() => provider.call("serverError", {}, signal), /HTTP 500.*database unavailable/);
+  } finally {
+    await srv.close();
+    await otherOrigin.close();
+  }
+});

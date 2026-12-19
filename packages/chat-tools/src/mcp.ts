@@ -1,0 +1,203 @@
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type { ToolProvider, ToolSpec } from "@n2ns/chat-core/types";
+import {
+  createSafeFetch,
+  DEFAULT_MAX_REDIRECTS,
+  DEFAULT_MAX_RESPONSE_BYTES,
+  DEFAULT_TIMEOUT_MS,
+  validateOriginUrl,
+  validatePositiveInt,
+  validateSecret,
+} from "./http.js";
+
+const MAX_LIST_PAGES = 50;
+const MAX_LIST_TOOLS = 500;
+
+export type McpToolProviderOptions = {
+  url: string;
+  secret: string;
+  timeoutMs?: number;
+  maxResponseBytes?: number;
+  maxRedirects?: number;
+  clientInfo?: { name: string; version: string };
+  fetch?: typeof fetch;
+};
+
+export type McpToolProvider = ToolProvider & {
+  close(): Promise<void>;
+};
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function formatContentItem(item: Record<string, unknown>): string {
+  if (item.type === "text" && typeof item.text === "string") return item.text;
+  if (item.type === "resource" && isPlainObject(item.resource)) {
+    if (typeof item.resource.text === "string") return item.resource.text;
+    if (typeof item.resource.uri === "string") return `[resource: ${item.resource.uri}]`;
+  }
+  if (item.type === "resource_link" && typeof item.uri === "string") {
+    return typeof item.name === "string" ? `[${item.name}: ${item.uri}]` : `[resource: ${item.uri}]`;
+  }
+  if (item.type === "image" || item.type === "audio") {
+    const mime = typeof item.mimeType === "string" ? item.mimeType : item.type;
+    return `[${mime}]`;
+  }
+  return JSON.stringify(item);
+}
+
+function formatCallResult(result: unknown): { text: string; isError: boolean } {
+  if (!isPlainObject(result)) return { text: String(result ?? ""), isError: false };
+  const isError = result.isError === true;
+  const parts: string[] = [];
+  if (Array.isArray(result.content)) {
+    for (const entry of result.content) {
+      if (isPlainObject(entry)) {
+        const formatted = formatContentItem(entry);
+        if (formatted) parts.push(formatted);
+      }
+    }
+  }
+  if (parts.length > 0) return { text: parts.join("\n"), isError };
+  if (result.structuredContent !== undefined) {
+    return { text: JSON.stringify(result.structuredContent), isError };
+  }
+  return { text: "", isError };
+}
+
+// Creates a ToolProvider backed by a remote MCP server over Streamable HTTP.
+export function createMcpToolProvider(options: McpToolProviderOptions): McpToolProvider {
+  const endpoint = validateOriginUrl(options.url, "createMcpToolProvider: url");
+  const secret = validateSecret(options.secret, "createMcpToolProvider");
+  const timeoutMs = validatePositiveInt(options.timeoutMs, DEFAULT_TIMEOUT_MS, "timeoutMs");
+  const maxResponseBytes = validatePositiveInt(
+    options.maxResponseBytes,
+    DEFAULT_MAX_RESPONSE_BYTES,
+    "maxResponseBytes",
+  );
+  const maxRedirects = validatePositiveInt(options.maxRedirects, DEFAULT_MAX_REDIRECTS, "maxRedirects");
+  const clientInfo = options.clientInfo ?? { name: "n2n-chat", version: "0.1.0" };
+
+  const safeFetch = createSafeFetch({
+    allowedOrigin: endpoint.origin,
+    secret,
+    timeoutMs,
+    maxResponseBytes,
+    maxRedirects,
+    fetchImpl: options.fetch,
+  });
+
+  type Connection = { client: Client; transport: StreamableHTTPClientTransport };
+  let active: Connection | null = null;
+  let connecting: Promise<Connection> | null = null;
+
+  async function disconnect(conn: Connection | null): Promise<void> {
+    if (!conn) return;
+    await conn.client.close().catch(() => {});
+    await conn.transport.close().catch(() => {});
+  }
+
+  async function resetConnection(): Promise<void> {
+    const prev = active;
+    active = null;
+    connecting = null;
+    await disconnect(prev);
+  }
+
+  async function ensureConnected(signal: AbortSignal): Promise<Connection> {
+    if (signal.aborted) {
+      throw signal.reason ?? new Error("MCP operation aborted");
+    }
+    if (active) return active;
+    if (!connecting) {
+      connecting = (async () => {
+        const transport = new StreamableHTTPClientTransport(endpoint, {
+          fetch: safeFetch,
+          requestInit: {
+            headers: { Authorization: `Bearer ${secret}` },
+          },
+          reconnectionOptions: {
+            initialReconnectionDelay: 200,
+            maxReconnectionDelay: 1000,
+            reconnectionDelayGrowFactor: 1.5,
+            maxRetries: 0,
+          },
+        });
+        const client = new Client(clientInfo);
+        try {
+          await client.connect(transport, { signal, timeout: timeoutMs });
+          const conn: Connection = { client, transport };
+          active = conn;
+          return conn;
+        } catch (err) {
+          await disconnect({ client, transport });
+          throw err;
+        } finally {
+          connecting = null;
+        }
+      })();
+    }
+    return connecting;
+  }
+
+  async function withClient<T>(signal: AbortSignal, run: (client: Client) => Promise<T>): Promise<T> {
+    const conn = await ensureConnected(signal);
+    try {
+      return await run(conn.client);
+    } catch (err) {
+      if (!signal.aborted) {
+        await resetConnection();
+      }
+      throw err;
+    }
+  }
+
+  return {
+    async list(signal: AbortSignal): Promise<ToolSpec[]> {
+      return withClient(signal, async (client) => {
+        const specs: ToolSpec[] = [];
+        let cursor: string | undefined;
+        for (let page = 0; page < MAX_LIST_PAGES; page++) {
+          const response = await client.listTools(cursor ? { cursor } : undefined, { signal, timeout: timeoutMs });
+          for (const tool of response.tools) {
+            if (specs.length >= MAX_LIST_TOOLS) {
+              throw new Error(`MCP server returned more than ${MAX_LIST_TOOLS} tools`);
+            }
+            specs.push({
+              name: tool.name,
+              description: tool.description ?? "",
+              parameters: (tool.inputSchema ?? { type: "object", properties: {} }) as Record<string, unknown>,
+            });
+          }
+          if (!response.nextCursor) break;
+          cursor = response.nextCursor;
+        }
+        return specs;
+      });
+    },
+
+    async call(name: string, args: unknown, signal: AbortSignal): Promise<string> {
+      if (args !== undefined && args !== null && !isPlainObject(args)) {
+        throw new Error(`MCP tool "${name}" arguments must be a JSON object`);
+      }
+      const result = await withClient(signal, (client) =>
+        client.callTool(
+          { name, arguments: (args ?? {}) as Record<string, unknown> },
+          undefined,
+          { signal, timeout: timeoutMs },
+        ),
+      );
+      const { text, isError } = formatCallResult(result);
+      if (isError) {
+        throw new Error(text || `MCP tool "${name}" returned an error`);
+      }
+      return text;
+    },
+
+    async close(): Promise<void> {
+      await resetConnection();
+    },
+  };
+}

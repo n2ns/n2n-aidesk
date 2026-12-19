@@ -1,0 +1,160 @@
+export const DEFAULT_TIMEOUT_MS = 15_000;
+export const DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024; // 1 MiB
+export const DEFAULT_MAX_REDIRECTS = 5;
+
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+export function isLoopbackHost(hostname: string): boolean {
+  const bare = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  if (bare === "localhost" || bare === "::1") return true;
+  const parts = bare.split(".");
+  if (parts.length !== 4 || parts[0] !== "127") return false;
+  return parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) >= 0 && Number(part) <= 255);
+}
+
+export function validateOriginUrl(rawUrl: string, label: string): URL {
+  let url: URL;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    throw new Error(`${label} must be a valid URL`);
+  }
+  if (url.username || url.password) {
+    throw new Error(`${label} must not contain embedded credentials`);
+  }
+  if (url.protocol === "https:") return url;
+  if (url.protocol === "http:" && isLoopbackHost(url.hostname)) return url;
+  throw new Error(`${label} must use https (http is allowed only for loopback addresses)`);
+}
+
+export function assertSameOrigin(target: URL, allowedOrigin: string, label: string): void {
+  if (target.protocol !== "https:" && !(target.protocol === "http:" && isLoopbackHost(target.hostname))) {
+    throw new Error(`${label} protocol "${target.protocol}" is not allowed`);
+  }
+  if (target.origin !== allowedOrigin) {
+    throw new Error(`${label} origin "${target.origin}" does not match configured origin "${allowedOrigin}"`);
+  }
+}
+
+export function validateSecret(secret: string, label: string): string {
+  if (typeof secret !== "string" || secret.trim().length === 0) {
+    throw new Error(`${label} requires a non-empty secret`);
+  }
+  return secret;
+}
+
+export function validatePositiveInt(value: number | undefined, fallback: number, label: string): number {
+  if (value === undefined) return fallback;
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new Error(`${label} must be a positive number`);
+  }
+  return Math.floor(value);
+}
+
+function withBoundedBody(response: Response, maxResponseBytes: number): Response {
+  const contentLengthHeader = response.headers.get("content-length");
+  if (contentLengthHeader !== null) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxResponseBytes) {
+      void response.body?.cancel().catch(() => {});
+      throw new Error(`Response size ${declared} exceeds maxResponseBytes (${maxResponseBytes})`);
+    }
+  }
+  if (!response.body) return response;
+
+  let received = 0;
+  const bounded = response.body.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        received += chunk.byteLength;
+        if (received > maxResponseBytes) {
+          controller.error(new Error(`Response exceeded maxResponseBytes (${maxResponseBytes})`));
+          return;
+        }
+        controller.enqueue(chunk);
+      },
+    }),
+  );
+
+  return new Response(bounded, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
+}
+
+export type SafeFetchOptions = {
+  allowedOrigin: string;
+  secret: string;
+  timeoutMs: number;
+  maxResponseBytes: number;
+  maxRedirects: number;
+  fetchImpl?: typeof fetch;
+};
+
+// Fetch wrapper pinned to a single configured origin, injecting Bearer auth,
+// enforcing per-request timeouts, blocking cross-origin redirects, and capping response bytes.
+export function createSafeFetch(options: SafeFetchOptions): (input: string | URL, init?: RequestInit) => Promise<Response> {
+  const { allowedOrigin, secret, timeoutMs, maxResponseBytes, maxRedirects } = options;
+  const baseFetch = options.fetchImpl ?? globalThis.fetch;
+
+  return async (input: string | URL, init?: RequestInit): Promise<Response> => {
+    let currentUrl: URL;
+    try {
+      currentUrl = input instanceof URL ? new URL(input.href) : new URL(input);
+    } catch {
+      throw new Error(`Invalid request URL: ${String(input)}`);
+    }
+    assertSameOrigin(currentUrl, allowedOrigin, "Request URL");
+
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const signal = init?.signal ? AbortSignal.any([init.signal, timeoutSignal]) : timeoutSignal;
+
+    let method = (init?.method ?? "GET").toUpperCase();
+    let body = init?.body;
+    const baseHeaders = new Headers(init?.headers);
+    baseHeaders.set("Authorization", `Bearer ${secret}`);
+
+    let redirects = 0;
+    for (;;) {
+      const response = await baseFetch(currentUrl, {
+        ...init,
+        method,
+        body,
+        headers: new Headers(baseHeaders),
+        redirect: "manual",
+        signal,
+      });
+
+      if (REDIRECT_STATUSES.has(response.status)) {
+        const location = response.headers.get("location");
+        if (!location) return withBoundedBody(response, maxResponseBytes);
+
+        await response.body?.cancel().catch(() => {});
+        redirects += 1;
+        if (redirects > maxRedirects) {
+          throw new Error(`Too many redirects (exceeded ${maxRedirects})`);
+        }
+
+        let nextUrl: URL;
+        try {
+          nextUrl = new URL(location, currentUrl);
+        } catch {
+          throw new Error(`Invalid redirect target: ${location}`);
+        }
+        assertSameOrigin(nextUrl, allowedOrigin, "Redirect target");
+
+        if (response.status === 303 || ((response.status === 301 || response.status === 302) && method === "POST")) {
+          method = "GET";
+          body = undefined;
+          baseHeaders.delete("content-type");
+          baseHeaders.delete("content-length");
+        }
+        currentUrl = nextUrl;
+        continue;
+      }
+
+      return withBoundedBody(response, maxResponseBytes);
+    }
+  };
+}
