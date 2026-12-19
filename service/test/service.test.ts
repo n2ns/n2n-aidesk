@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import type { LlmClient } from "@n2ns/chat-core";
+import { chatContext } from "@n2ns/chat-core/internal";
 import { createService } from "../dist/app.js";
 import { loadConfig, parseConfig } from "../dist/config.js";
 
@@ -144,5 +145,41 @@ test("main.js stops on SIGTERM, and its backup command copies the database onlin
     assert.equal(code, 0, output);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the configuration drives the window config, phone rules, the location rule and the staff language", async () => {
+  const dir = tempDir();
+  const actions = [{ name: "book", label: { en: "Book now", zh: "立即预订" }, message: { en: "I want to book", zh: "我要预订" } }];
+  const service = await createService(loadConfig(writeConfig(dir, {
+    actions,
+    phone: { countryCode: "855", trunkPrefix: "0", digitSets: ["០១២៣៤៥៦៧៨៩"] },
+    locationCountsTowardDailyLimit: false,
+    telegram: { botToken: "123:test", supportChatId: "-1001", webhookSecret: "hook-secret", staffLanguage: "zh" },
+  })), { llm: fakeLlm, toolProvider: null, logger: false });
+  try {
+    const res = await service.app.inject({ method: "GET", url: "/chat/config" });
+    assert.deepEqual(res.json(), { enableHandoff: true, locales: ["en", "zh"], actions });
+
+    const { turn, handoff } = chatContext(service.chat);
+    assert.deepEqual(turn.contact.normalizePhone?.(turn.contact.foldLocalDigits!("០១២ ៣៤៥ ៦៧៨")), { display: "+85512345678", key: "intl:+85512345678" });
+    const place = { latitude: 11.55, longitude: 104.92 };
+    assert.equal(turn.countsTowardDailyLimit?.({ channel: "web", content: "My location", place, language: "en" }), false);
+    assert.equal(turn.countsTowardDailyLimit?.({ channel: "web", content: "Hello", language: "en" }), true);
+    assert.match(handoff.staff.replyHint, /[\u4e00-\u9fff]/, "staff texts are in Chinese");
+  } finally {
+    await service.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  const plain = tempDir();
+  const noTelegram = await createService(loadConfig(writeConfig(plain)), { llm: fakeLlm, toolProvider: null, logger: false });
+  try {
+    const res = await noTelegram.app.inject({ method: "GET", url: "/chat/config" });
+    assert.deepEqual(res.json(), { enableHandoff: false, locales: ["en", "zh"], actions: [] });
+    assert.equal(chatContext(noTelegram.chat).turn.countsTowardDailyLimit, undefined, "by default every AI turn counts");
+  } finally {
+    await noTelegram.close();
+    rmSync(plain, { recursive: true, force: true });
   }
 });

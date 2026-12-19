@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import cors from "@fastify/cors";
 import rateLimit from "@fastify/rate-limit";
 import Fastify, { type FastifyInstance } from "fastify";
-import { createChat, createOpenAiClient, type Chat, type ChatLogger, type CustomerChannel, type LlmClient, type ToolProvider } from "@n2ns/chat-core";
+import { createChat, createOpenAiClient, createPhoneRules, type Chat, type ChatLogger, type CustomerChannel, type LlmClient, type ToolProvider } from "@n2ns/chat-core";
 import { createBasicTurnPlugin, createDefaultHandoffPlugin } from "@n2ns/chat-core/helpers";
 import { telegramAgent } from "@n2ns/chat-telegram/agent";
 import { createTelegramBot } from "@n2ns/chat-telegram/bot";
@@ -64,6 +64,9 @@ export async function createService(config: ServiceConfig, overrides: ServiceOve
     // without a support group there is no handoff: the model gets no handoff tool
     ...(telegram ? {} : { handoffTool: false as const }),
     ...(tools ? { toolProvider: tools } : {}),
+    ...(config.phone ? { contact: createPhoneRules(config.phone) } : {}),
+    // a message that shares a location counts toward the daily limit unless the configuration says otherwise
+    ...(config.locationCountsTowardDailyLimit ? {} : { countsTowardDailyLimit: ({ place }: { place?: unknown }) => !place }),
   });
 
   const customers: ((chat: Chat) => CustomerChannel)[] = [webChannel()];
@@ -71,7 +74,7 @@ export async function createService(config: ServiceConfig, overrides: ServiceOve
   if (telegram) {
     const bot = createTelegramBot({ token: telegram.botToken, chatId: telegram.supportChatId });
     const webhook = telegramWebhook({ bot, secret: telegram.webhookSecret });
-    agent = telegramAgent({ bot, supportChatId: telegram.supportChatId, webhook });
+    agent = telegramAgent({ bot, supportChatId: telegram.supportChatId, webhook, language: telegram.staffLanguage });
     if (telegram.privateChats) customers.push(telegramCustomer({ bot, webhook }));
   }
 
@@ -80,7 +83,7 @@ export async function createService(config: ServiceConfig, overrides: ServiceOve
     migrations: [TELEGRAM_MIGRATIONS],
     llm: overrides.llm ?? createOpenAiClient(config.model),
     turn,
-    ...(agent ? { agent, handoff: createDefaultHandoffPlugin() } : {}),
+    ...(agent ? { agent, handoff: createDefaultHandoffPlugin({ locale: telegram!.staffLanguage }) } : {}),
     customers,
     maxConcurrentModelRequests: config.maxConcurrentModelRequests,
     logger,
@@ -91,6 +94,9 @@ export async function createService(config: ServiceConfig, overrides: ServiceOve
   await app.register(rateLimit, { global: false });
   await app.register(chat.fastify);
   app.get("/widget.js", async (_request, reply) => reply.type("application/javascript; charset=utf-8").send(widget));
+  // what the chat window shows: the handoff button, the languages and the action buttons
+  const windowConfig = { enableHandoff: Boolean(telegram), locales, actions: config.actions };
+  app.get("/chat/config", async () => windowConfig);
 
   return {
     app,

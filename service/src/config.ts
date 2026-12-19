@@ -26,7 +26,8 @@ export type ServiceConfig = {
   // the token of the records API (Authorization: Bearer <adminToken>); without it the API is off
   adminToken?: string;
   // the Telegram support group (and optionally private chats with the bot); without it there is no handoff
-  telegram?: { botToken: string; supportChatId: string; webhookSecret: string; privateChats: boolean };
+  // staffLanguage: the language of the texts staff read in the support group (default "en")
+  telegram?: { botToken: string; supportChatId: string; webhookSecret: string; privateChats: boolean; staffLanguage: "en" | "zh" };
 };
 
 class ConfigError extends Error {
@@ -172,11 +173,14 @@ export function parseConfig(raw: unknown, baseDir: string): ServiceConfig {
   let telegram: ServiceConfig["telegram"];
   if (raw.telegram !== undefined) {
     const t = object(raw, "telegram", "");
+    const staffLanguage = str(t, "staffLanguage", "telegram.", true) ?? "en";
+    if (staffLanguage !== "en" && staffLanguage !== "zh") throw new ConfigError('telegram.staffLanguage must be "en" or "zh"');
     telegram = {
       botToken: str(t, "botToken", "telegram."),
       supportChatId: str(t, "supportChatId", "telegram."),
       webhookSecret: str(t, "webhookSecret", "telegram."),
       privateChats: bool(t, "privateChats", "telegram.", false),
+      staffLanguage,
     };
   }
 

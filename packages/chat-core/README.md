@@ -90,7 +90,7 @@ Every staff reply is written together with a row in `chat_deliveries` (one trans
   - Handoff summaries, labels and contact extraction use the most recent 100 stored messages in chronological order. Contact extraction uses customer messages, the saved contact and any current customer reply to the handoff prompt.
 - **Default phone normalization limits**:
   - Built-in `normalizeGenericPhone` folds full-width digits and punctuation (`+`, `(`, `)`, `-`, `.`), accepts E.164 international numbers (`+` followed by 8-15 digits) and plain 8-15 digit numbers, and rejects single-dot decimals (such as GPS coordinates) and `NNNN-NNNN` / `NNNN NNNN` room ranges.
-  - National formats without a country code (for example leading-zero local numbers) or non-ASCII numeral scripts require supplying `TurnPlugin.contact` (`normalizePhone`, `foldLocalDigits`, `isPhoneStartToken`).
+  - National formats without a country code (for example leading-zero local numbers) or non-ASCII numeral scripts require supplying `TurnPlugin.contact` (`normalizePhone`, `foldLocalDigits`, `isPhoneStartToken`). `createPhoneRules({ countryCode, trunkPrefix?, digitSets? })` from `@n2ns/chat-core` builds them for one country: national numbers starting with the trunk prefix (or with the country code without `+`) are read as that country's numbers and keyed in international form, and the digits of each extra set (listed from zero to nine, for example Khmer) are read as 0-9.
 
 ## Building a Custom `AgentChannel`
 

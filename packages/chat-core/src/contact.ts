@@ -47,6 +47,53 @@ export function normalizeGenericPhone(raw: string): NormalizedPhone | null {
   return null;
 }
 
+export type PhoneRuleOptions = {
+  // the country calling code, digits only (for example "855")
+  countryCode: string;
+  // the local trunk prefix national numbers start with (for example "0")
+  trunkPrefix?: string;
+  // extra digit sets read as 0-9, each listing its digits from zero to nine (for example Khmer "០១២៣៤៥៦៧៨៩")
+  digitSets?: string[];
+};
+
+// Contact rules for one country: international numbers as before, and national numbers that start with the trunk
+// prefix (or with the country code without +) are read as that country's numbers, keyed in international form so the
+// two spellings of one number count once. Digits of the extra digit sets are read as 0-9.
+export function createPhoneRules(options: PhoneRuleOptions): ContactOptions & { foldLocalDigits: (raw: string) => string } {
+  if (!/^[1-9]\d{0,3}$/.test(options.countryCode)) throw new Error("createPhoneRules: countryCode must be 1-4 digits");
+  const trunk = options.trunkPrefix;
+  if (trunk !== undefined && !/^\d{1,2}$/.test(trunk)) throw new Error("createPhoneRules: trunkPrefix must be 1 or 2 digits");
+  const digitMap = new Map<string, string>();
+  for (const set of options.digitSets ?? []) {
+    const digits = [...set];
+    if (digits.length !== 10) throw new Error(`createPhoneRules: the digit set "${set}" must list 10 digits, 0 to 9`);
+    digits.forEach((digit, value) => digitMap.set(digit, String(value)));
+  }
+  const foldLocalDigits = (raw: string) => (digitMap.size ? [...raw].map((ch) => digitMap.get(ch) ?? ch).join("") : raw);
+  const country = options.countryCode;
+  const national = (digits: string): NormalizedPhone | null => {
+    const e164 = `+${country}${digits}`;
+    if (!/^\+[1-9]\d{7,14}$/.test(e164)) return null;
+    return { display: e164, key: `intl:${e164}` };
+  };
+  const normalizePhone = (raw: string): NormalizedPhone | null => {
+    const trimmed = foldContactChars(raw, foldLocalDigits).trim();
+    if ((trimmed.match(/\./g) ?? []).length === 1) return null;
+    if (/^\d{4}[\s-]\d{4}$/.test(trimmed)) return null;
+    const compact = trimmed.replace(/[\s\-().]/g, "");
+    if (trunk !== undefined && compact.startsWith(trunk) && /^[1-9]\d{5,12}$/.test(compact.slice(trunk.length))) {
+      return national(compact.slice(trunk.length));
+    }
+    if (compact.startsWith(country) && /^[1-9]\d{5,12}$/.test(compact.slice(country.length))) {
+      const phone = national(compact.slice(country.length));
+      if (phone) return phone;
+    }
+    return normalizeGenericPhone(trimmed);
+  };
+  const isPhoneStartToken = (token: string) => token.startsWith("+") || (trunk !== undefined && token.startsWith(trunk));
+  return { normalizePhone, foldLocalDigits, isPhoneStartToken };
+}
+
 function defaultIsPhoneStartToken(token: string) {
   return token.startsWith("+") || token.startsWith("0");
 }

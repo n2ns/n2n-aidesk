@@ -1,4 +1,5 @@
 export { createChat, type Chat, type ChatOptions } from "./chat.js";
+export { createPhoneRules, type PhoneRuleOptions } from "./contact.js";
 export { isNotDelivered } from "./handoff.js";
 export {
   DELIVERY_UNKNOWN, HANDOFF_UNAVAILABLE, type AgentReplyResult, type CloseHumanResult, type CustomerMessageInput, type CustomerMessageResult, type HandoffRequestInput, type HandoffRequestResult,
