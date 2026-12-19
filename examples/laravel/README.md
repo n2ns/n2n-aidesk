@@ -1,0 +1,67 @@
+# Laravel Integration Example (`laravel/mcp`)
+
+Minimal example showing how a Laravel website (PHP + MySQL or any other database) integrates with a standalone `n2n-chat` instance:
+
+- Adds the chat widget via a single `<script>` tag in a Blade layout.
+- Exposes site business-logic tools (`get_order_status`, `check_product_stock`) over MCP Streamable HTTP using the official [`laravel/mcp`](https://github.com/laravel/mcp) package (`v1.4.0`, MIT, PHP `^8.2`, Laravel `12.41.1+` / `13.x`, docs: <https://laravel.com/docs/mcp>).
+- Authenticates requests from `n2n-chat` with a shared secret (`Authorization: Bearer <secret>`) verified in constant time via `hash_equals`.
+
+## Step-by-Step Setup in a Laravel App
+
+1. **Install the official Laravel MCP package**:
+
+   ```bash
+   composer require laravel/mcp
+   php artisan vendor:publish --tag=ai-routes
+   ```
+
+2. **Configure environment variables** in `.env`:
+
+   ```dotenv
+   N2N_CHAT_URL=https://chat.example.com
+   N2N_CHAT_SECRET=replace-with-a-long-random-secret
+   ```
+
+   Add the `n2n_chat` entry from [`config/services.php`](./config/services.php) into your app's `config/services.php`.
+
+3. **Copy the middleware, tools, server, and route**:
+
+   - [`app/Http/Middleware/VerifyN2nChatSecret.php`](./app/Http/Middleware/VerifyN2nChatSecret.php) — validates `Authorization: Bearer <secret>` using `hash_equals`.
+   - [`app/Mcp/Tools/GetOrderStatusTool.php`](./app/Mcp/Tools/GetOrderStatusTool.php) — looks up order status (swap the sample array for your own Eloquent query).
+   - [`app/Mcp/Tools/CheckProductStockTool.php`](./app/Mcp/Tools/CheckProductStockTool.php) — checks product stock by SKU.
+   - [`app/Mcp/Servers/SupportChatServer.php`](./app/Mcp/Servers/SupportChatServer.php) — registers the tools on the MCP server.
+   - [`routes/ai.php`](./routes/ai.php) — mounts `POST /mcp/chat` via `Mcp::web(...)` with `VerifyN2nChatSecret`.
+
+   > Note: `POST /mcp/chat` is a server-to-server API endpoint called by `n2n-chat`, not a browser form. Exclude `/mcp/*` from CSRF verification if your app applies web CSRF middleware globally (in `bootstrap/app.php`: `$middleware->validateCsrfTokens(except: ['mcp/*'])`).
+
+4. **Embed the chat window in your Blade layout**:
+
+   Add the single `<script>` tag shown in [`resources/views/layouts/app.blade.php`](./resources/views/layouts/app.blade.php):
+
+   ```blade
+   <script src="{{ rtrim(config('services.n2n_chat.url'), '/') }}/widget.js" defer></script>
+   ```
+
+5. **Point `n2n-chat` at your Laravel MCP endpoint**:
+
+   Configure `n2n-chat` with the same shared secret and `https://<your-laravel-site>/mcp/chat` (in code via `@n2ns/chat-tools`):
+
+   ```ts
+   import { createMcpToolProvider } from "@n2ns/chat-tools";
+   import { createBasicTurnPlugin } from "@n2ns/chat-core/helpers";
+
+   const toolProvider = createMcpToolProvider({
+     url: "https://shop.example.com/mcp/chat",
+     secret: process.env.N2N_CHAT_SECRET!,
+   });
+
+   const turn = createBasicTurnPlugin({
+     locales: ["en", "zh"],
+     system: "You are Example Store's support assistant.",
+     toolProvider,
+   });
+   ```
+
+## Fallback for Older Laravel Versions (OpenAPI + Standard Routes)
+
+If your Laravel app is on an older version before Laravel 12.41.1 (where `laravel/mcp` cannot be installed), expose ordinary JSON routes protected by the same `VerifyN2nChatSecret` middleware (for example `GET /api/chat-tools/orders/{order_id}`), describe them in an OpenAPI 3.x JSON document, and configure `n2n-chat` with `createOpenApiToolProvider({ document, baseUrl, secret })`.
