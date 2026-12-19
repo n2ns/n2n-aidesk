@@ -61,7 +61,7 @@ SQL files live in [`migrations/`](./migrations): [`migrations/0001_core.sql`](./
 Every staff reply is written together with a row in `chat_deliveries` (one statement), and the worker of every running chat sends it through the session's customer channel (`CustomerChannel.deliver`):
 
 - A session's messages go out in order: only its oldest pending row is taken; sessions never wait for each other (up to 4 deliveries at a time per process). A row taken by a process that dies is taken again after 5 minutes.
-- `deliver` gets `progress.sentParts` and reports `progress.onPart(n)`, so a long message resumes after the parts already sent.
+- `deliver` gets `progress.sentParts` and reports `progress.onPart(n)`, so a long message resumes after the parts already sent. A call that has not finished after 2 minutes is given up (`progress.signal` aborts) and the row is retried with backoff, well before its 5-minute lease would let another process take it.
 - Errors are retried with backoff from 2 seconds doubling to 5 minutes, or after `DeliveryError.retryAfterSeconds` when the platform said so. A `DeliveryError` with `permanent: true`, or a row pending for 24 hours, becomes `failed`; the thread is told once with `HandoffPlugin.staff.deliveryFailed` (default: "The message was saved, but it could not be delivered to the customer.") and a `delivery_failed` event is sent. A delivered row sends `agent_reply_delivered`.
 
 ## Runtime Behavior and Limits
