@@ -39,6 +39,8 @@ No other properties are allowed. The server uses only the last message (and its 
 | `502` | `{"error": "...", "code": "chat_delivery_unknown"}` | the message was stored but it is unknown whether staff received it; every resend with the same `clientMessageId` gets this answer again. Resend under a new `clientMessageId` (staff may then see it twice). |
 | `502` | `{"error": "..."}` without `code` | the message could not be handled; a resend with the same `clientMessageId` is safe. `error` is one of `The message could not be passed on`, `No agent could be reached`, `The reply could not be saved`, `The assistant is unavailable`, `The session is busy`. When the channel definitely did not post a human-mode message, a resend with the same `clientMessageId` forwards the stored message again without storing a second copy. |
 
+A site without an agent channel (AI only) never hands over: when the model asks for a person the reply is answered as usual (`200`, nothing stored for a handoff), and a turn that fails answers `502` `The assistant is unavailable`.
+
 Without a `clientMessageId`, every resend is a new message. The key never deduplicates AI turns: a resend in AI mode runs a new turn.
 
 ## `POST /chat/handoff`
@@ -52,6 +54,7 @@ Request: `{ "sessionId": "<uuid>", "locale": "<locale>" }` (both required, nothi
 | `200` | `{"mode": "human"}` | the session is with a person (now or already) |
 | `200` | `{"mode": "ai", "prompt": "..."}` | the server needs contact details first; `prompt` is the site's `askContact` text, also stored as an assistant message. The customer's next `POST /chat` starts the handoff. |
 | `404` | `{"error": "Unknown chat session"}` | |
+| `409` | `{"error": "No staff desk is configured", "code": "chat_handoff_unavailable"}` | the site runs without an agent channel (AI only): nothing was stored and the conversation stays with the AI |
 | `429` | the site's `limitNotice` with `Retry-After` | handoff requests have their own minute limit and never count against the daily limits |
 | `502` | `{"error": "No agent could be reached"}` or `{"error": "The session is busy"}` | the staff desk could not be reached, or the session's lock timed out |
 

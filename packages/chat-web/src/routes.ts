@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyReply } from "fastify";
-import type { Chat, ChatMessage, Place } from "@n2ns/chat-core";
+import { HANDOFF_UNAVAILABLE, type Chat, type ChatMessage, type Place } from "@n2ns/chat-core";
 import type { ChatContext } from "@n2ns/chat-core/internal";
 import type { LiveEvent } from "@n2ns/chat-core/events";
 import { AGENT_PAGE_SIZE } from "@n2ns/chat-core/store";
@@ -172,6 +172,8 @@ export function createWebRoutes(chat: Chat, ctx: ChatContext, presence: WebPrese
           return reply.code(result.statusCode).send({ error: result.error });
         case "ask-contact":
           return reply.send({ mode: "ai", prompt: result.prompt });
+        case "unavailable":
+          return reply.code(409).send({ error: "No staff desk is configured", code: HANDOFF_UNAVAILABLE });
         default:
           return reply.send({ mode: "human" });
       }

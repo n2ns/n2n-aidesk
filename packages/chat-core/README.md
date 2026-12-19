@@ -31,7 +31,7 @@ SQL files live in [`migrations/`](./migrations): [`migrations/0001_core.sql`](./
      - `historyContent?(content, role)` (optional): Restores a stored message's text for model context and business logic (for example, stripping metadata appended by `formatStored`). Applies only to history loaded from the database, never to the current turn's message. Without it, content is used as stored.
      - `FinalReply.connecting` (optional): A site-specific text to tell the customer when the handoff this reply asks for starts, instead of `text.connecting`. It applies when a web customer is first asked for contact details: the text is kept with the pending handoff and sent once the customer answers. Without it, `text.connecting` in the pending handoff's locale is used.
    - `handoff` (`HandoffPlugin`, required with `agent`): Handoff topic label resolver (`handoffLabel(history, note, label, { sessionId, store })`) and staff-facing copy (including `staff.historyLine(role, content)` to format each transcript line, presence notices, and the optional `staff.deliveryFailed` notice for a reply that could not be delivered).
-   - `agent` (optional): a factory `(chat) => AgentChannel` for the staff desk (`openThread`, `renameThread`, `post`, `postLocation`, optional `routes` and `purge`), such as `telegramAgent({ bot, supportChatId, webhook })` from `@n2ns/chat-telegram/agent`. A method that fails because the channel answered that nothing was posted (for example an API error response that rejected the request) throws an error with `notDelivered: true`; any other error, including one after part of the content was posted, counts as an unknown outcome. `isNotDelivered(err)` from `@n2ns/chat-core` reads the flag.
+   - `agent` (optional; without it the chat is AI only: `requestHandoff` answers `unavailable`, a handoff the model asks for becomes a normal reply with one warning, and a failed turn answers 502 `The assistant is unavailable`): a factory `(chat) => AgentChannel` for the staff desk (`openThread`, `renameThread`, `post`, `postLocation`, optional `routes` and `purge`), such as `telegramAgent({ bot, supportChatId, webhook })` from `@n2ns/chat-telegram/agent`. A method that fails because the channel answered that nothing was posted (for example an API error response that rejected the request) throws an error with `notDelivered: true`; any other error, including one after part of the content was posted, counts as an unknown outcome. `isNotDelivered(err)` from `@n2ns/chat-core` reads the flag.
    - `customers` (optional): factories `(chat) => CustomerChannel` for the platforms customers write on, such as `webChannel()` from `@n2ns/chat-web`.
    - `retentionDays` (optional, default 365): the purge horizon.
    - `sessionLockTimeoutMs` (optional, default 120000): how long one session's serialized work may hold its lock (see Multiple processes).
@@ -108,7 +108,7 @@ A method that fails because the channel answered that nothing was posted throws 
 A customer channel has an `id` (stored in `chat_sessions.channel`), `capabilities` (`presence`: the core calls its `presence` hooks `handedOver` / `agentReplied` / `handedBack`; `asksContactBeforeHandoff`: the core asks anonymous customers for contact details before a handoff), `deliver(target, message, progress)` for staff replies (throw `DeliveryError` with `permanent: true` when the platform refused for good), and optional `routes`, `start`/`stop` and `purge`. Its routes call:
 
 - `chat.customerMessage({ channel, sessionId, locale, content, place?, clientMessageId?, rateKey, ip?, signal })`: rate limits, storage, forwarding in human mode or one AI turn. Results: `reply`, `forwarded`, `limited` (with the site's `notice`), `error` (with `statusCode` and, for unknown delivery, `code`) or `aborted`.
-- `chat.requestHandoff({ channel, sessionId, locale, rateKey, note?, source? })`: `human`, `ask-contact` (with the stored `prompt`), `limited` or `error`.
+- `chat.requestHandoff({ channel, sessionId, locale, rateKey, note?, source? })`: `human`, `ask-contact` (with the stored `prompt`), `unavailable` (the chat has no `agent`: nothing is stored, the conversation stays with the AI), `limited` or `error`.
 
 ## Shutdown
 
@@ -135,7 +135,7 @@ Optional pure functions and plugin factories so a host site can start with just 
 
 ## Exports
 
-- `@n2ns/chat-core`: `createChat`, `createChatDb`, `createOpenAiClient`, `isNotDelivered`, `DeliveryError`, `DELIVERY_UNKNOWN` and the public types
+- `@n2ns/chat-core`: `createChat`, `createChatDb`, `createOpenAiClient`, `isNotDelivered`, `DeliveryError`, `DELIVERY_UNKNOWN`, `HANDOFF_UNAVAILABLE` and the public types
 - `@n2ns/chat-core/contact`, `events`, `handoff`, `helpers`, `llm`, `queue`, `rate-limit`, `store`, `turn`, `types`
 - `@n2ns/chat-core/internal`: the internals of a `Chat`, for n2n-chat channel packages only (not a public API)
 - `@n2ns/chat-core/migrations/0001_core.sql`, `0002_forward_rejected.sql`, `0003_deliveries.sql`, `0004_web_streams.sql`

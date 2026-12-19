@@ -36,7 +36,7 @@ await app.register(chat.fastify);
 ## Routes
 
 - `POST /chat`: a customer message, through `chat.customerMessage`; the AI reply as `text/plain` (with `X-Chat-Action` when the reply carries a site action), or `{"mode":"human"}` once the conversation is with a person.
-- `POST /chat/handoff`: the customer asks for a person, through `chat.requestHandoff`; `{"mode":"human"}` or `{"mode":"ai","prompt":"…"}` when contact details are asked first.
+- `POST /chat/handoff`: the customer asks for a person, through `chat.requestHandoff`; `{"mode":"human"}` or `{"mode":"ai","prompt":"…"}` when contact details are asked first; HTTP 409 `{"error":"…","code":"chat_handoff_unavailable"}` when the chat has no agent channel (AI only).
 - `GET /chat/:sessionId/messages`: the stored conversation and mode.
 - `GET /chat/:sessionId/events`: SSE `mode` and `message` events for staff replies, with `Last-Event-ID` / `?after=` resumption.
 

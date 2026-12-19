@@ -27,7 +27,7 @@ Package names follow the platform (`chat-telegram`, later `chat-whatsapp`); the 
 
 1. **Core** (`chat-core`): state and rules of a conversation. Every other layer talks to it only through `Chat` (below).
 2. **Customer channels**: where a customer writes and how messages reach the customer. Web (`chat-web`), Telegram private bot (`chat-telegram/customer`), later WhatsApp.
-3. **Agent channel** (staff desk): where a handed-over conversation is answered. Telegram support group (`chat-telegram/agent`). A site without human handoff has none.
+3. **Agent channel** (staff desk): where a handed-over conversation is answered. Telegram support group (`chat-telegram/agent`). A site without human handoff has none (AI only): `chat.requestHandoff` then answers `{ kind: "unavailable" }` (the web channel: `409` `chat_handoff_unavailable`) without asking for contact details or storing a pending handoff; a handoff the model asks for becomes a normal reply (one warning is logged), and a failed AI turn answers 502 `The assistant is unavailable` instead of starting a handoff.
 4. **Site plugins**: the site's knowledge, tools, checks and texts (`TurnPlugin`, `HandoffPlugin`). They live in the site's own code; `chat-core/helpers` gives defaults to start from.
 
 ## `createChat()`
