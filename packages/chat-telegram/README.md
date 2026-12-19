@@ -98,7 +98,11 @@ A staff text in a support forum topic is stored with `chat.agentReply(thread, te
 
 ## Exports
 
-- `@n2ns/chat-telegram/bot`, `agent`, `customer`, `webhook`, `alert`
+- `@n2ns/chat-telegram/bot`: `createTelegramBot`, `DEFAULT_TELEGRAM_TIMEOUT_MS`, `TelegramApiError`, `isPermanentTelegramError`; types `TelegramBot`, `TelegramBotOptions`, `SendPartsOptions`
+- `@n2ns/chat-telegram/agent`: `telegramAgent`; type `TelegramAgentOptions`
+- `@n2ns/chat-telegram/customer`: `telegramCustomer`; type `TelegramCustomerOptions`
+- `@n2ns/chat-telegram/webhook`: `telegramWebhook`; types `TelegramWebhook`, `TelegramWebhookOptions`
+- `@n2ns/chat-telegram/alert`: `telegramAlert`
 - `@n2ns/chat-telegram/migrations/0001_telegram.sql`, `@n2ns/chat-telegram/migrations/0002_inbound_outbox.sql`, `@n2ns/chat-telegram/migrations/0003_drop_agent_delivery_columns.sql`
 
 ## Testing
