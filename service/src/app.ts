@@ -13,6 +13,7 @@ import { telegramWebhook } from "@n2ns/chat-telegram/webhook";
 import { createMcpToolProvider, createOpenApiToolProvider } from "@n2ns/chat-tools";
 import { webChannel } from "@n2ns/chat-web";
 import type { ServiceConfig } from "./config.js";
+import { recordsRoutes } from "./records.js";
 
 export type Service = {
   app: FastifyInstance;
@@ -97,6 +98,8 @@ export async function createService(config: ServiceConfig, overrides: ServiceOve
   // what the chat window shows: the handoff button, the languages and the action buttons
   const windowConfig = { enableHandoff: Boolean(telegram), locales, actions: config.actions };
   app.get("/chat/config", async () => windowConfig);
+  // the records API exists only with an admin token
+  if (config.adminToken) await app.register(recordsRoutes(chat, config.adminToken));
 
   return {
     app,

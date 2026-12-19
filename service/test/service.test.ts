@@ -183,3 +183,58 @@ test("the configuration drives the window config, phone rules, the location rule
     rmSync(plain, { recursive: true, force: true });
   }
 });
+
+test("the records API lists and shows conversations to the admin token only", async () => {
+  const dir = tempDir();
+  const service = await createService(loadConfig(writeConfig(dir, { adminToken: "admin-secret" })), { llm: fakeLlm, toolProvider: null, logger: false });
+  try {
+    const ask = (sessionId: string, locale: string, content: string) => service.app.inject({
+      method: "POST", url: "/chat", payload: { sessionId, locale, messages: [{ role: "user", content }] },
+    });
+    const en = randomUUID();
+    const zh = randomUUID();
+    await ask(en, "en", "Where is 100% of my order_7?");
+    await ask(zh, "zh", "你好");
+    // the English conversation was active a minute earlier
+    chatContext(service.chat).db.run("UPDATE chat_sessions SET last_message_at = last_message_at - 60000 WHERE id = ?", en);
+    const get = (url: string, token?: string) => service.app.inject({ method: "GET", url, headers: token ? { authorization: `Bearer ${token}` } : {} });
+
+    assert.equal((await get("/admin/sessions")).statusCode, 401);
+    assert.equal((await get("/admin/sessions", "wrong")).statusCode, 401);
+    assert.equal((await get(`/admin/sessions/${en}`, "wrong")).statusCode, 401);
+
+    const all = (await get("/admin/sessions", "admin-secret")).json();
+    assert.equal(all.total, 2);
+    assert.deepEqual(all.items.map((s: { id: string }) => s.id), [zh, en], "newest activity first");
+    assert.equal(all.items[1].messageCount, 2);
+    assert.deepEqual((await get("/admin/sessions?locale=zh", "admin-secret")).json().items.map((s: { id: string }) => s.id), [zh]);
+    assert.equal((await get("/admin/sessions?mode=human", "admin-secret")).json().total, 0);
+    // q matches message text literally (% and _ are not wildcards)
+    assert.deepEqual((await get("/admin/sessions?q=100%25%20of", "admin-secret")).json().items.map((s: { id: string }) => s.id), [en]);
+    assert.equal((await get("/admin/sessions?q=100_", "admin-secret")).json().total, 0);
+    const page = (await get("/admin/sessions?limit=1&offset=1", "admin-secret")).json();
+    assert.deepEqual({ total: page.total, ids: page.items.map((s: { id: string }) => s.id) }, { total: 2, ids: [en] });
+    assert.equal((await get("/admin/sessions?limit=201", "admin-secret")).statusCode, 400);
+
+    const one = (await get(`/admin/sessions/${en}`, "admin-secret")).json();
+    assert.equal(one.id, en);
+    assert.deepEqual(one.messages.map((m: { role: string; content: string }) => [m.role, m.content]), [
+      ["user", "Where is 100% of my order_7?"],
+      ["assistant", "You said: Where is 100% of my order_7?"],
+    ]);
+    assert.deepEqual(one.tokens, { prompt: 0, completion: 0 });
+    assert.equal((await get(`/admin/sessions/${randomUUID()}`, "admin-secret")).statusCode, 404);
+  } finally {
+    await service.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  const plain = tempDir();
+  const noToken = await createService(loadConfig(writeConfig(plain)), { llm: fakeLlm, toolProvider: null, logger: false });
+  try {
+    assert.equal((await noToken.app.inject({ method: "GET", url: "/admin/sessions", headers: { authorization: "Bearer x" } })).statusCode, 404);
+  } finally {
+    await noToken.close();
+    rmSync(plain, { recursive: true, force: true });
+  }
+});

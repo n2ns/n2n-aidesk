@@ -10,3 +10,10 @@ node service/dist/main.js backup /var/backups/n2n-chat.db --config /etc/n2n-chat
 The service stops on `SIGTERM` (or `SIGINT`): it stops taking requests, finishes the work in flight, closes the database and the connection to the site. `backup` copies the database with SQLite's online backup while the service runs.
 
 The configuration fields are described in [`src/config.ts`](./src/config.ts).
+
+## Records API
+
+With `adminToken` in the configuration, the site's admin pages can read conversations (`Authorization: Bearer <adminToken>`; no token or a wrong one answers 401; without `adminToken` the routes do not exist):
+
+- `GET /admin/sessions?locale=&mode=ai|human&q=&limit=50&offset=0`: `{ total, items }`, newest activity first; each item has `id`, `channel`, `locale`, `mode`, `createdAt`, `lastMessageAt`, `messageCount`. `q` matches any message text literally; `limit` is at most 200.
+- `GET /admin/sessions/:id`: the conversation with all its messages (`role`, `content`, `status`, `model`, token counts, `staffNote`, `createdAt`) and `tokens: { prompt, completion }`; 404 for an unknown id.

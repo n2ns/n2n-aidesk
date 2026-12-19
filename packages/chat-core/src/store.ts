@@ -436,5 +436,71 @@ export function createStore(db: ChatDatabase, hooks: { bumpSessionEpoch(sessionI
     );
   }
 
-  return { ensureSession, sessionIdByThread, getSession, invalidateDraft, setMode, closeHumanSession, addAgentReply, addAssistantMessageIfAi, hasSessionMovedPast, setPendingHandoff, clearExpiredPendingHandoff, claimPendingHandoff, setCustomerContact, setThread, addMessage, priorForward, rejectForward, releaseForwardKey, bindForward, confirmForward, listHandoffMessages, listMessages, listRecentMessages, listPublicMessages, lastCompletedReply, agentMessagesAfter, deliveredAgentMessagesAfter, purge };
+  // Conversations for an admin list, newest activity first: by locale, mode, and a keyword in any message (q).
+  async function listConversations(filter: { locale?: string; mode?: Mode; q?: string; limit: number; offset: number }) {
+    const where: string[] = [];
+    const params: (string | number)[] = [];
+    if (filter.locale) {
+      where.push("s.locale = ?");
+      params.push(filter.locale);
+    }
+    if (filter.mode) {
+      where.push("s.mode = ?");
+      params.push(filter.mode);
+    }
+    if (filter.q) {
+      where.push("EXISTS (SELECT 1 FROM chat_messages k WHERE k.session_id = s.id AND k.content LIKE ? ESCAPE '\\')");
+      params.push(`%${filter.q.replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`);
+    }
+    const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
+    const total = db.get<{ n: number }>(`SELECT count(*) AS n FROM chat_sessions s ${clause}`, ...params)!.n;
+    const items = db.all<{ id: string; channel: string; locale: string; mode: Mode; created_at: number; last_message_at: number; message_count: number }>(
+      `SELECT s.id, s.channel, s.locale, s.mode, s.created_at, s.last_message_at,
+         (SELECT count(*) FROM chat_messages m WHERE m.session_id = s.id) AS message_count
+       FROM chat_sessions s ${clause}
+       ORDER BY s.last_message_at DESC, s.id LIMIT ? OFFSET ?`,
+      ...params, filter.limit, filter.offset,
+    ).map((row) => ({
+      id: row.id, channel: row.channel, locale: row.locale, mode: row.mode,
+      createdAt: new Date(row.created_at).toISOString(), lastMessageAt: new Date(row.last_message_at).toISOString(),
+      messageCount: row.message_count,
+    }));
+    return { total, items };
+  }
+
+  // One conversation for an admin page: the session, all its messages and the tokens the model used.
+  async function conversationRecord(id: string) {
+    const session = db.get<{
+      id: string; channel: string; locale: string; mode: Mode; created_at: number; last_message_at: number;
+      handoff_thread: string | null; customer_contact: string | null;
+    }>(
+      "SELECT id, channel, locale, mode, created_at, last_message_at, handoff_thread, customer_contact FROM chat_sessions WHERE id = ?",
+      id,
+    );
+    if (!session) return undefined;
+    const messages = db.all<{
+      id: number; role: StoredMessage["role"]; content: string; status: string | null; model: string | null;
+      prompt_tokens: number | null; completion_tokens: number | null; staff_note: string | null; created_at: number;
+    }>(
+      `SELECT id, role, content, status, model, prompt_tokens, completion_tokens, staff_note, created_at
+       FROM chat_messages WHERE session_id = ? ORDER BY id`,
+      session.id,
+    );
+    return {
+      id: session.id, channel: session.channel, locale: session.locale, mode: session.mode,
+      createdAt: new Date(session.created_at).toISOString(), lastMessageAt: new Date(session.last_message_at).toISOString(),
+      handoffThread: session.handoff_thread, customerContact: session.customer_contact,
+      messages: messages.map((m) => ({
+        id: m.id, role: m.role, content: m.content, status: m.status, model: m.model,
+        promptTokens: m.prompt_tokens, completionTokens: m.completion_tokens, staffNote: m.staff_note,
+        createdAt: new Date(m.created_at).toISOString(),
+      })),
+      tokens: {
+        prompt: messages.reduce((sum, m) => sum + (m.prompt_tokens ?? 0), 0),
+        completion: messages.reduce((sum, m) => sum + (m.completion_tokens ?? 0), 0),
+      },
+    };
+  }
+
+  return { listConversations, conversationRecord, ensureSession, sessionIdByThread, getSession, invalidateDraft, setMode, closeHumanSession, addAgentReply, addAssistantMessageIfAi, hasSessionMovedPast, setPendingHandoff, clearExpiredPendingHandoff, claimPendingHandoff, setCustomerContact, setThread, addMessage, priorForward, rejectForward, releaseForwardKey, bindForward, confirmForward, listHandoffMessages, listMessages, listRecentMessages, listPublicMessages, lastCompletedReply, agentMessagesAfter, deliveredAgentMessagesAfter, purge };
 }
