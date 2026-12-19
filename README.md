@@ -135,18 +135,21 @@ Requires Node.js 24 or later. Run everything from the repository root:
 
 ```bash
 npm ci
-npm run build      # chat-core, then chat-web and chat-telegram (which compile against chat-core), then chat-widget
-npm run typecheck  # chat-core examples
+npm run build      # all 7 packages in dependency order
+npm run typecheck  # chat-core (including examples), chat-embed, chat-admin, chat-eval
 npm test           # unit tests of every package; database tests are skipped
 
 # Full integration tests, each against its own empty PostgreSQL database
 createdb n2n_chat_core_test
 createdb n2n_chat_telegram_test
+createdb n2n_chat_admin_test
 CHAT_CORE_TEST_DATABASE_URL="postgres:///n2n_chat_core_test?host=/var/run/postgresql" \
 CHAT_TELEGRAM_TEST_DATABASE_URL="postgres:///n2n_chat_telegram_test?host=/var/run/postgresql" \
+CHAT_ADMIN_TEST_DATABASE_URL="postgres:///n2n_chat_admin_test?host=/var/run/postgresql" \
 npm test
 dropdb n2n_chat_core_test
 dropdb n2n_chat_telegram_test
+dropdb n2n_chat_admin_test
 ```
 
 A single package runs with `-w`, for example `npm test -w packages/chat-core`. Verify a package's tarball contents with `npm pack --dry-run -w packages/<name>`.

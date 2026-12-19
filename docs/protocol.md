@@ -37,7 +37,7 @@ No other properties are allowed. The server uses only the last message (and its 
 | `409` | `{"error": "The session mode changed"}` | staff took the conversation over and handed it back while the reply was being written; the reply is dropped |
 | `429` | `{"code": "chat_rate_limit", "message": "..."}` with `Retry-After` (seconds) | a minute or daily limit was reached; the body is the site's `limitNotice`, and the widget shows `message` when `code` is `chat_rate_limit` |
 | `502` | `{"error": "...", "code": "chat_delivery_unknown"}` | the message was stored but it is unknown whether staff received it; every resend with the same `clientMessageId` gets this answer again. Resend under a new `clientMessageId` (staff may then see it twice). |
-| `502` | `{"error": "..."}` without `code` | the message could not be handled; a resend with the same `clientMessageId` is safe. `error` is one of `The message could not be passed on`, `No agent could be reached`, `The reply could not be saved`, `The assistant is unavailable`. When the channel definitely did not post a human-mode message, a resend with the same `clientMessageId` forwards the stored message again without storing a second copy. |
+| `502` | `{"error": "..."}` without `code` | the message could not be handled; a resend with the same `clientMessageId` is safe. `error` is one of `The message could not be passed on`, `No agent could be reached`, `The reply could not be saved`, `The assistant is unavailable`, `The session is busy`. When the channel definitely did not post a human-mode message, a resend with the same `clientMessageId` forwards the stored message again without storing a second copy. |
 
 Without a `clientMessageId`, every resend is a new message. The key never deduplicates AI turns: a resend in AI mode runs a new turn.
 
@@ -53,7 +53,7 @@ Request: `{ "sessionId": "<uuid>", "locale": "<locale>" }` (both required, nothi
 | `200` | `{"mode": "ai", "prompt": "..."}` | the server needs contact details first; `prompt` is the site's `askContact` text, also stored as an assistant message. The customer's next `POST /chat` starts the handoff. |
 | `404` | `{"error": "Unknown chat session"}` | |
 | `429` | the site's `limitNotice` with `Retry-After` | handoff requests have their own minute limit and never count against the daily limits |
-| `502` | `{"error": "No agent could be reached"}` | the staff desk could not be reached |
+| `502` | `{"error": "No agent could be reached"}` or `{"error": "The session is busy"}` | the staff desk could not be reached, or the session's lock timed out |
 
 ## `GET /chat/:sessionId/messages`
 
