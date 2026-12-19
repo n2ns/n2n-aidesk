@@ -29,10 +29,6 @@ type TelegramMessage = {
 const MAX_HISTORY = 19;
 const GROUP_ANONYMOUS_BOT_ID = 1087968824;
 const MAX_CHARS = 1000;
-const NO_HUMAN_TEXT: Record<string, string> = {
-  en: "Human support is not available in this chat.",
-  zh: "当前暂未开启人工客服。",
-};
 
 // True when text contains Latin letters and no letters from any other script (for example a Latin place name).
 function isLatinOnly(text: string): boolean {
@@ -208,11 +204,17 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
     return true;
   }
 
-  // The customer's Telegram language, matched by prefix against the site's languages; otherwise the site's first language.
+  // The customer's Telegram language matched against the site's languages (the same tag, a site language the code
+  // starts with, then the same language: "zh-hans" matches "zh-CN"); otherwise the site's first language.
   function localeFromCode(code?: string): string {
     const locales = ctx.turn.locales;
     const lower = code?.toLowerCase() ?? "";
-    return locales.find((locale) => lower.startsWith(locale.toLowerCase())) ?? locales[0];
+    if (!lower) return locales[0];
+    const language = (tag: string) => tag.toLowerCase().split(/[-_]/)[0];
+    return locales.find((locale) => locale.toLowerCase() === lower)
+      ?? locales.find((locale) => lower.startsWith(locale.toLowerCase()))
+      ?? locales.find((locale) => language(locale) === language(lower))
+      ?? locales[0];
   }
 
   async function handleSupportTopic(msg: TelegramMessage, updateId: number, log: ChatLogger, isAnonymousAdmin = false) {
@@ -333,7 +335,9 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
       const startMatch = rawText?.match(/^\/start(?:@\w+)?(?:\s|$)/i);
       const humanMatch = rawText?.match(/^\/(human|agent|staff)(?:@\w+)?(?:\s+([\s\S]+))?$/i);
       const humanNote = humanMatch?.[2]?.trim();
-      const fallbackLocale = existing?.locale ?? localeFromCode(msg.from?.language_code);
+      // a stored locale the site no longer has is replaced like a new customer's
+      const storedLocale = existing && ctx.turn.locales.includes(existing.locale) ? existing.locale : undefined;
+      const fallbackLocale = storedLocale ?? localeFromCode(msg.from?.language_code);
       const languageSample = startMatch ? undefined : humanMatch ? humanNote : rawText;
       let language = languageSample ? turnPlugin.languageOf(languageSample, fallbackLocale) : fallbackLocale;
       // Keep the session's language when the customer answers a place prompt with a Latin-only place name (e.g. "Rue de Rivoli").
@@ -353,6 +357,8 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
       }
       let userMessageId = record.user_message_id;
       let sentParts = record.sent_parts;
+
+      const noHumanText = () => botTexts.noHuman?.[language] ?? botTexts.noHuman?.[ctx.turn.locales[0]] ?? botTexts.unavailable[language];
 
       const sendReplyAndComplete = async (replyText: string) => {
         await saveCustomerTelegramReply(updateId, replyText, userMessageId);
@@ -416,7 +422,7 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
 
       const runHandoffCommand = async () => {
         if (!ctx.agent) {
-          await sendReplyAndComplete(NO_HUMAN_TEXT[language] ?? botTexts.unavailable[language]);
+          await sendReplyAndComplete(noHumanText());
           return;
         }
         if (humanNote && userMessageId === null) {
@@ -486,7 +492,7 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
 
       if (humanMatch) {
         if (!ctx.agent) {
-          await sendReplyAndComplete(NO_HUMAN_TEXT[language] ?? botTexts.unavailable[language]);
+          await sendReplyAndComplete(noHumanText());
           return;
         }
         if (session.mode === "human") {

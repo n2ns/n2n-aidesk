@@ -314,7 +314,9 @@ test("setTelegramChat merges custom notices and webhook uses overridden notice t
     botTexts: customBotTexts,
   });
   assert.deepEqual(telegramChat().notices, DEFAULT_TELEGRAM_NOTICES);
-  assert.deepEqual(telegramChat().botTexts, customBotTexts);
+  // noHuman is filled in for every locale (built-in en; fr falls back to the first locale's)
+  const noHuman = "Human support is not available in this chat.";
+  assert.deepEqual(telegramChat().botTexts, { ...customBotTexts, noHuman: { en: noHuman, fr: noHuman } });
   for (const text of Object.values(DEFAULT_TELEGRAM_NOTICES)) {
     assert.equal(/[^\x20-\x7e]/.test(text), false, `default notice must be plain ASCII English: ${text}`);
   }

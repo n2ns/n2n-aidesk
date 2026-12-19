@@ -1,5 +1,5 @@
 import type { TelegramBot } from "./bot.js";
-import { DEFAULT_TELEGRAM_NOTICES, type TelegramBotTexts, type TelegramSupportNotices } from "./texts.js";
+import { DEFAULT_TELEGRAM_NOTICES, resolveNoHumanTexts, type TelegramBotTexts, type TelegramSupportNotices } from "./texts.js";
 
 export { DEFAULT_TELEGRAM_NOTICES, type TelegramBotTexts, type TelegramSupportNotices };
 
@@ -73,6 +73,15 @@ function validateAndCloneBotTexts(texts: TelegramBotTexts): TelegramBotTexts {
     }
     cloned[key] = copy;
   }
+  if (texts.noHuman !== undefined) {
+    if (!texts.noHuman || typeof texts.noHuman !== "object") throw new Error("Telegram botTexts.noHuman must be a locale map");
+    for (const [locale, value] of Object.entries(texts.noHuman)) {
+      if (typeof value !== "string" || value.trim().length === 0) {
+        throw new Error(`Telegram botTexts.noHuman.${locale} must be a non-empty string`);
+      }
+    }
+    cloned.noHuman = { ...texts.noHuman };
+  }
   return cloned;
 }
 
@@ -103,6 +112,7 @@ export function resolveTelegramSettings(settings: TelegramChatSettings, locales:
   if (settings.botTexts !== undefined) {
     botTexts = validateAndCloneBotTexts(settings.botTexts);
     checkBotTextsCoverage(botTexts, locales);
+    botTexts.noHuman = resolveNoHumanTexts(locales, botTexts.noHuman);
   }
   return {
     bot: settings.bot,

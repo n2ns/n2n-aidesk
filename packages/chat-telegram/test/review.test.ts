@@ -8,7 +8,7 @@ import type { HandoffPlugin, LlmClient, TurnPlugin } from "@n2ns/chat-core/types
 import { telegramAgent } from "../dist/agent.js";
 import { createTelegramBot } from "../dist/bot.js";
 import { telegramCustomer, type TelegramCustomerOptions } from "../dist/customer.js";
-import { TELEGRAM_NOTICES } from "../dist/texts.js";
+import { TELEGRAM_BOT_TEXTS, TELEGRAM_NOTICES } from "../dist/texts.js";
 import { telegramWebhook } from "../dist/webhook.js";
 
 const dbUrl = process.env.CHAT_TELEGRAM_TEST_DATABASE_URL;
@@ -97,7 +97,7 @@ async function setup(t: TestContext, options: SetupOptions = {}) {
   const locales = options.locales ?? ["en"];
   const apps: FastifyInstance[] = [];
   // a chat and its app; call again for a second "process" on the same database
-  const start = async (db: pg.Pool = pool) => {
+  const start = async (db: pg.Pool = pool, migrate = false) => {
     const bot = createTelegramBot({ token: "t", chatId: String(SUPPORT) });
     const webhook = telegramWebhook({ bot, secret: SECRET });
     const chat = createChat({
@@ -106,6 +106,7 @@ async function setup(t: TestContext, options: SetupOptions = {}) {
       customers: options.customer === false ? [] : [telegramCustomer({ bot, webhook, ...(options.customerTexts ? { texts: options.customerTexts } : {}) })],
       ...options.chatOptions,
     });
+    if (migrate) await chat.migrate();
     const app = Fastify();
     apps.push(app);
     await app.register(chat.fastify);
@@ -115,8 +116,7 @@ async function setup(t: TestContext, options: SetupOptions = {}) {
     });
     return { chat, app, post };
   };
-  const first = await start();
-  await first.chat.migrate();
+  const first = await start(pool, true);
   t.after(async () => {
     for (const app of apps) await app.close();
     for (const p of pools) await p.end();
@@ -268,4 +268,36 @@ test("item 4: a private reply refused with 429 is retried after Telegram's retry
   assert.equal(row.status, "pending");
   assert.ok(row.wait_s > 35 && row.wait_s <= 40, `waits retry_after (40 s), got ${row.wait_s}`);
   limited = false;
+});
+
+test("item 5a: region locales use the built-in en and zh texts and match Telegram language codes", { skip: !dbUrl }, async (t) => {
+  const s = await setup(t, { locales: ["en-US", "zh-CN"] });
+  await s.post(s.privateMessage(5001, 651, { from: { id: 651, is_bot: false, language_code: "zh-hans" }, text: "/start" }));
+  await s.post(s.privateMessage(5002, 652, { from: { id: 652, is_bot: false, language_code: "zh" }, text: "/start" }));
+  await s.post(s.privateMessage(5003, 653, { from: { id: 653, is_bot: false, language_code: "en" }, text: "/start" }));
+  await s.post(s.privateMessage(5004, 654, { from: { id: 654, is_bot: false, language_code: "de" }, text: "/start" }));
+  assert.deepEqual(s.sent.map((m) => m.text), [
+    TELEGRAM_BOT_TEXTS.welcome.zh, TELEGRAM_BOT_TEXTS.welcome.zh, TELEGRAM_BOT_TEXTS.welcome.en, TELEGRAM_BOT_TEXTS.welcome.en,
+  ]);
+  const { rows } = await s.pool.query("SELECT locale FROM chat_sessions ORDER BY locale");
+  assert.deepEqual(rows.map((r) => r.locale), ["en-US", "en-US", "zh-CN", "zh-CN"]);
+});
+
+test("item 5b: a session whose stored locale the site no longer has answers /start in the site's first language", { skip: !dbUrl }, async (t) => {
+  const s = await setup(t);
+  const id = randomUUID();
+  await s.pool.query("INSERT INTO chat_sessions (id, channel, locale) VALUES ($1, 'telegram', 'fr')", [id]);
+  await s.pool.query("INSERT INTO chat_telegram_customers (session_id, telegram_chat_id) VALUES ($1, 661)", [id]);
+  assert.equal((await s.post(s.privateMessage(5101, 661, { text: "/start" }))).statusCode, 200);
+  assert.deepEqual(s.sent.map((m) => m.text), [TELEGRAM_BOT_TEXTS.welcome.en]);
+  assert.deepEqual(s.errors, []);
+});
+
+test("item 5c: without an agent, /human answers the configurable noHuman text, other locales falling back to the first", { skip: !dbUrl }, async (t) => {
+  const km = { welcome: { km: "w" }, unsupported: { km: "u" }, unavailable: { km: "unavailable km" }, humanActive: { km: "h" }, myLocation: { km: "l" } };
+  const s = await setup(t, { agent: false, locales: ["en", "km"], customerTexts: { ...km, noHuman: { en: "No staff here." } } });
+  await s.post(s.privateMessage(5201, 671, { text: "/human" }));
+  await s.post(s.privateMessage(5202, 672, { from: { id: 672, is_bot: false, language_code: "km" }, text: "/human" }));
+  assert.deepEqual(s.sent.map((m) => m.text), ["No staff here.", "No staff here."]);
+  assert.equal(TELEGRAM_BOT_TEXTS.noHuman.zh, "当前暂未开启人工客服。");
 });

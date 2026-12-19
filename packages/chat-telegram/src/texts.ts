@@ -36,10 +36,11 @@ export const TELEGRAM_NOTICES: Readonly<Record<"en" | "zh", Readonly<TelegramSup
 export const DEFAULT_TELEGRAM_NOTICES: Readonly<TelegramSupportNotices> = TELEGRAM_NOTICES.en;
 
 export type TelegramBotTextKey = "welcome" | "unsupported" | "unavailable" | "humanActive" | "myLocation";
-// Customer-facing texts of the private bot, per locale.
-export type TelegramBotTexts = Record<TelegramBotTextKey, Record<string, string>>;
+// Customer-facing texts of the private bot, per locale. noHuman answers /human when the chat has no staff desk; a
+// locale without it uses the site's first locale's.
+export type TelegramBotTexts = Record<TelegramBotTextKey, Record<string, string>> & { noHuman?: Record<string, string> };
 
-export const TELEGRAM_BOT_TEXTS: Readonly<TelegramBotTexts> = {
+export const TELEGRAM_BOT_TEXTS: Readonly<Required<TelegramBotTexts>> = {
   welcome: {
     en: "Hello! Ask me anything, share your location, or send /human to talk to a person.",
     zh: "你好！有什么问题都可以问我，也可以发送位置，或发送 /human 联系人工客服。",
@@ -57,7 +58,25 @@ export const TELEGRAM_BOT_TEXTS: Readonly<TelegramBotTexts> = {
     zh: "你正在和客服沟通，客服会在这里回复你。",
   },
   myLocation: { en: "My location", zh: "我的位置" },
+  noHuman: {
+    en: "Human support is not available in this chat.",
+    zh: "当前暂未开启人工客服。",
+  },
 };
+
+// A built-in text for a locale, or for its language (en-US uses en, zh-CN uses zh).
+function builtInText(key: keyof TelegramBotTexts, locale: string): string | undefined {
+  const texts: Record<string, string> = TELEGRAM_BOT_TEXTS[key];
+  return texts[locale] ?? texts[locale.toLowerCase().split(/[-_]/)[0]];
+}
+
+// noHuman for every site locale: the site's text, the built-in one, then the first locale's (the built-in English one
+// when the first locale has none either).
+export function resolveNoHumanTexts(locales: readonly string[], overrides: Record<string, string> = {}): Record<string, string> {
+  const own = (locale: string) => overrides[locale] ?? builtInText("noHuman", locale);
+  const first = own(locales[0]) ?? TELEGRAM_BOT_TEXTS.noHuman.en;
+  return Object.fromEntries(locales.map((locale) => [locale, own(locale) ?? first]));
+}
 
 const BOT_TEXT_KEYS: TelegramBotTextKey[] = ["welcome", "unsupported", "unavailable", "humanActive", "myLocation"];
 
@@ -71,15 +90,16 @@ export function resolveNotices(language: "en" | "zh" = "en", overrides: Partial<
   return merged;
 }
 
-// The bot texts for every site locale: the site's texts first, then the built-in en/zh ones. A locale with neither
-// throws, so a missing text is found when the chat is created.
+// The bot texts for every site locale: the site's texts first, then the built-in en/zh ones (also for region locales
+// such as en-US or zh-CN). A locale with neither throws, so a missing text is found when the chat is created; noHuman
+// falls back to the first locale's instead.
 export function resolveBotTexts(locales: readonly string[], overrides: Partial<TelegramBotTexts> = {}): TelegramBotTexts {
   if (!Array.isArray(locales) || locales.length === 0) throw new Error("Chat turn.locales must be a non-empty array");
   const resolved = {} as TelegramBotTexts;
   for (const key of BOT_TEXT_KEYS) {
     const group: Record<string, string> = {};
     for (const locale of locales) {
-      const value = overrides[key]?.[locale] ?? TELEGRAM_BOT_TEXTS[key][locale];
+      const value = overrides[key]?.[locale] ?? builtInText(key, locale);
       if (typeof value !== "string" || value.trim().length === 0) {
         throw new Error(`Telegram bot text ${key} is missing a non-empty entry for locale "${locale}"`);
       }
@@ -87,5 +107,6 @@ export function resolveBotTexts(locales: readonly string[], overrides: Partial<T
     }
     resolved[key] = group;
   }
+  resolved.noHuman = resolveNoHumanTexts(locales, overrides.noHuman);
   return resolved;
 }
