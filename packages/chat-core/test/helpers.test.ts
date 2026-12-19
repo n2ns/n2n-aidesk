@@ -98,6 +98,27 @@ test("stripHandoffAnnouncement removes transfer sentences while preserving lead 
   assert.equal(stripHandoffAnnouncement("Connecting you to a human agent now.", "en"), "");
 });
 
+test("stripHandoffAnnouncement handles both en and zh without locale and matches extras by whole sentence", () => {
+  assert.equal(
+    stripHandoffAnnouncement("退款需要人工核实。正在为您转接人工客服。"),
+    "退款需要人工核实。",
+  );
+  assert.equal(
+    stripHandoffAnnouncement("Refund requires review. Connecting you to a human agent now."),
+    "Refund requires review.",
+  );
+  // Short sentence that is a substring of an extra announcement must not be stripped.
+  assert.equal(
+    stripHandoffAnnouncement("OK.\nSpecial transfer notice.", "en", ["OK, special transfer notice."]),
+    "OK.\nSpecial transfer notice.",
+  );
+  // Whole-sentence match ignoring whitespace/punctuation strips the extra announcement.
+  assert.equal(
+    stripHandoffAnnouncement("Short lead.\nSpecial transfer notice", "en", ["Special transfer notice."]),
+    "Short lead.",
+  );
+});
+
 test("createScriptLanguageDetector detects configured scripts and falls back safely", () => {
   assert.throws(() => createScriptLanguageDetector([]));
 

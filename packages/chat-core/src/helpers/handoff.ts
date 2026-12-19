@@ -62,14 +62,18 @@ export function announcesHandoff(text: string, locale?: string): boolean {
   return false;
 }
 
+function normalizeSentence(sentence: string): string {
+  return sentence.replace(/[\s\p{P}\p{S}]+/gu, "").toLowerCase();
+}
+
 // Removes handoff announcement sentences while preserving substantive lead text before a contact prompt.
 export function stripHandoffAnnouncement(
   text: string,
-  locale = "en",
+  locale?: string,
   extraAnnouncements: readonly string[] = [],
 ): string {
   const lang = baseLocale(locale);
-  const extras = extraAnnouncements.map((line) => line.trim()).filter(Boolean);
+  const extras = new Set(extraAnnouncements.map(normalizeSentence).filter(Boolean));
   const keptLines: string[] = [];
   for (const rawLine of text.split("\n")) {
     const sentences = rawLine
@@ -77,11 +81,14 @@ export function stripHandoffAnnouncement(
       .map((s) => s.trim())
       .filter((s) => {
         if (!s) return false;
-        if (extras.some((extra) => s.includes(extra) || extra.includes(s))) return false;
+        const normalized = normalizeSentence(s);
+        if (normalized && extras.has(normalized)) return false;
         return !matchesSentenceHandoff(s, lang);
       });
     if (sentences.length > 0) {
-      keptLines.push(sentences.join(lang === "zh" ? "" : " ").trim());
+      const joiner =
+        lang === "zh" || (!lang && sentences.every((s) => /\p{Script=Han}/u.test(s))) ? "" : " ";
+      keptLines.push(sentences.join(joiner).trim());
     }
   }
   return keptLines.join("\n").trim();
