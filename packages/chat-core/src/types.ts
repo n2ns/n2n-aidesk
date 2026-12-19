@@ -37,10 +37,16 @@ export type ChatMessage = {
 // A function the model may call. `parameters` is a JSON Schema object, passed to the model unchanged.
 export type ToolSpec = { name: string; description: string; parameters: Record<string, unknown> };
 
+// Context passed to a site tool call so the site knows which conversation and visitor state it belongs to.
+export type ToolCallContext = { sessionId: string; channel: string; locale: string; place?: Place };
+
+// Result returned by a site tool call: text for the model plus optional hints for the service.
+export type ToolResult = { text: string; action?: string; staffNote?: string; handoffLabel?: string; handoff?: boolean };
+
 // The site's tools (from its MCP server or OpenAPI document), offered to the model.
 export interface ToolProvider {
-  list(signal: AbortSignal): Promise<ToolSpec[]>;              // 网站提供的工具（名称、说明、参数 JSON Schema）
-  call(name: string, args: unknown, signal: AbortSignal): Promise<string>; // 返回给模型的文本结果，失败时抛错
+  list(signal: AbortSignal): Promise<ToolSpec[]>;
+  call(name: string, args: unknown, context: ToolCallContext, signal: AbortSignal): Promise<ToolResult>;
 }
 
 // One complete tool call as the model sent it; `args` is the raw JSON argument text. `id` is the call's id from the

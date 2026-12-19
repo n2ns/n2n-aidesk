@@ -575,8 +575,8 @@ test("createBasicTurnPlugin executes multi-round ToolProvider calls with native 
     },
     async call(name, args) {
       calledTools.push({ name, args });
-      if (name === "find_customer") return JSON.stringify({ customer_id: "C-7" });
-      if (name === "get_order_status") return JSON.stringify({ status: "shipped", eta: "tomorrow" });
+      if (name === "find_customer") return { text: JSON.stringify({ customer_id: "C-7" }) };
+      if (name === "get_order_status") return { text: JSON.stringify({ status: "shipped", eta: "tomorrow" }) };
       throw new Error(`unexpected tool ${name}`);
     },
   };
@@ -763,7 +763,7 @@ test("createBasicTurnPlugin executes multi-round ToolProvider calls with native 
       throw new Error("MCP endpoint unreachable");
     },
     async call() {
-      return "";
+      return { text: "" };
     },
   };
   const listFailLlm: LlmClient = {
@@ -841,7 +841,7 @@ test("independent review findings 2, 3, 4 in createBasicTurnPlugin", async () =>
   };
 
   // Finding 2: custom `tools` without `finalize` must still throw even when `toolProvider` is set.
-  const dummyProvider: ToolProvider = { async list() { return []; }, async call() { return ""; } };
+  const dummyProvider: ToolProvider = { async list() { return []; }, async call() { return { text: "" }; } };
   assert.throws(
     () =>
       createBasicTurnPlugin({
@@ -885,7 +885,7 @@ test("independent review findings 2, 3, 4 in createBasicTurnPlugin", async () =>
     },
     async call(name, args) {
       siteCalls++;
-      return JSON.stringify({ name, args });
+      return { text: JSON.stringify({ name, args }) };
     },
   };
 
@@ -958,7 +958,7 @@ test("independent review findings 2, 3, 4 in createBasicTurnPlugin", async () =>
     },
     async call() {
       listFailedSiteCalls++;
-      return "should not run";
+      return { text: "should not run" };
     },
   };
   let listFailIdx = 0;
@@ -1012,7 +1012,7 @@ test("independent review findings 2, 3, 4 in createBasicTurnPlugin", async () =>
     },
     async call() {
       batchExecCount++;
-      return "pong";
+      return { text: "pong" };
     },
   };
   let batchRound = 0;
@@ -1078,7 +1078,7 @@ test("independent review findings 2, 3, 4 in createBasicTurnPlugin", async () =>
     async list() {
       return [{ name: "slow", description: "Slow", parameters: { type: "object", properties: {} } }];
     },
-    async call(_name, _args, signal) {
+    async call(_name, _args, _context, signal) {
       slowToolExecs++;
       await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(resolve, 120);
@@ -1087,7 +1087,7 @@ test("independent review findings 2, 3, 4 in createBasicTurnPlugin", async () =>
           reject(signal.reason ?? new Error("aborted"));
         }, { once: true });
       });
-      return "late";
+      return { text: "late" };
     },
   };
   let timeoutRound = 0;

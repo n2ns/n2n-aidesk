@@ -1,4 +1,4 @@
-import type { ToolProvider, ToolSpec } from "@n2ns/chat-core/types";
+import type { ToolCallContext, ToolProvider, ToolResult, ToolSpec } from "@n2ns/chat-core/types";
 import {
   assertSameOrigin,
   createSafeFetch,
@@ -325,7 +325,7 @@ export function createOpenApiToolProvider(options: OpenApiToolProviderOptions): 
       }));
     },
 
-    async call(name: string, rawArgs: unknown, signal: AbortSignal): Promise<string> {
+    async call(name: string, rawArgs: unknown, _context: ToolCallContext, signal: AbortSignal): Promise<ToolResult> {
       const op = operations.get(name);
       if (!op) {
         throw new Error(`Unknown OpenAPI tool "${name}"`);
@@ -392,7 +392,7 @@ export function createOpenApiToolProvider(options: OpenApiToolProviderOptions): 
         const detail = text.trim();
         throw new Error(truncateErrorMessage(detail ? `${prefix}: ${detail}` : prefix));
       }
-      return text;
+      return { text };
     },
   };
 }

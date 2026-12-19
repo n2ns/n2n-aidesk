@@ -8,6 +8,8 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { createMcpToolProvider, createOpenApiToolProvider } from "../dist/index.js";
 
+const TEST_CTX = { sessionId: "00000000-0000-4000-8000-000000000001", channel: "web", locale: "en" };
+
 function verifyBearer(req: IncomingMessage, expectedSecret: string): boolean {
   const header = req.headers.authorization;
   if (!header || !header.startsWith("Bearer ")) return false;
@@ -157,12 +159,12 @@ test("createMcpToolProvider lists and calls tools over Streamable HTTP with Bear
     assert.equal(tools[0].description, "Look up an order by ID");
     assert.deepEqual(tools[0].parameters.required, ["order_id"]);
 
-    const reply = await provider.call("get_order_status", { order_id: "ORD-42" }, controller.signal);
-    assert.equal(reply, "Order ORD-42: shipped");
+    const reply = await provider.call("get_order_status", { order_id: "ORD-42" }, TEST_CTX, controller.signal);
+    assert.equal(reply.text, "Order ORD-42: shipped");
     assert.ok(authChecks >= 2);
 
     await assert.rejects(
-      () => provider.call("failing_tool", {}, controller.signal),
+      () => provider.call("failing_tool", {}, TEST_CTX, controller.signal),
       /Order database temporarily locked/,
     );
 
@@ -172,7 +174,7 @@ test("createMcpToolProvider lists and calls tools over Streamable HTTP with Bear
     );
 
     await assert.rejects(
-      () => smallCapProvider.call("huge_tool", {}, controller.signal),
+      () => smallCapProvider.call("huge_tool", {}, TEST_CTX, controller.signal),
       /maxResponseBytes/i,
     );
   } finally {
@@ -420,35 +422,35 @@ test("createOpenApiToolProvider parses OpenAPI 3.x, calls endpoints with Bearer 
     assert.equal(Object.hasOwn(getOrderSpec.parameters.properties as Record<string, unknown>, "Authorization"), false);
 
     // GET with path + query params, ignoring document.servers pointing to otherOrigin.
-    const orderResult = await provider.call("getOrderStatus", { order_id: "ORD-99", detail: "full" }, signal);
-    assert.deepEqual(JSON.parse(orderResult), { orderId: "ORD-99", detail: "full", status: "delivered" });
+    const orderResult = await provider.call("getOrderStatus", { order_id: "ORD-99", detail: "full" }, TEST_CTX, signal);
+    assert.deepEqual(JSON.parse(orderResult.text), { orderId: "ORD-99", detail: "full", status: "delivered" });
     assert.equal(otherOriginHits, 0);
 
     // Path traversal injection in path param is safely percent-encoded within the same origin.
-    const traversalResult = await provider.call("getOrderStatus", { order_id: "../admin@evil.com" }, signal);
-    assert.equal(JSON.parse(traversalResult).orderId, "../admin@evil.com");
+    const traversalResult = await provider.call("getOrderStatus", { order_id: "../admin@evil.com" }, TEST_CTX, signal);
+    assert.equal(JSON.parse(traversalResult.text).orderId, "../admin@evil.com");
     assert.equal(receivedRequests.at(-1)?.url, "/api/orders/..%2Fadmin%40evil.com");
 
     // POST with flattened JSON body via local $ref.
-    const ticketResult = await provider.call("createTicket", { subject: "Broken router", priority: "high" }, signal);
-    assert.deepEqual(JSON.parse(ticketResult), {
+    const ticketResult = await provider.call("createTicket", { subject: "Broken router", priority: "high" }, TEST_CTX, signal);
+    assert.deepEqual(JSON.parse(ticketResult.text), {
       created: true,
       payload: { subject: "Broken router", priority: "high" },
     });
 
     // Same-origin redirect works; cross-origin redirect is blocked without hitting otherOrigin.
-    const redirected = await provider.call("sameOriginRedirect", {}, signal);
-    assert.deepEqual(JSON.parse(redirected), { orderId: "R-1", detail: "full", status: "delivered" });
+    const redirected = await provider.call("sameOriginRedirect", {}, TEST_CTX, signal);
+    assert.deepEqual(JSON.parse(redirected.text), { orderId: "R-1", detail: "full", status: "delivered" });
 
-    await assert.rejects(() => provider.call("crossOriginRedirect", {}, signal), /origin/i);
+    await assert.rejects(() => provider.call("crossOriginRedirect", {}, TEST_CTX, signal), /origin/i);
     assert.equal(otherOriginHits, 0);
 
     // Timeout and chunked oversized response are rejected.
-    await assert.rejects(() => provider.call("slowOp", {}, signal), /abort|timeout/i);
-    await assert.rejects(() => provider.call("hugeStream", {}, signal), /maxResponseBytes/i);
+    await assert.rejects(() => provider.call("slowOp", {}, TEST_CTX, signal), /abort|timeout/i);
+    await assert.rejects(() => provider.call("hugeStream", {}, TEST_CTX, signal), /maxResponseBytes/i);
 
     // Non-2xx returns clear error.
-    await assert.rejects(() => provider.call("serverError", {}, signal), /HTTP 500.*database unavailable/);
+    await assert.rejects(() => provider.call("serverError", {}, TEST_CTX, signal), /HTTP 500.*database unavailable/);
   } finally {
     await srv.close();
     await otherOrigin.close();
@@ -523,7 +525,7 @@ test("review fixes: MCP concurrent connect survives single-caller abort and redi
       secret,
     });
     await assert.rejects(
-      () => openApiProvider.call("credRedirect", {}, new AbortController().signal),
+      () => openApiProvider.call("credRedirect", {}, TEST_CTX, new AbortController().signal),
       /embedded credentials/i,
     );
   } finally {
@@ -619,10 +621,10 @@ test("independent review findings 1, 2, 4, 5, 6 in chat-tools", async () => {
 
     // Finding 1: A runs a slow tool while B triggers a JSON-RPC error and C calls an unlisted tool.
     // A must succeed and not be aborted by B/C.
-    const slowPromise = mcpProvider.call("slow_tool", { id: "A1" }, signal);
+    const slowPromise = mcpProvider.call("slow_tool", { id: "A1" }, TEST_CTX, signal);
     await new Promise((resolve) => setTimeout(resolve, 20));
-    const rpcErrPromise = mcpProvider.call("rpc_fail_tool", {}, signal);
-    const unlistedPromise = mcpProvider.call("never_listed_tool", {}, signal);
+    const rpcErrPromise = mcpProvider.call("rpc_fail_tool", {}, TEST_CTX, signal);
+    const unlistedPromise = mcpProvider.call("never_listed_tool", {}, TEST_CTX, signal);
 
     const [slowRes, rpcErrRes, unlistedRes] = await Promise.allSettled([
       slowPromise,
@@ -633,14 +635,14 @@ test("independent review findings 1, 2, 4, 5, 6 in chat-tools", async () => {
     assert.equal(unlistedRes.status, "rejected");
     assert.equal(slowRes.status, "fulfilled", "in-flight slow tool call must survive another caller's JSON-RPC error");
     if (slowRes.status === "fulfilled") {
-      assert.equal(slowRes.value, "slow-ok:A1");
+      assert.equal(slowRes.value.text, "slow-ok:A1");
     }
 
     // Finding 2 (MCP): unlisted tools and schema-invalid args are rejected locally without contacting the server.
     const callsBefore = mcpCallRequests;
-    await assert.rejects(() => mcpProvider.call("unlisted_again", {}, signal), /not listed|unknown|not available/i);
-    await assert.rejects(() => mcpProvider.call("slow_tool", { id: 123 }, signal), /invalid|schema|string/i);
-    await assert.rejects(() => mcpProvider.call("slow_tool", {}, signal), /invalid|schema|required/i);
+    await assert.rejects(() => mcpProvider.call("unlisted_again", {}, TEST_CTX, signal), /not listed|unknown|not available/i);
+    await assert.rejects(() => mcpProvider.call("slow_tool", { id: 123 }, TEST_CTX, signal), /invalid|schema|string/i);
+    await assert.rejects(() => mcpProvider.call("slow_tool", {}, TEST_CTX, signal), /invalid|schema|required/i);
     assert.equal(mcpCallRequests, callsBefore, "unlisted or schema-invalid MCP calls must not hit the site");
 
     // Finding 4: MCP HTTP error body is truncated to <= 300 chars.
@@ -655,18 +657,18 @@ test("independent review findings 1, 2, 4, 5, 6 in chat-tools", async () => {
 
     // Finding 5 & 6: OpenAPI rejects "." / ".." path segments and objects that would stringify to "[object Object]".
     const openApiBefore = openApiRequests;
-    await assert.rejects(() => openApiProvider.call("getSegment", { segment: ".." }, signal), /path|invalid|segment/i);
-    await assert.rejects(() => openApiProvider.call("getSegment", { segment: "." }, signal), /path|invalid|segment/i);
+    await assert.rejects(() => openApiProvider.call("getSegment", { segment: ".." }, TEST_CTX, signal), /path|invalid|segment/i);
+    await assert.rejects(() => openApiProvider.call("getSegment", { segment: "." }, TEST_CTX, signal), /path|invalid|segment/i);
     await assert.rejects(
-      () => openApiProvider.call("getSegment", { segment: { evil: true } }, signal),
+      () => openApiProvider.call("getSegment", { segment: { evil: true } }, TEST_CTX, signal),
       /invalid|schema|string|primitive/i,
     );
     await assert.rejects(
-      () => openApiProvider.call("getSegment", { segment: "ok", filter: { nested: 1 } }, signal),
+      () => openApiProvider.call("getSegment", { segment: "ok", filter: { nested: 1 } }, TEST_CTX, signal),
       /invalid|schema|string|primitive/i,
     );
     await assert.rejects(
-      () => openApiProvider.call("getSegment", { segment: "ok", "X-Tag": { nested: 1 } }, signal),
+      () => openApiProvider.call("getSegment", { segment: "ok", "X-Tag": { nested: 1 } }, TEST_CTX, signal),
       /invalid|schema|string|primitive/i,
     );
     assert.equal(openApiRequests, openApiBefore, "invalid OpenAPI path/param calls must not hit the site");
@@ -728,9 +730,9 @@ test("MCP does not reset shared connection on non-transport SDK/parse errors", a
     await provider.list(signal);
     assert.equal(initializeCount, 1);
 
-    await assert.rejects(() => provider.call("malformed_result_tool", {}, signal));
-    const reply = await provider.call("ok_tool", {}, signal);
-    assert.equal(reply, "still-connected");
+    await assert.rejects(() => provider.call("malformed_result_tool", {}, TEST_CTX, signal));
+    const reply = await provider.call("ok_tool", {}, TEST_CTX, signal);
+    assert.equal(reply.text, "still-connected");
     assert.equal(initializeCount, 1, "non-transport parse error must not reset the shared MCP connection");
   } finally {
     await provider.close();

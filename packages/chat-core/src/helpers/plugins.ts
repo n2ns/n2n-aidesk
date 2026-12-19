@@ -14,6 +14,7 @@ import type {
   RateLimitRejection,
   Role,
   ToolCall,
+  ToolCallContext,
   ToolProvider,
   ToolSpec,
   TurnInput,
@@ -305,8 +306,16 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
     }
 
     const callSignal = AbortSignal.any([turn.signal, budgetSignal]);
+    const place = turn.place ?? turn.session.shared_location ?? undefined;
+    const context: ToolCallContext = {
+      sessionId: turn.session.id,
+      channel: turn.session.channel ?? "web",
+      locale: turn.language,
+      ...(place ? { place } : {}),
+    };
     try {
-      return await provider.call(call.name, parsedArgs, callSignal);
+      const result = await provider.call(call.name, parsedArgs, context, callSignal);
+      return result.text;
     } catch (err) {
       if (turn.signal.aborted) throw err;
       if (budgetSignal.aborted) {

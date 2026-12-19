@@ -1,7 +1,7 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
-import type { ToolProvider, ToolSpec } from "@n2ns/chat-core/types";
+import type { ToolCallContext, ToolProvider, ToolResult, ToolSpec } from "@n2ns/chat-core/types";
 import {
   createSafeFetch,
   DEFAULT_MAX_REDIRECTS,
@@ -275,7 +275,7 @@ export function createMcpToolProvider(options: McpToolProviderOptions): McpToolP
   return {
     list: listTools,
 
-    async call(name: string, args: unknown, signal: AbortSignal): Promise<string> {
+    async call(name: string, args: unknown, _context: ToolCallContext, signal: AbortSignal): Promise<ToolResult> {
       if (knownTools === null) {
         await listTools(signal);
       }
@@ -300,7 +300,7 @@ export function createMcpToolProvider(options: McpToolProviderOptions): McpToolP
       if (isError) {
         throw new Error(truncateErrorMessage(text || `MCP tool "${name}" returned an error`));
       }
-      return text;
+      return { text };
     },
 
     async close(): Promise<void> {
