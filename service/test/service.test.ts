@@ -1,0 +1,148 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import type { LlmClient } from "@n2ns/chat-core";
+import { createService } from "../dist/app.js";
+import { loadConfig, parseConfig } from "../dist/config.js";
+
+const MAIN = new URL("../dist/main.js", import.meta.url).pathname;
+
+const fakeLlm: LlmClient = {
+  model: "fake",
+  async stream(request) {
+    const last = request.messages.at(-1)?.content ?? "";
+    return (async function* () {
+      yield { type: "text" as const, text: `You said: ${last}` };
+    })();
+  },
+  async json() {
+    return { content: "{}", promptTokens: 0, completionTokens: 0 };
+  },
+};
+
+function tempDir() {
+  return mkdtempSync(join(tmpdir(), "n2n-chat-service-test-"));
+}
+
+function writeConfig(dir: string, extra: Record<string, unknown> = {}) {
+  writeFileSync(join(dir, "instructions.md"), "You are the support assistant of Example Ltd.");
+  writeFileSync(join(dir, "faq.md"), "We open at 9.");
+  const config = {
+    listen: { host: "127.0.0.1", port: 3000 },
+    databasePath: "data/chat.db",
+    origins: ["https://www.example.com"],
+    model: { baseUrl: "https://llm.invalid/v1", apiKey: "test-key", model: "test-model" },
+    assistant: { instructions: "instructions.md", knowledge: ["faq.md"] },
+    languages: [{ locale: "en" }, { locale: "zh", handoffPhrases: ["正在为您转接"] }],
+    ...extra,
+  };
+  const path = join(dir, "config.json");
+  writeFileSync(path, JSON.stringify(config));
+  return path;
+}
+
+async function freePort() {
+  const server = createServer();
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as { port: number };
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  return port;
+}
+
+test("the configuration is checked and its file paths are read relative to the file", () => {
+  const dir = tempDir();
+  try {
+    const config = loadConfig(writeConfig(dir));
+    assert.equal(config.databasePath, join(dir, "data/chat.db"));
+    assert.deepEqual(config.assistant, { instructions: join(dir, "instructions.md"), knowledge: [join(dir, "faq.md")] });
+    assert.deepEqual(config.languages, [{ locale: "en", handoffPhrases: [] }, { locale: "zh", handoffPhrases: ["正在为您转接"] }]);
+    assert.equal(config.maxConcurrentModelRequests, 4);
+    assert.equal(config.telegram, undefined);
+    const base = JSON.parse(JSON.stringify({ ...config, databasePath: "x.db" }));
+    assert.throws(() => parseConfig({ ...base, model: undefined }, dir), /model must be an object/);
+    assert.throws(() => parseConfig({ ...base, origins: ["https://www.example.com/path"] }, dir), /must be an origin/);
+    assert.throws(() => parseConfig({ ...base, site: { mcpUrl: "https://a/mcp", openApiUrl: "https://a/o.json", secret: "s" } }, dir), /not both/);
+    assert.throws(() => parseConfig({ ...base, telegram: { botToken: "t" } }, dir), /telegram.supportChatId is required/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the service answers chat messages from the allowed origin, serves widget.js, and has no handoff without Telegram", async () => {
+  const dir = tempDir();
+  const service = await createService(loadConfig(writeConfig(dir)), { llm: fakeLlm, toolProvider: null, logger: false });
+  try {
+    const sessionId = randomUUID();
+    const reply = await service.app.inject({
+      method: "POST",
+      url: "/chat",
+      headers: { origin: "https://www.example.com" },
+      payload: { sessionId, locale: "en", messages: [{ role: "user", content: "Hello" }] },
+    });
+    assert.equal(reply.statusCode, 200);
+    assert.equal(reply.body, "You said: Hello");
+    assert.equal(reply.headers["access-control-allow-origin"], "https://www.example.com");
+
+    const other = await service.app.inject({
+      method: "POST",
+      url: "/chat",
+      headers: { origin: "https://evil.example" },
+      payload: { sessionId: randomUUID(), locale: "en", messages: [{ role: "user", content: "Hi" }] },
+    });
+    assert.equal(other.headers["access-control-allow-origin"], undefined, "another origin is not allowed");
+
+    const handoff = await service.app.inject({ method: "POST", url: "/chat/handoff", payload: { sessionId, locale: "en" } });
+    assert.equal(handoff.statusCode, 409);
+
+    const widget = await service.app.inject({ method: "GET", url: "/widget.js" });
+    assert.equal(widget.statusCode, 200);
+    assert.match(String(widget.headers["content-type"]), /^application\/javascript/);
+    assert.ok(widget.body.length > 1000);
+  } finally {
+    await service.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("main.js stops on SIGTERM, and its backup command copies the database online", { timeout: 30_000 }, async () => {
+  const dir = tempDir();
+  try {
+    const port = await freePort();
+    const configPath = writeConfig(dir, { listen: { host: "127.0.0.1", port } });
+    const child = spawn(process.execPath, [MAIN, "--config", configPath], { stdio: ["ignore", "pipe", "pipe"] });
+    let output = "";
+    child.stdout.on("data", (chunk) => { output += chunk; });
+    child.stderr.on("data", (chunk) => { output += chunk; });
+    const deadline = Date.now() + 15_000;
+    let ready = false;
+    while (!ready && Date.now() < deadline) {
+      ready = await fetch(`http://127.0.0.1:${port}/widget.js`).then((r) => r.ok, () => false);
+      if (!ready) await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.ok(ready, `the service did not start: ${output}`);
+
+    const target = join(dir, "backup.db");
+    const backup = spawn(process.execPath, [MAIN, "backup", target, "--config", configPath], { stdio: ["ignore", "pipe", "pipe"] });
+    const backupCode = await new Promise<number | null>((resolve) => backup.on("exit", resolve));
+    assert.equal(backupCode, 0);
+    const copy = new DatabaseSync(target);
+    try {
+      const tables = copy.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'chat_sessions'").all();
+      assert.equal(tables.length, 1, "the backup holds the schema");
+    } finally {
+      copy.close();
+    }
+
+    child.kill("SIGTERM");
+    const code = await new Promise<number | null>((resolve) => child.on("exit", resolve));
+    assert.equal(code, 0, output);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

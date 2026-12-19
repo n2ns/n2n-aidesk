@@ -1,0 +1,103 @@
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import cors from "@fastify/cors";
+import rateLimit from "@fastify/rate-limit";
+import Fastify, { type FastifyInstance } from "fastify";
+import { createChat, createOpenAiClient, type Chat, type ChatLogger, type CustomerChannel, type LlmClient, type ToolProvider } from "@n2ns/chat-core";
+import { createBasicTurnPlugin, createDefaultHandoffPlugin } from "@n2ns/chat-core/helpers";
+import { telegramAgent } from "@n2ns/chat-telegram/agent";
+import { createTelegramBot } from "@n2ns/chat-telegram/bot";
+import { telegramCustomer } from "@n2ns/chat-telegram/customer";
+import { TELEGRAM_MIGRATIONS } from "@n2ns/chat-telegram/migrations";
+import { telegramWebhook } from "@n2ns/chat-telegram/webhook";
+import { createMcpToolProvider, createOpenApiToolProvider } from "@n2ns/chat-tools";
+import { webChannel } from "@n2ns/chat-web";
+import type { ServiceConfig } from "./config.js";
+
+export type Service = {
+  app: FastifyInstance;
+  chat: Chat;
+  // stops taking requests, stops the chat (which closes the database) and closes the site connection
+  close(): Promise<void>;
+};
+
+// What tests replace: the model client and the site's tools.
+export type ServiceOverrides = { llm?: LlmClient; toolProvider?: ToolProvider | null; logger?: boolean };
+
+// The system prompt: the instructions, then each knowledge file.
+function systemPrompt(config: ServiceConfig) {
+  return [config.assistant.instructions, ...config.assistant.knowledge]
+    .map((path) => readFileSync(path, "utf8").trim())
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+// The site's tools: its MCP server, or the operations of its OpenAPI document (fetched at start with the secret).
+async function siteTools(config: ServiceConfig): Promise<(ToolProvider & { close?(): Promise<void> }) | undefined> {
+  const site = config.site;
+  if (site?.mcpUrl) return createMcpToolProvider({ url: site.mcpUrl, secret: site.secret });
+  if (site?.openApiUrl) {
+    const res = await fetch(site.openApiUrl, { headers: { Authorization: `Bearer ${site.secret}` }, signal: AbortSignal.timeout(15_000) });
+    if (!res.ok) throw new Error(`The OpenAPI document ${site.openApiUrl} answered HTTP ${res.status}`);
+    const document = await res.json() as Record<string, unknown>;
+    // the operations are called on the document's first server (relative to the document's URL), or on its origin
+    const servers = Array.isArray(document.servers) ? document.servers as { url?: unknown }[] : [];
+    const server = typeof servers[0]?.url === "string" ? servers[0].url : "/";
+    return createOpenApiToolProvider({ document, baseUrl: new URL(server, site.openApiUrl).href, secret: site.secret });
+  }
+  return undefined;
+}
+
+// Builds the service of one configuration: the chat with its channels and the HTTP app (not listening yet).
+export async function createService(config: ServiceConfig, overrides: ServiceOverrides = {}): Promise<Service> {
+  const system = systemPrompt(config);
+  const tools: (ToolProvider & { close?(): Promise<void> }) | undefined =
+    overrides.toolProvider === null ? undefined : overrides.toolProvider ?? await siteTools(config);
+  const app = Fastify({ trustProxy: config.trustProxy, logger: overrides.logger ?? true });
+  const logger: ChatLogger = { error: (e) => app.log.error(e), warn: (m) => app.log.warn(m) };
+  const locales = config.languages.map((l) => l.locale);
+  const telegram = config.telegram;
+
+  const turn = createBasicTurnPlugin({
+    system,
+    locales,
+    // without a support group there is no handoff: the model gets no handoff tool
+    ...(telegram ? {} : { handoffTool: false as const }),
+    ...(tools ? { toolProvider: tools } : {}),
+  });
+
+  const customers: ((chat: Chat) => CustomerChannel)[] = [webChannel()];
+  let agent: Parameters<typeof createChat>[0]["agent"];
+  if (telegram) {
+    const bot = createTelegramBot({ token: telegram.botToken, chatId: telegram.supportChatId });
+    const webhook = telegramWebhook({ bot, secret: telegram.webhookSecret });
+    agent = telegramAgent({ bot, supportChatId: telegram.supportChatId, webhook });
+    if (telegram.privateChats) customers.push(telegramCustomer({ bot, webhook }));
+  }
+
+  const chat = createChat({
+    databasePath: config.databasePath,
+    migrations: [TELEGRAM_MIGRATIONS],
+    llm: overrides.llm ?? createOpenAiClient(config.model),
+    turn,
+    ...(agent ? { agent, handoff: createDefaultHandoffPlugin() } : {}),
+    customers,
+    maxConcurrentModelRequests: config.maxConcurrentModelRequests,
+    logger,
+  });
+
+  const widget = readFileSync(createRequire(import.meta.url).resolve("@n2ns/chat-embed/chat-embed.js"), "utf8");
+  await app.register(cors, { origin: config.origins });
+  await app.register(rateLimit, { global: false });
+  await app.register(chat.fastify);
+  app.get("/widget.js", async (_request, reply) => reply.type("application/javascript; charset=utf-8").send(widget));
+
+  return {
+    app,
+    chat,
+    async close() {
+      await app.close();
+      await tools?.close?.();
+    },
+  };
+}
