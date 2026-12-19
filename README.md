@@ -2,7 +2,14 @@
 
 Version `0.1.0`. Licensed under [Apache-2.0](./LICENSE).
 
-Site-agnostic AI customer support chat with human handoff, split into standalone TypeScript packages published on npm under the `@n2ns` scope: a server core, the web customer channel, Telegram roles (staff desk and customer bot), a React chat window and a one-script embed, conversation records for admin pages, and offline evaluation. A website adds its own knowledge, tools, checks and texts through plugins and reuses the rest; several API processes can serve one site against one PostgreSQL database.
+## Goal
+
+n2n-chat provides online AI customer support for websites.
+
+- A visitor chats with an AI assistant on the website; the assistant answers from the site's own knowledge.
+- When the assistant cannot help, or the visitor asks for a person, the conversation is handed to the site's staff, who reply from their support group; the visitor keeps chatting in the same window.
+- Any website can add it quickly, whatever its framework, backend language or database. The site's own database is left untouched.
+- Each site's business logic and business data stay with the site; n2n-chat provides what every site needs in the same way.
 
 ## Packages
 
