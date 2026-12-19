@@ -1,5 +1,5 @@
 import { extractCustomerContact } from "./contact.js";
-import { capabilitiesOf, type ChatContext } from "./context.js";
+import { capabilitiesOf, presenceOf, type ChatContext } from "./context.js";
 import { isNotDelivered } from "./handoff.js";
 import { SessionLockTimeout } from "./locks.js";
 import { isPendingHandoffActive, type Mode, type Place, type Session } from "./store.js";
@@ -78,7 +78,7 @@ export type Inbound = ReturnType<typeof createInbound>;
 export function createInbound(ctx: ChatContext) {
   const store = ctx.store;
   // serialized per session; work that held the session lock too long answers 502 instead of throwing
-  const runSerially = async <T>(sessionId: string, fn: () => Promise<T>, busy: T): Promise<T> => {
+  const runSerially = async <T>(sessionId: string, fn: (signal?: AbortSignal) => Promise<T>, busy: T): Promise<T> => {
     try {
       return await ctx.queue.runSerially(sessionId, fn);
     } catch (err) {
@@ -110,8 +110,9 @@ export function createInbound(ctx: ChatContext) {
     const id = input.sessionId.toLowerCase();
     const log = input.log ?? ctx.logger;
     const { turn } = ctx;
-    return runSerially(id, async (): Promise<CustomerMessageResult> => {
-      if (input.signal.aborted) return { kind: "aborted" };
+    return runSerially<CustomerMessageResult>(id, async (lockSignal): Promise<CustomerMessageResult> => {
+      const signal = lockSignal ? AbortSignal.any([input.signal, lockSignal]) : input.signal;
+      if (signal.aborted) return { kind: "aborted" };
       let session: Session | undefined = await store.getSession(id);
       if (session && session.channel !== input.channel) return { kind: "error", statusCode: 404, error: "Unknown chat session" };
       const { content, place } = input;
@@ -119,7 +120,7 @@ export function createInbound(ctx: ChatContext) {
       const asksContact = capabilitiesOf(ctx, input.channel).asksContactBeforeHandoff;
       const settings = await turn.settings();
       const countDaily = session?.mode !== "human" && !isPendingHandoffActive(session, settings.idleMinutes, asksContact) &&
-        (turn.countsTowardDailyLimit?.({ content, place, language }) ?? true);
+        (turn.countsTowardDailyLimit?.({ channel: input.channel, content, place, language }) ?? true);
       const { limited } = await admitted({ ...input, sessionId: id }, "message", countDaily, language, log);
       if (limited) return limited;
       if (!session || session.locale !== input.locale) {
@@ -160,7 +161,7 @@ export function createInbound(ctx: ChatContext) {
         stored,
         place,
         settings,
-        signal: input.signal,
+        signal,
         log,
       });
       if (result.kind === "error") {
@@ -276,12 +277,16 @@ export function createInbound(ctx: ChatContext) {
   async function agentReply(thread: string, text: string, idempotencyKey?: string): Promise<AgentReplyResult> {
     const sessionId = await store.sessionIdByThread(thread);
     if (!sessionId) return { kind: "unknown-thread" as const };
-    return runSerially<AgentReplyResult>(sessionId, async () => {
-      const saved = await ctx.handoffs.recordAgentReply(sessionId, text, idempotencyKey);
+    let notifyChannel: string | undefined;
+    const result = await runSerially<AgentReplyResult>(sessionId, async () => {
+      const saved = await ctx.handoffs.recordAgentReply(sessionId, text, idempotencyKey, { notifyPresence: false });
       if (!saved) return { kind: "unknown-thread" as const };
       if (saved.duplicate) return { kind: "duplicate" as const, sessionId };
+      if (!saved.reopened) notifyChannel = saved.channel;
       return { kind: "stored" as const, sessionId, messageId: saved.id, reopened: saved.reopened };
     }, { kind: "busy" as const, sessionId });
+    if (notifyChannel) await presenceOf(ctx, notifyChannel)?.agentReplied(sessionId);
+    return result;
   }
 
   // Staff ended human support in a thread.

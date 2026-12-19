@@ -208,10 +208,10 @@ export interface TurnPlugin {
   // (e.g., stripping metadata appended by formatStored). Applied to historical messages loaded from
   // storage, never to the current turn's message. Defaults to returning content as-is.
   historyContent?(content: string, role: "user" | "assistant"): string;
-  // Optional hook for web turns (POST /chat) that would count against the IP and session daily limits:
+  // Optional hook for AI turns (web, Telegram, …) that would count against the client and session daily limits:
   // return false to keep this turn out of them (it still uses the minute allowance).
   // Not called for human-mode messages or replies to an active contact prompt, which never count. Defaults to counting.
-  countsTowardDailyLimit?(input: { content: string; place?: Place; language: string }): boolean;
+  countsTowardDailyLimit?(input: { channel: string; content: string; place?: Place; language: string }): boolean;
   text: {
     connecting: Record<string, string>;
     askContact: Record<string, string>;

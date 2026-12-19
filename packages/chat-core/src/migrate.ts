@@ -1,5 +1,6 @@
 import { readdir, readFile } from "node:fs/promises";
-import type { ChatDb, ChatLogger } from "./types.js";
+import { removeClientListener, unwrapDb } from "./locks.js";
+import type { ChatDb, ChatDbClient, ChatLogger } from "./types.js";
 
 // The numbered SQL files of one package, applied in name order (0001_…, 0002_…).
 export type MigrationSet = { package: string; dir: URL };
@@ -8,12 +9,39 @@ export const CORE_MIGRATIONS: MigrationSet = { package: "@n2ns/chat-core", dir: 
 
 const LOCK = "n2n-chat:migrate";
 
+type EventfulClient = ChatDbClient & {
+  on?(event: string, fn: (...args: any[]) => void): void;
+  off?(event: string, fn: (...args: any[]) => void): void;
+  removeListener?(event: string, fn: (...args: any[]) => void): void;
+};
+
 // Applies the files not yet recorded in n2n_chat_migrations, package after package, each file in its own transaction,
 // under an advisory lock so concurrent runs (several processes starting) apply every file once.
 export async function migrate(db: ChatDb, sets: readonly MigrationSet[], logger: ChatLogger): Promise<string[]> {
   const applied: string[] = [];
-  const client = await db.connect();
+  const client = await unwrapDb(db).connect() as EventfulClient;
+  let released = false;
   let locked = false;
+  let failed = false;
+
+  const detachAndRelease = (destroy?: boolean | Error) => {
+    if (released) return;
+    released = true;
+    removeClientListener(client, "error", onClientError);
+    try {
+      client.release(destroy);
+    } catch (err) {
+      logger.error(err);
+    }
+  };
+
+  const onClientError = (err: unknown) => {
+    failed = true;
+    logger.error(err);
+    detachAndRelease(err instanceof Error ? err : true);
+  };
+  client.on?.("error", onClientError);
+
   try {
     await client.query("SELECT pg_advisory_lock(hashtextextended($1, 0))", [LOCK]);
     locked = true;
@@ -42,17 +70,22 @@ export async function migrate(db: ChatDb, sets: readonly MigrationSet[], logger:
         applied.push(`${set.package}/${name}`);
       }
     }
+  } catch (err) {
+    failed = true;
+    throw err;
   } finally {
-    if (locked) {
-      try {
-        const { rows } = await client.query<{ unlocked: boolean }>("SELECT pg_advisory_unlock(hashtextextended($1, 0)) AS unlocked", [LOCK]);
-        client.release(rows[0]?.unlocked === true ? undefined : true);
-      } catch (err) {
-        logger.error(err);
-        client.release(true);
+    if (!released) {
+      if (locked) {
+        try {
+          const { rows } = await client.query<{ unlocked: boolean }>("SELECT pg_advisory_unlock(hashtextextended($1, 0)) AS unlocked", [LOCK]);
+          detachAndRelease(rows[0]?.unlocked === true ? undefined : true);
+        } catch (err) {
+          logger.error(err);
+          detachAndRelease(err instanceof Error ? err : true);
+        }
+      } else {
+        detachAndRelease(failed ? true : undefined);
       }
-    } else {
-      client.release();
     }
   }
   return applied;

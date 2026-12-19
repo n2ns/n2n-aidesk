@@ -1,6 +1,6 @@
 import type { ChatContext } from "./context.js";
 import { createLiveEvents } from "./events.js";
-import { routedDb, withJobLock, withSessionLock } from "./locks.js";
+import { outsideSessionLock, routedDb, withJobLock, withSessionLock } from "./locks.js";
 import { CORE_MIGRATIONS, migrate, type MigrationSet } from "./migrate.js";
 import { createOutbox } from "./outbox.js";
 import { createHandoffs } from "./handoff.js";
@@ -73,15 +73,17 @@ export function createChat(options: ChatOptions): Chat {
   const onEvent = options.onEvent;
   const emit: ChatEventSink = (event) => {
     if (!onEvent) return;
-    void Promise.resolve()
-      .then(() => onEvent(event))
-      .catch((err) => {
-        try {
-          logger.error(err);
-        } catch {
-          // a throwing logger must not reach the conversation either
-        }
-      });
+    outsideSessionLock(() => {
+      void Promise.resolve()
+        .then(() => onEvent(event))
+        .catch((err) => {
+          try {
+            logger.error(err);
+          } catch {
+            // a throwing logger must not reach the conversation either
+          }
+        });
+    });
   };
   const lockTimeout = options.sessionLockTimeoutMs ?? 120_000;
   const db = routedDb(options.db);

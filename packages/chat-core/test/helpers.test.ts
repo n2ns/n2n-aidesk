@@ -279,6 +279,7 @@ test("createDefaultHandoffPlugin provides en and zh presets with granular overri
   assert.equal(en.staff.presence.back, "Visitor returned.");
   assert.match(en.staff.presence.left, /left the page/i);
   assert.equal(en.staff.historyLine("user", "Hi"), "Customer: Hi");
+  assert.equal(en.staff.deliveryFailed, "The message was saved, but it could not be delivered to the customer.");
   assert.equal(await en.handoffLabel([], undefined, "Billing"), "Billing");
 
   const zh = createDefaultHandoffPlugin({
@@ -288,7 +289,14 @@ test("createDefaultHandoffPlugin provides en and zh presets with granular overri
   assert.equal(zh.staff.languageName.zh, "中文");
   assert.equal(zh.staff.languageName.ja, "日文");
   assert.equal(zh.staff.historyLine("agent", "您好"), "客服：您好");
+  assert.equal(zh.staff.deliveryFailed, "消息已保存，但未能送达客户。");
   assert.match(zh.staff.presence.idle(15), /15 分钟/);
+
+  const customDelivery = createDefaultHandoffPlugin({
+    locale: "zh",
+    staff: { deliveryFailed: "自定义投递失败提示" },
+  });
+  assert.equal(customDelivery.staff.deliveryFailed, "自定义投递失败提示");
 });
 
 test("createBasicTurnPlugin runs a full turn with only a system prompt and supports overrides", async () => {
@@ -439,4 +447,11 @@ test("createBasicTurnPlugin runs a full turn with only a system prompt and suppo
     1,
   );
   assert.equal(finalizedExplicit.handoff, true);
+
+  const withDailyFilter = createBasicTurnPlugin({
+    system: "Dynamic system",
+    countsTowardDailyLimit: ({ channel, place }) => !(channel === "telegram" && place),
+  });
+  assert.equal(withDailyFilter.countsTowardDailyLimit?.({ channel: "telegram", content: "loc", place: { latitude: 1, longitude: 2 }, language: "en" }), false);
+  assert.equal(withDailyFilter.countsTowardDailyLimit?.({ channel: "web", content: "loc", place: { latitude: 1, longitude: 2 }, language: "en" }), true);
 });

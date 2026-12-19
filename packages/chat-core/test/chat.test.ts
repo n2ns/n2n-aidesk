@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import pg from "pg";
 import { createChat } from "../dist/index.js";
+import { createBasicTurnPlugin, createDefaultHandoffPlugin } from "../dist/helpers/index.js";
 import type { AgentChannel, ChatEvent, CustomerChannel, HandoffPlugin, LlmClient, TurnPlugin } from "../dist/types.js";
 
 const dbUrl = process.env.CHAT_CORE_TEST_DATABASE_URL;
@@ -147,8 +148,9 @@ test("inbound calls: a channel without contact prompts hands over at once, staff
       capabilities: { presence: false, asksContactBeforeHandoff: false },
       deliver: async (target, message) => { delivered.push({ sessionId: target.sessionId, id: message.id, content: message.content }); },
     };
+    const agent = memoryAgent(posts);
     const chat = createChat({
-      db: pool, llm, turn: turnPlugin(), handoff: handoffPlugin, agent: () => memoryAgent(posts), customers: [() => app],
+      db: pool, llm, turn: turnPlugin(), handoff: handoffPlugin, agent: () => agent, customers: [() => app],
     });
     const sessionId = randomUUID();
     const base = { channel: "app", sessionId, locale: "en", rateKey: "app:1", signal: new AbortController().signal };
@@ -256,5 +258,283 @@ test("the outbox delivers staff replies in order per session, resumes after sent
     await settle();
     assert.equal(events.filter((e) => e.type === "delivery_failed").length, 2);
     assert.ok(events.some((e) => e.type === "agent_reply_delivered"));
+  });
+});
+
+test("H1: background work triggered inside session lock exits sessionClient with zero pg concurrent-query warnings", { skip: !dbUrl }, async () => {
+  await withSchema(async (pool) => {
+    const warnings: string[] = [];
+    const onWarning = (w: Error) => { warnings.push(w.message); };
+    process.on("warning", onWarning);
+    try {
+      const posts: { thread: string; text: string }[] = [];
+      const delivered: number[] = [];
+      let onEventDone!: () => void;
+      const eventPromise = new Promise<void>((r) => { onEventDone = r; });
+      const app: CustomerChannel = {
+        id: "app",
+        capabilities: { presence: false, asksContactBeforeHandoff: false },
+        deliver: async (_target, message) => { delivered.push(message.id); },
+      };
+      let chat!: ReturnType<typeof createChat>;
+      chat = createChat({
+        db: pool, llm, turn: turnPlugin(), handoff: handoffPlugin, agent: () => memoryAgent(posts), customers: [() => app],
+        onEvent: async (event) => {
+          if (event.type === "handoff_started") {
+            await chat.store.getSession(event.sessionId);
+            onEventDone();
+          }
+        },
+      });
+      const sessionId = randomUUID();
+      await chat.requestHandoff({ channel: "app", sessionId, locale: "en", rateKey: "h1" });
+      await eventPromise;
+      const thread = (await chat.store.getSession(sessionId))!.handoff_thread!;
+      await chat.start();
+      for (let i = 0; i < 5; i++) {
+        const res = await chat.agentReply(thread, `msg-${i}`, `h1-k-${i}`);
+        assert.equal(res.kind, "stored");
+      }
+      await waitFor(() => delivered.length === 5);
+      await chat.stop();
+      assert.deepEqual(
+        warnings.filter((m) => m.includes("already executing a query")),
+        [],
+        `must not reuse lock client concurrently: ${warnings.join("; ")}`,
+      );
+    } finally {
+      process.off("warning", onWarning);
+    }
+  });
+});
+
+test("M1: outbox does not head-of-line block another session, guards lease expiry races, and claims only registered channels", { skip: !dbUrl }, async () => {
+  await withSchema(async (pool) => {
+    const posts: { thread: string; text: string }[] = [];
+    const slowStarted = Promise.withResolvers<void>();
+    const releaseSlow = Promise.withResolvers<void>();
+    const delivered: string[] = [];
+    const app: CustomerChannel = {
+      id: "app",
+      capabilities: { presence: false, asksContactBeforeHandoff: false },
+      deliver: async (_target, message) => {
+        if (message.content === "slow-a") {
+          slowStarted.resolve();
+          await releaseSlow.promise;
+        }
+        delivered.push(message.content);
+      },
+    };
+    const agent = memoryAgent(posts);
+    const chat = createChat({
+      db: pool, llm, turn: turnPlugin(), handoff: handoffPlugin, agent: () => agent, customers: [() => app],
+    });
+    const a = randomUUID();
+    const b = randomUUID();
+    const other = randomUUID();
+    await chat.requestHandoff({ channel: "app", sessionId: a, locale: "en", rateKey: "a" });
+    await chat.requestHandoff({ channel: "app", sessionId: b, locale: "en", rateKey: "b" });
+    // Unregistered channel "sms" has a pending delivery row: this chat must NOT claim or fail it
+    await pool.query("INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread) VALUES ($1, 'sms', 'en', 'human', 'sms-t')", [other]);
+    const { rows: [smsMsg] } = await pool.query<{ id: string }>("INSERT INTO chat_messages (session_id, role, content) VALUES ($1, 'agent', 'sms-1') RETURNING id::text", [other]);
+    await pool.query("INSERT INTO chat_deliveries (session_id, message_id, channel) VALUES ($1, $2, 'sms')", [other, smsMsg.id]);
+
+    const threadOf = async (id: string) => (await chat.store.getSession(id))!.handoff_thread!;
+    await chat.start();
+
+    // 1. Start slow delivery for session A, wait until worker 1 is inside deliver() and speculative worker 2 has exited
+    await chat.agentReply(await threadOf(a), "slow-a");
+    await slowStarted.promise;
+    await new Promise((r) => setTimeout(r, 100));
+
+    // 2. Session B arrives while worker 1 is blocked: B must deliver promptly BEFORE slow-a finishes
+    await chat.agentReply(await threadOf(b), "fast-b");
+    await waitFor(() => delivered.includes("fast-b"), 1500);
+    assert.ok(!delivered.includes("slow-a"), "fast-b must complete while slow-a is still blocked");
+    releaseSlow.resolve();
+    await waitFor(() => delivered.includes("slow-a"));
+
+    // 3. Unregistered channel row remains pending (not failed)
+    const { rows: [smsRow] } = await pool.query<{ status: string }>("SELECT status FROM chat_deliveries WHERE message_id = $1", [smsMsg.id]);
+    assert.equal(smsRow.status, "pending", "outbox must not claim or fail deliveries of unregistered channels");
+    await chat.stop();
+
+    // 4. Lease-expiry race: stale worker A (attempt 1) cannot rewind sent_parts, shorten attempt 2's lease, or overwrite failed->sent
+    const worker1InDeliver = Promise.withResolvers<void>();
+    const worker1Resume = Promise.withResolvers<void>();
+    let worker1OnPart!: (n: number) => Promise<void>;
+    let callCount = 0;
+    const raceChannel: CustomerChannel = {
+      id: "app",
+      capabilities: { presence: false, asksContactBeforeHandoff: false },
+      deliver: async (_target, _message, progress) => {
+        callCount++;
+        if (callCount === 1) {
+          worker1OnPart = progress.onPart;
+          worker1InDeliver.resolve();
+          await worker1Resume.promise;
+          await worker1OnPart(1);
+          throw new Error("stale worker 1 transient fail");
+        }
+        await progress.onPart(3);
+      },
+    };
+    const raceChat = createChat({
+      db: pool, llm, turn: turnPlugin(), handoff: handoffPlugin, agent: () => agent, customers: [() => raceChannel],
+    });
+    const r = randomUUID();
+    await raceChat.requestHandoff({ channel: "app", sessionId: r, locale: "en", rateKey: "r" });
+    await raceChat.start();
+    await raceChat.agentReply(await (async () => (await raceChat.store.getSession(r))!.handoff_thread!)(), "race-msg");
+    await worker1InDeliver.promise;
+
+    // Expire lease so worker 2 claims attempt 2 and advances sent_parts to 3 (and marks sent)
+    await pool.query("UPDATE chat_deliveries SET next_attempt_at = now() - interval '1 second' WHERE session_id = $1", [r]);
+    // Pause attempt 2? Even simpler: let attempt 2 complete with sent_parts=3, OR test both sent_parts monotonic + retry lease preservation
+    await waitFor(() => callCount === 2);
+    await waitFor(async () => (await pool.query<{ status: string }>("SELECT status FROM chat_deliveries WHERE session_id = $1", [r])).rows[0].status === "sent");
+    // Now stale worker 1 resumes, calls onPart(1), and throws transient error
+    worker1Resume.resolve();
+    await raceChat.stop();
+    const { rows: [finalRow] } = await pool.query<{ status: string; sent_parts: number }>(
+      "SELECT status, sent_parts FROM chat_deliveries WHERE session_id = $1",
+      [r],
+    );
+    assert.equal(finalRow.status, "sent");
+    assert.equal(finalRow.sent_parts, 3, "stale worker must not rewind sent_parts");
+
+    // Also verify stale worker 1 failing while attempt 2 is STILL pending does not shorten attempt 2's 5-min lease
+    const s1In = Promise.withResolvers<void>();
+    const s1Go = Promise.withResolvers<void>();
+    const s2In = Promise.withResolvers<void>();
+    const s2Go = Promise.withResolvers<void>();
+    let n = 0;
+    const leaseChannel: CustomerChannel = {
+      id: "app",
+      capabilities: { presence: false, asksContactBeforeHandoff: false },
+      deliver: async (_target, _message, progress) => {
+        const mine = ++n;
+        if (mine === 1) {
+          s1In.resolve();
+          await s1Go.promise;
+          throw new Error("stale fail");
+        }
+        await progress.onPart(2);
+        s2In.resolve();
+        await s2Go.promise;
+      },
+    };
+    const leaseChat = createChat({
+      db: pool, llm, turn: turnPlugin(), handoff: handoffPlugin, agent: () => agent, customers: [() => leaseChannel],
+    });
+    const r2 = randomUUID();
+    await leaseChat.requestHandoff({ channel: "app", sessionId: r2, locale: "en", rateKey: "r2" });
+    await leaseChat.start();
+    await leaseChat.agentReply((await leaseChat.store.getSession(r2))!.handoff_thread!, "lease-msg");
+    await s1In.promise;
+    await pool.query("UPDATE chat_deliveries SET next_attempt_at = now() - interval '1 second' WHERE session_id = $1", [r2]);
+    await s2In.promise;
+    const { rows: [beforeStaleFail] } = await pool.query<{ next_ms: number }>(
+      "SELECT (extract(epoch from next_attempt_at - now()) * 1000)::float8 AS next_ms FROM chat_deliveries WHERE session_id = $1",
+      [r2],
+    );
+    assert.ok(beforeStaleFail.next_ms > 60_000, "attempt 2 holds 5-min lease");
+    s1Go.resolve();
+    await new Promise((res) => setTimeout(res, 100));
+    const { rows: [afterStaleFail] } = await pool.query<{ next_ms: number }>(
+      "SELECT (extract(epoch from next_attempt_at - now()) * 1000)::float8 AS next_ms FROM chat_deliveries WHERE session_id = $1",
+      [r2],
+    );
+    assert.ok(afterStaleFail.next_ms > 60_000, "stale attempt 1 failure must not shorten attempt 2's active lease");
+    s2Go.resolve();
+    await leaseChat.stop();
+  });
+});
+
+test("M5: countsTowardDailyLimit receives channel in customerMessage", { skip: !dbUrl }, async () => {
+  await withSchema(async (pool) => {
+    const seenChannels: unknown[] = [];
+    const app: CustomerChannel = {
+      id: "app",
+      capabilities: { presence: false, asksContactBeforeHandoff: false },
+      deliver: async () => {},
+    };
+    const chat = createChat({
+      db: pool, llm,
+      turn: turnPlugin({
+        countsTowardDailyLimit: (input: any) => {
+          seenChannels.push(input.channel);
+          return true;
+        },
+      }),
+      customers: [() => app],
+    });
+    const res = await chat.customerMessage({
+      channel: "app", sessionId: randomUUID(), locale: "en", content: "Hi", rateKey: "k", signal: new AbortController().signal,
+    });
+    assert.equal(res.kind, "reply");
+    assert.deepEqual(seenChannels, ["app"]);
+  });
+});
+
+test("createChat with createBasicTurnPlugin and createDefaultHandoffPlugin runs a full AI turn and handoff", { skip: !dbUrl }, async () => {
+  await withSchema(async (pool) => {
+    const posts: { thread: string; text: string }[] = [];
+    const delivered: string[] = [];
+    const app: CustomerChannel = {
+      id: "app",
+      capabilities: { presence: false, asksContactBeforeHandoff: false },
+      deliver: async (_target, message) => { delivered.push(message.content); },
+    };
+    let nextHandoff = false;
+    const basicLlm: LlmClient = {
+      model: "fake-basic",
+      async stream() {
+        const handoffNow = nextHandoff;
+        return (async function* () {
+          if (handoffNow) {
+            yield { type: "text" as const, text: "Connecting you to support." };
+            yield { type: "handoff" as const };
+          } else {
+            yield { type: "text" as const, text: "We are open 9 to 5." };
+          }
+          yield { type: "usage" as const, prompt: 10, completion: 5 };
+        })();
+      },
+      async json() { return { content: "{}", promptTokens: 0, completionTokens: 0 }; },
+    };
+    const chat = createChat({
+      db: pool,
+      llm: basicLlm,
+      turn: createBasicTurnPlugin({
+        locales: ["en", "zh"],
+        system: "You answer questions for Example Ltd.",
+        rateLimit: { prefix: `basic-${randomUUID()}:`, timezoneOffsetMs: 0 },
+      }),
+      handoff: createDefaultHandoffPlugin({ locale: "zh" }),
+      agent: () => memoryAgent(posts),
+      customers: [() => app],
+    });
+    const sessionId = randomUUID();
+    const first = await chat.customerMessage({
+      channel: "app", sessionId, locale: "en", content: "What are your hours?", rateKey: "user-1", signal: new AbortController().signal,
+    });
+    assert.deepEqual(first, { kind: "reply", text: "We are open 9 to 5." });
+
+    nextHandoff = true;
+    const second = await chat.customerMessage({
+      channel: "app", sessionId, locale: "en", content: "Please connect me to a human", rateKey: "user-1", signal: new AbortController().signal,
+    });
+    assert.deepEqual(second, { kind: "reply", text: "Connecting you to support." });
+    assert.equal((await chat.store.getSession(sessionId))?.mode, "human");
+    assert.equal(posts.length, 1);
+    assert.match(posts[0].text, /What are your hours\?/);
+
+    await chat.start();
+    const thread = (await chat.store.getSession(sessionId))!.handoff_thread!;
+    const staffReply = await chat.agentReply(thread, "Hi, I can help!");
+    assert.equal(staffReply.kind, "stored");
+    await waitFor(() => delivered.includes("Hi, I can help!"));
+    await chat.stop();
   });
 });

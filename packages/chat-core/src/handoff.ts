@@ -1,5 +1,6 @@
 import { extractCustomerContact, stripContactFromLabel } from "./contact.js";
 import { agentOf, capabilitiesOf, presenceOf, type ChatContext } from "./context.js";
+import { outsideSessionLock } from "./locks.js";
 import type { Channel, Place, StoredMessage } from "./store.js";
 
 // Passes a customer's message to the person answering the conversation (its handoff thread).
@@ -130,7 +131,7 @@ export function createHandoffs(ctx: ChatContext) {
     recordHandoffSummaryUpTo(sessionId, history.at(-1)?.id ?? 0);
     await setMode(sessionId, "human");
     publish(sessionId, { type: "mode", mode: "human" });
-    presenceOf(ctx, session.channel)?.handedOver(sessionId);
+    outsideSessionLock(() => presenceOf(ctx, session.channel)?.handedOver(sessionId));
     ctx.emit({ type: "handoff_started", sessionId, channel: session.channel ?? "web", thread, source });
     return true;
   }
@@ -186,7 +187,8 @@ export function createHandoffs(ctx: ChatContext) {
     sessionId: string,
     content: string,
     idempotencyKey?: string,
-  ): Promise<{ id: number; reopened: boolean; duplicate?: false } | { duplicate: true } | null> {
+    options?: { notifyPresence?: boolean },
+  ): Promise<{ id: number; reopened: boolean; channel: Channel; duplicate?: false } | { duplicate: true } | null> {
     const id = sessionId.toLowerCase();
     const saved = await addAgentReply(id, content, idempotencyKey);
     if (!saved) return null;
@@ -197,12 +199,14 @@ export function createHandoffs(ctx: ChatContext) {
     const presence = presenceOf(ctx, saved.channel);
     if (saved.reopened) {
       publish(id, { type: "mode", mode: "human" });
-      presence?.handedOver(id);
+      outsideSessionLock(() => presence?.handedOver(id));
     }
     // the reply was stored with its delivery row; the outbox sends it
     ctx.outbox.kick();
-    if (!saved.reopened) await presence?.agentReplied(id);
-    return { id: saved.id, reopened: saved.reopened };
+    if (!saved.reopened && options?.notifyPresence !== false) {
+      await outsideSessionLock(() => presence?.agentReplied(id));
+    }
+    return { id: saved.id, reopened: saved.reopened, channel: saved.channel };
   }
 
   // Ends human mode for custom handoff channels and notifies open web SSE streams that AI handling resumed.
@@ -216,7 +220,9 @@ export function createHandoffs(ctx: ChatContext) {
     }
     if (result.closed) {
       // the channel's pending notices end; nothing here waits for notices already being posted
-      void presenceOf(ctx, result.channel)?.handedBack(id).catch((err) => ctx.logger.error(err));
+      outsideSessionLock(() => {
+        void presenceOf(ctx, result.channel)?.handedBack(id).catch((err) => ctx.logger.error(err));
+      });
       publish(id, { type: "mode", mode: "ai" });
       ctx.emit({ type: "handoff_closed", sessionId: id });
     }

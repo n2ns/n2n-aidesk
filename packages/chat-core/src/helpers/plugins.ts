@@ -106,7 +106,7 @@ export type BasicTurnPluginOptions = {
   askedForPlace?: (reply: string | null) => boolean;
   formatStored?: (content: string, place: Place | undefined, locale: string) => string;
   historyContent?: (content: string, role: "user" | "assistant") => string;
-  countsTowardDailyLimit?: (input: { content: string; place?: Place; language: string }) => boolean;
+  countsTowardDailyLimit?: TurnPlugin["countsTowardDailyLimit"];
   beforeModel?: (turn: TurnInput) => Promise<{ result: TurnResult; userMessageId?: number } | { state: unknown }>;
   keepsPendingAction?: (turn: TurnInput, state: unknown) => boolean;
   modelRequest?: (turn: TurnInput, state: unknown) => Promise<Omit<ModelRequest, "messages">>;
@@ -235,6 +235,7 @@ const DEFAULT_STAFF_EN: HandoffPlugin["staff"] = {
     idle: (minutes) =>
       `No new messages for ${minutes} minutes; returning conversation to AI. Replying here will reopen human support.`,
   },
+  deliveryFailed: "The message was saved, but it could not be delivered to the customer.",
 };
 
 const DEFAULT_STAFF_ZH: HandoffPlugin["staff"] = {
@@ -268,6 +269,7 @@ const DEFAULT_STAFF_ZH: HandoffPlugin["staff"] = {
     idle: (minutes) =>
       `双方已 ${minutes} 分钟没有新消息，后续由 AI 回复。客服直接在本话题回复或客户再次转人工，都会自动回到人工接待。`,
   },
+  deliveryFailed: "消息已保存，但未能送达客户。",
 };
 
 export type DefaultHandoffPluginOptions = {
