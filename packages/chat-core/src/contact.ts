@@ -51,7 +51,7 @@ function defaultIsPhoneStartToken(token: string) {
   return token.startsWith("+") || token.startsWith("0");
 }
 
-// Separates a leading unrelated numeric token (e.g. "1808" in "Room 1808 +33 6 12 34 56 78" or "42" in "Suite 42 012 345 678")
+// Separates a leading unrelated numeric token (e.g. "1808" in "Room 1808 +1 555 010 0123" or "42" in "Suite 42 012 345 678")
 // from the actual phone number that follows it.
 function extractPhoneFromCandidate(
   raw: string,
