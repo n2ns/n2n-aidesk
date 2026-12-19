@@ -372,7 +372,9 @@ test("offline notice retry persists away_notice only after post succeeds in Post
     try {
       let notifyError!: () => void;
       const firstError = new Promise<void>((r) => { notifyError = r; });
-      await startPresence({ error: () => { notifyError(); } });
+      // Earlier tests of this file leave open streams in this process whose heartbeat upserts fail here (their
+      // session ids are not UUIDs); only the failed post of the notice under test counts.
+      await startPresence({ error: (e: unknown) => { if ((e as Error)?.message === "Simulated channel error") notifyError(); } });
       t.mock.timers.tick(60_000);
       await firstError;
       // Wait for notice()'s catch block and any same-tick interval sweep to settle while post is still failing.
