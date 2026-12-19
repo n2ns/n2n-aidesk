@@ -41,14 +41,14 @@ jobs:
             echo "::error::$GITHUB_REF_TYPE $GITHUB_REF_NAME is not a tag"
             exit 1
           fi
-          for pkg in chat-core chat-telegram chat-widget chat-embed chat-admin; do
+          for pkg in chat-core chat-telegram chat-widget chat-embed chat-admin chat-eval; do
             version=$(node -p "require('./packages/$pkg/package.json').version")
             if [ "$GITHUB_REF_NAME" != "v$version" ]; then
               echo "::error::tag $GITHUB_REF_NAME is not v$version of packages/$pkg"
               exit 1
             fi
           done
-          for pkg in chat-telegram chat-admin; do
+          for pkg in chat-telegram chat-admin chat-eval; do
             range=$(node -p "require('./packages/$pkg/package.json').dependencies['@n2ns/chat-core']")
             if [ "$range" != "^${GITHUB_REF_NAME#v}" ]; then
               echo "::error::@n2ns/$pkg depends on @n2ns/chat-core $range, not ^${GITHUB_REF_NAME#v}"
@@ -89,7 +89,7 @@ jobs:
       # A rerun after a later package failed skips the versions already on npm.
       - name: Publish packages
         run: |
-          for pkg in chat-core chat-telegram chat-widget chat-embed chat-admin; do
+          for pkg in chat-core chat-telegram chat-widget chat-embed chat-admin chat-eval; do
             spec=$(node -p "const p = require('./packages/$pkg/package.json'); p.name + '@' + p.version")
             if npm view "$spec" version > /dev/null 2>&1; then
               echo "$spec is already published"
