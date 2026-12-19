@@ -48,7 +48,7 @@ To upgrade, install the new release next to the old one, switch the link and res
 
 ## Configuration
 
-One JSON file, given with `--config`. Relative file paths in it are read relative to the file. Required fields are marked; the service refuses to start and names the first problem when a field is missing or wrong.
+One JSON file, given with `--config`. Relative file paths in it are read relative to the file. Required fields are marked; the service refuses to start and names the first problem when a field is missing or wrong, or when a key is not one of the fields below (a misspelt key is reported, not ignored).
 
 | Field | Meaning |
 | --- | --- |
@@ -63,7 +63,7 @@ One JSON file, given with `--config`. Relative file paths in it are read relativ
 | `phone` | Phone-number recognition for one country: `countryCode` (digits, for example `"855"`), `trunkPrefix` (for example `"0"`, so `012 345 678` is read as `+85512345678`) and `digitSets` (strings of ten digits from zero to nine read as 0-9, for example Khmer `"០១២៣៤៥៦៧៨៩"`). Without it, only international numbers and plain 8-15 digit numbers are recognized. |
 | `locationCountsTowardDailyLimit` | Whether a message that shares a location counts toward the daily message limit (default `true`). |
 | `actions` | Action buttons: `[{ "name": "book", "label": { "en": "Book now" }, "message": { "en": "I want to book" } }]`, with a label and a message for every language. A tool result that names an action shows its button under the reply. |
-| `site.mcpUrl` or `site.openApiUrl`, `site.secret` | The site's MCP server (Streamable HTTP), or the URL of its OpenAPI document (fetched at start; operations are called on its first `servers` URL, or on the document's origin), and the shared secret sent as `Authorization: Bearer <secret>`. Without `site`, the AI has no site tools. |
+| `site.mcpUrl` or `site.openApiUrl`, `site.secret` | The site's MCP server (Streamable HTTP), or the URL of its OpenAPI document (fetched at start; operations are called on its first `servers` URL, or on the document's origin), and the shared secret sent as `Authorization: Bearer <secret>`. Both URLs must use https (http only for `localhost` and `127.0.0.1`). Without `site`, the AI has no site tools. |
 | `site.eventsUrl` | Where the service sends its events (see Events), signed with `site.secret`. |
 | `adminToken` | The token of the records API (see Records API); without it the API is off. |
 | `telegram.botToken`, `telegram.supportChatId`, `telegram.webhookSecret` | The Telegram bot, the support supergroup (forum topics) and the webhook secret. Without `telegram` there is no handoff: the chat window has no handoff button and contact details are never asked for. |

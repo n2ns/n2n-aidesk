@@ -90,7 +90,9 @@ export function createPhoneRules(options: PhoneRuleOptions): ContactOptions & { 
     }
     return normalizeGenericPhone(trimmed);
   };
-  const isPhoneStartToken = (token: string) => token.startsWith("+") || (trunk !== undefined && token.startsWith(trunk));
+  // a number starts with +, the trunk prefix, or the country code without + (also in parentheses, "(855) 12 345 678")
+  const isPhoneStartToken = (token: string) =>
+    token.startsWith("+") || (trunk !== undefined && token.startsWith(trunk)) || token.replace(/^\(/, "").startsWith(country);
   return { normalizePhone, foldLocalDigits, isPhoneStartToken };
 }
 

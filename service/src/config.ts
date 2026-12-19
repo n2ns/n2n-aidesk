@@ -91,29 +91,68 @@ function textMap(value: unknown, path: string, locales: string[]): Record<string
   return Object.fromEntries(locales.map((locale) => [locale, (value[locale] as string).trim()]));
 }
 
+// A key the configuration does not know (a misspelt one would otherwise be ignored silently).
+function knownKeys(obj: Json, keys: readonly string[], path: string) {
+  for (const key of Object.keys(obj)) {
+    if (!keys.includes(key)) throw new ConfigError(`unknown key ${path}${key}`);
+  }
+}
+
+// The site's URLs carry the shared secret: https only, except on the loopback interface.
+function siteUrl(value: string, path: string) {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new ConfigError(`${path} is not a URL`);
+  }
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  const loopback = host === "localhost" || host === "::1" || /^127\.\d+\.\d+\.\d+$/.test(host);
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) {
+    throw new ConfigError(`${path} must use https (http only for localhost)`);
+  }
+  return value;
+}
+
 // Reads and checks the configuration file; throws a ConfigError naming the first problem.
 export function loadConfig(path: string): ServiceConfig {
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (err) {
+    throw new ConfigError(`cannot read ${path}: ${(err as NodeJS.ErrnoException).code ?? "error"}`);
+  }
   let raw: unknown;
   try {
-    raw = JSON.parse(readFileSync(path, "utf8"));
+    raw = JSON.parse(text);
   } catch (err) {
-    throw new ConfigError(`cannot read ${path}: ${(err as Error).message}`);
+    // the parser's message may quote the text around the error, which may hold a key: only say where it is
+    const at = /\(line (\d+) column (\d+)\)/.exec((err as Error).message);
+    throw new ConfigError(`${path} is not valid JSON${at ? ` (line ${at[1]}, column ${at[2]})` : ""}`);
   }
   return parseConfig(raw, dirname(resolve(path)));
 }
 
 export function parseConfig(raw: unknown, baseDir: string): ServiceConfig {
   if (!isObject(raw)) throw new ConfigError("the file must hold a JSON object");
+  knownKeys(raw, [
+    "listen", "trustProxy", "databasePath", "origins", "model", "maxConcurrentModelRequests", "assistant", "languages", "phone",
+    "locationCountsTowardDailyLimit", "actions", "site", "adminToken", "telegram",
+  ], "");
   const file = (p: string) => resolve(baseDir, p);
 
   const listen = object(raw, "listen", "");
+  knownKeys(listen, ["host", "port"], "listen.");
   const model = object(raw, "model", "");
+  knownKeys(model, ["baseUrl", "apiKey", "model", "maxTokens"], "model.");
   const assistant = object(raw, "assistant", "");
+  knownKeys(assistant, ["instructions", "knowledge"], "assistant.");
 
   const languagesRaw = raw.languages;
   if (!Array.isArray(languagesRaw) || languagesRaw.length === 0) throw new ConfigError("languages must list at least one language");
   const languages = languagesRaw.map((entry, i) => {
     if (!isObject(entry)) throw new ConfigError(`languages[${i}] must be an object`);
+    knownKeys(entry, ["locale", "handoffPhrases"], `languages[${i}].`);
     return { locale: str(entry, "locale", `languages[${i}].`), handoffPhrases: strings(entry.handoffPhrases, `languages[${i}].handoffPhrases`) };
   });
   const locales = languages.map((l) => l.locale);
@@ -134,6 +173,7 @@ export function parseConfig(raw: unknown, baseDir: string): ServiceConfig {
   let phone: ServiceConfig["phone"];
   if (raw.phone !== undefined) {
     const p = object(raw, "phone", "");
+    knownKeys(p, ["countryCode", "trunkPrefix", "digitSets"], "phone.");
     const countryCode = str(p, "countryCode", "phone.");
     if (!/^[1-9]\d{0,3}$/.test(countryCode)) throw new ConfigError("phone.countryCode must be the calling code digits, for example 855");
     const trunkPrefix = str(p, "trunkPrefix", "phone.", true);
@@ -149,6 +189,7 @@ export function parseConfig(raw: unknown, baseDir: string): ServiceConfig {
   if (!Array.isArray(actionsRaw)) throw new ConfigError("actions must be a list");
   const actions = actionsRaw.map((entry, i) => {
     if (!isObject(entry)) throw new ConfigError(`actions[${i}] must be an object`);
+    knownKeys(entry, ["name", "label", "message"], `actions[${i}].`);
     return {
       name: str(entry, "name", `actions[${i}].`),
       label: textMap(entry.label, `actions[${i}].label`, locales),
@@ -160,8 +201,11 @@ export function parseConfig(raw: unknown, baseDir: string): ServiceConfig {
   let site: ServiceConfig["site"];
   if (raw.site !== undefined) {
     const s = object(raw, "site", "");
-    const mcpUrl = str(s, "mcpUrl", "site.", true);
-    const openApiUrl = str(s, "openApiUrl", "site.", true);
+    knownKeys(s, ["mcpUrl", "openApiUrl", "secret", "eventsUrl"], "site.");
+    const mcpUrlRaw = str(s, "mcpUrl", "site.", true);
+    const openApiUrlRaw = str(s, "openApiUrl", "site.", true);
+    const mcpUrl = mcpUrlRaw && siteUrl(mcpUrlRaw, "site.mcpUrl");
+    const openApiUrl = openApiUrlRaw && siteUrl(openApiUrlRaw, "site.openApiUrl");
     if (mcpUrl && openApiUrl) throw new ConfigError("site: give mcpUrl or openApiUrl, not both");
     const eventsUrl = str(s, "eventsUrl", "site.", true);
     site = {
@@ -173,6 +217,7 @@ export function parseConfig(raw: unknown, baseDir: string): ServiceConfig {
   let telegram: ServiceConfig["telegram"];
   if (raw.telegram !== undefined) {
     const t = object(raw, "telegram", "");
+    knownKeys(t, ["botToken", "supportChatId", "webhookSecret", "privateChats", "staffLanguage"], "telegram.");
     const staffLanguage = str(t, "staffLanguage", "telegram.", true) ?? "en";
     if (staffLanguage !== "en" && staffLanguage !== "zh") throw new ConfigError('telegram.staffLanguage must be "en" or "zh"');
     telegram = {

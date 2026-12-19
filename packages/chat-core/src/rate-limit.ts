@@ -60,14 +60,14 @@ function reserve(fallbackCounters: Map<string, CounterEntry>, counters: Counter[
       neededNewKeys++;
     }
   }
+  // When the map is full, expired keys go first, then the least recently used ones (the map keeps keys in the order they
+  // were last used), so a full map never shuts out new clients.
   if (neededNewKeys > 0 && fallbackCounters.size + neededNewKeys > MAX_KEYS) {
-    const soonestExpiry = pruneExpired(fallbackCounters, now);
-    if (fallbackCounters.size + neededNewKeys > MAX_KEYS) {
-      const ttl = Number.isFinite(soonestExpiry) ? soonestExpiry - now : MINUTE_MS;
-      return {
-        window: "minute",
-        retryAfter: Math.max(1, Math.ceil(ttl / 1000)),
-      };
+    pruneExpired(fallbackCounters, now);
+    const wanted = new Set(counters.map((c) => c.key));
+    for (const key of fallbackCounters.keys()) {
+      if (fallbackCounters.size + neededNewKeys <= MAX_KEYS) break;
+      if (!wanted.has(key)) fallbackCounters.delete(key);
     }
   }
   for (let i = 0; i < counters.length; i++) {
@@ -75,6 +75,9 @@ function reserve(fallbackCounters: Map<string, CounterEntry>, counters: Counter[
     const entry = fallbackCounters.get(key);
     if (entry && entry.expiresAt > now) {
       entry.count++;
+      // the key was used now: it moves to the end of the order
+      fallbackCounters.delete(key);
+      fallbackCounters.set(key, entry);
     } else {
       fallbackCounters.set(key, { count: 1, expiresAt: i === 0 ? now + expires : expires });
     }

@@ -76,6 +76,36 @@ test("the configuration is checked and its file paths are read relative to the f
   }
 });
 
+test("the configuration refuses plain-http site URLs, unknown keys, and never echoes the file's text on a JSON error", () => {
+  const dir = tempDir();
+  try {
+    const base = JSON.parse(JSON.stringify(loadConfig(writeConfig(dir))));
+    const site = (s: Record<string, unknown>) => parseConfig({ ...base, site: { secret: "site-secret", ...s } }, dir);
+    assert.throws(() => site({ openApiUrl: "http://api.example.com/openapi.json" }), /site.openApiUrl must use https/);
+    assert.throws(() => site({ mcpUrl: "http://www.example.com/mcp" }), /site.mcpUrl must use https/);
+    assert.ok(site({ mcpUrl: "http://127.0.0.1:8000/mcp" }).site?.mcpUrl, "loopback may use http");
+    assert.ok(site({ openApiUrl: "https://api.example.com/openapi.json" }).site?.openApiUrl);
+    // a mistyped key is reported by name instead of being ignored
+    assert.throws(() => site({ mcpURL: "https://www.example.com/mcp" }), /unknown key site.mcpURL/);
+    assert.throws(() => parseConfig({ ...base, adminTokn: "x" }, dir), /unknown key adminTokn/);
+    assert.throws(() => parseConfig({ ...base, model: { ...base.model, maxToken: 5 } }, dir), /unknown key model.maxToken/);
+    assert.throws(
+      () => parseConfig({ ...base, telegram: { botToken: "t", supportChatId: "-1", webhookSecret: "s", privateChat: true } }, dir),
+      /unknown key telegram.privateChat/,
+    );
+    // a broken file names where it breaks, never the text around it (which may hold a key)
+    const broken = join(dir, "broken.json");
+    writeFileSync(broken, '{\n  "model": { "apiKey": sk-very-secret-key }\n}');
+    assert.throws(() => loadConfig(broken), (err: Error) => {
+      assert.match(err.message, /not valid JSON/);
+      assert.doesNotMatch(err.message, /very-secret/);
+      return true;
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("the service answers chat messages from the allowed origin, serves widget.js, and has no handoff without Telegram", async () => {
   const dir = tempDir();
   const service = await createService(loadConfig(writeConfig(dir)), { llm: fakeLlm, toolProvider: null, logger: false });

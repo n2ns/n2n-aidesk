@@ -424,23 +424,16 @@ test("defect 2: rate-limit counters update existing keys at capacity without evi
     "updating an existing key at capacity must not evict or reset the oldest active key",
   );
 
-  // A brand-new key while all 10,000 keys are still active must be rejected rather than evicting an active key.
-  const rejectedNew = await admitChatRequest(
-    { ip: "198.51.100.250", session: "s-new", action: "message", countDaily: false },
-    limits,
-    opts,
-    tBase + 500,
+  // A brand-new key while all 10,000 keys are still active is admitted: the least recently used key (10.0.0.2, not
+  // used since the fill) makes room, so a full map never shuts everyone out.
+  assert.equal(
+    await admitChatRequest({ ip: "198.51.100.250", session: "s-new", action: "message", countDaily: false }, limits, opts, tBase + 500),
+    null,
+    "a new key is admitted when the counter map is full",
   );
-  assert.ok(rejectedNew !== null, "new key must be rejected when the counter map is full of active counters");
   assert.ok(
     (await admitChatRequest({ ip: "10.0.0.0", session: "s-0", action: "message", countDaily: false }, limits, opts, tBase + 600)) !== null,
-    "rejecting a new key at capacity must not evict active counters",
-  );
-
-  // Once the 10,000 keys expire, expired entries are pruned first and the new key is admitted.
-  assert.equal(
-    await admitChatRequest({ ip: "198.51.100.250", session: "s-new", action: "message", countDaily: false }, limits, opts, tBase + 61_000),
-    null,
+    "a recently used key is kept, so a client at its limit stays limited",
   );
 });
 
