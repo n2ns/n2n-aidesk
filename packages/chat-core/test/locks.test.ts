@@ -290,3 +290,29 @@ test("a job that runs past its timeout is aborted and its lock connection destro
   assert.equal(released.length, 1);
   assert.ok(released[0], "the connection is destroyed, which releases the job lock");
 });
+
+test("two instances migrating at once apply each file exactly once", { skip: !dbUrl }, async () => {
+  const schema = `mig_cc_${randomUUID().replace(/-/g, "")}`;
+  const dir = await mkdtemp(join(tmpdir(), "n2n-chat-mig-cc-"));
+  const admin = new pg.Client({ connectionString: dbUrl });
+  await admin.connect();
+  await admin.query(`CREATE SCHEMA ${schema}`);
+  const pools = [0, 1].map(() => new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` }));
+  try {
+    // without IF NOT EXISTS: a second application would fail, and the counter shows each run
+    await writeFile(join(dir, "0001_a.sql"), "CREATE TABLE runs (name text); INSERT INTO runs VALUES ('0001'); SELECT pg_sleep(0.2);");
+    await writeFile(join(dir, "0002_b.sql"), "CREATE TABLE b_tbl (id int); INSERT INTO runs VALUES ('0002');");
+    const sets = [{ package: "cc-pkg", dir: pathToFileURL(dir + "/") }];
+    const [first, second] = await Promise.all(pools.map((pool) => migrate(pool, sets, quiet)));
+    assert.deepEqual([...first, ...second].sort(), ["cc-pkg/0001_a.sql", "cc-pkg/0002_b.sql"]);
+    const { rows } = await pools[0].query<{ name: string }>("SELECT name FROM runs ORDER BY name");
+    assert.deepEqual(rows.map((r) => r.name), ["0001", "0002"]);
+    const { rows: recorded } = await pools[0].query<{ n: number }>("SELECT count(*)::int AS n FROM n2n_chat_migrations WHERE package = 'cc-pkg'");
+    assert.equal(recorded[0].n, 2);
+  } finally {
+    for (const pool of pools) await pool.end();
+    await admin.query(`DROP SCHEMA ${schema} CASCADE`);
+    await admin.end();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
