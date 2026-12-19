@@ -1,4 +1,6 @@
 -- Schema migration for @n2ns/chat-telegram. Apply after 0001_telegram.sql and @n2ns/chat-core's 0003_deliveries.sql.
+-- It drops nothing, so processes of the previous version keep working while the code is upgraded; 0003 drops the
+-- columns they used.
 
 -- Every webhook update is stored before it is processed; processing that fails is retried from here.
 CREATE TABLE chat_telegram_inbound (
@@ -24,9 +26,3 @@ JOIN chat_messages m ON m.id = u.message_id
 JOIN chat_sessions s ON s.id = m.session_id
 WHERE u.delivery_status = 'pending'
 ORDER BY u.message_id;
-
--- The table keeps only what makes a redelivered staff update a no-op.
-ALTER TABLE chat_telegram_agent_updates
-  DROP COLUMN delivery_status,
-  DROP COLUMN sent_parts,
-  DROP COLUMN failure_notified;

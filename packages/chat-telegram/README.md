@@ -17,7 +17,10 @@ The package ships compiled ESM (`.js` and `.d.ts` in `dist/`) and its SQL migrat
 `chat.migrate()` applies these files after the core's when a Telegram role is part of the chat. With your own migration tool, apply the `@n2ns/chat-core` migrations first (`0001` to `0004`), then this package's files in order:
 
 - [`migrations/0001_telegram.sql`](./migrations/0001_telegram.sql): `chat_telegram_customers`, `chat_telegram_agent_updates`, `chat_telegram_closes`, `chat_telegram_rejections` and `chat_telegram_customer_updates` (`status`, `kind`, `reply`, `sent_parts`, `user_message_id`).
-- [`migrations/0002_inbound_outbox.sql`](./migrations/0002_inbound_outbox.sql) (needs the core's `0003_deliveries.sql`): adds `chat_telegram_inbound` (every webhook update, stored before it is handled), moves staff replies still pending in `chat_telegram_agent_updates` into the core outbox `chat_deliveries` (keeping the parts already sent), and drops that table's delivery columns, so it only records which update became which staff reply.
+- [`migrations/0002_inbound_outbox.sql`](./migrations/0002_inbound_outbox.sql) (needs the core's `0003_deliveries.sql`): adds `chat_telegram_inbound` (every webhook update, stored before it is handled), and moves staff replies still pending in `chat_telegram_agent_updates` into the core outbox `chat_deliveries` (keeping the parts already sent). It drops nothing, so processes of the previous version keep working.
+- [`migrations/0003_drop_agent_delivery_columns.sql`](./migrations/0003_drop_agent_delivery_columns.sql): drops the delivery columns of `chat_telegram_agent_updates` (`delivery_status`, `sent_parts`, `failure_notified`), so it only records which update became which staff reply.
+
+Upgrading from a version before `0002`: upgrade the code of every process first, then apply `0003`; processes of the previous version still use the columns it drops. `chat.migrate()` applies every pending file, `0003` included, when the first upgraded process calls it: stop the processes of the previous version before that, or apply the files with your own tool and `0003` only once every process is upgraded.
 
 ## Deployment Requirements
 
@@ -96,7 +99,7 @@ A staff text in a support forum topic is stored with `chat.agentReply(thread, te
 ## Exports
 
 - `@n2ns/chat-telegram/bot`, `agent`, `customer`, `webhook`, `alert`
-- `@n2ns/chat-telegram/migrations/0001_telegram.sql`, `@n2ns/chat-telegram/migrations/0002_inbound_outbox.sql`
+- `@n2ns/chat-telegram/migrations/0001_telegram.sql`, `@n2ns/chat-telegram/migrations/0002_inbound_outbox.sql`, `@n2ns/chat-telegram/migrations/0003_drop_agent_delivery_columns.sql`
 
 ## Testing
 

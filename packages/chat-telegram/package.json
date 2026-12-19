@@ -46,7 +46,8 @@
       "import": "./dist/alert.js"
     },
     "./migrations/0001_telegram.sql": "./migrations/0001_telegram.sql",
-    "./migrations/0002_inbound_outbox.sql": "./migrations/0002_inbound_outbox.sql"
+    "./migrations/0002_inbound_outbox.sql": "./migrations/0002_inbound_outbox.sql",
+    "./migrations/0003_drop_agent_delivery_columns.sql": "./migrations/0003_drop_agent_delivery_columns.sql"
   },
   "scripts": {
     "build": "tsc",
