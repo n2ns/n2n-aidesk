@@ -21,8 +21,6 @@ n2n-chat provides online AI customer support for websites.
 | `@n2ns/chat-telegram` | [`packages/chat-telegram`](./packages/chat-telegram) | Telegram roles: the support supergroup's forum topics as the staff desk (`/agent`), private chats with the bot as a customer channel (`/customer`), one webhook for both (`/webhook`), operations alerts (`/alert`), the Bot API client (`/bot`), built-in `en`/`zh` texts, and `migrations/` (`0001_telegram.sql`, `0002_inbound_outbox.sql`, `0003_drop_agent_delivery_columns.sql`) | `@n2ns/chat-core` (`^0.1.0`); Peer: `fastify` (`^5.0.0`) |
 | `@n2ns/chat-widget` | [`packages/chat-widget`](./packages/chat-widget) | Framework-agnostic React chat widget (`ChatWidget`) with built-in `en`/`zh` texts and overridable CSS variables (`styles.css`) targeting the `@n2ns/chat-web` routes | Peer: `react` (`^19.0.0`), `react-dom` (`^19.0.0`) |
 | `@n2ns/chat-embed` | [`packages/chat-embed`](./packages/chat-embed) | One `<script>` file that mounts the widget in a Shadow DOM on any page, React bundled in | none at runtime |
-| `@n2ns/chat-admin` | [`packages/chat-admin`](./packages/chat-admin) | Conversation records: SQL reads (`/queries`), read-only Fastify routes guarded by the host (`/server`), React list, detail and transcript components (`/react`) | `@n2ns/chat-core` (`^0.1.0`); Peer: `fastify`, `react` (each only for its subpath) |
-| `@n2ns/chat-eval` | [`packages/chat-eval`](./packages/chat-eval) | Offline evaluation of a site's assistant: suite runner, checks, LLM judge, Markdown and JSON reports, CI exit code | `@n2ns/chat-core` (`^0.1.0`) |
 
 The repository is an npm workspaces monorepo (`packages/*`) with one root `package-lock.json`. Each package keeps its own `package.json`, `tsconfig.json`, `build` and `test` scripts. The packages built on `@n2ns/chat-core` depend on it by version range; inside the repository that range resolves to the local workspace.
 
@@ -221,7 +219,6 @@ See the runnable Laravel integration example in [`examples/laravel`](./examples/
 - `@n2ns/chat-telegram` builds on `@n2ns/chat-core` with one role per Telegram use: the support group as the staff desk (`telegramAgent`, an `AgentChannel`), private chats with the bot as a customer channel (`telegramCustomer`), one `POST /telegram/webhook` for both (`telegramWebhook`), operations alerts (`telegramAlert`) and the Bot API client (`createTelegramBot`).
 - `@n2ns/chat-web` is a customer channel (`webChannel()`, passed as `createChat({ customers })`); its routes call `chat.customerMessage` and `chat.requestHandoff`.
 - `@n2ns/chat-widget` (and `@n2ns/chat-embed`, which bundles it) connects from the browser to the HTTP and SSE endpoints of `@n2ns/chat-web` (`POST /chat`, `POST /chat/handoff`, `GET /chat/:sessionId/messages`, `GET /chat/:sessionId/events`).
-- `@n2ns/chat-admin` reads the stored conversations for the host's admin pages; `@n2ns/chat-eval` runs a site's assistant against test suites offline.
 
 ## Integration Overview
 
@@ -252,8 +249,6 @@ See each package README for full API and configuration details, and [`docs/archi
 - [`packages/chat-telegram/README.md`](./packages/chat-telegram/README.md)
 - [`packages/chat-widget/README.md`](./packages/chat-widget/README.md)
 - [`packages/chat-embed/README.md`](./packages/chat-embed/README.md)
-- [`packages/chat-admin/README.md`](./packages/chat-admin/README.md)
-- [`packages/chat-eval/README.md`](./packages/chat-eval/README.md)
 
 ## Build and Test
 
@@ -261,22 +256,19 @@ Requires Node.js 24 or later. Run everything from the repository root:
 
 ```bash
 npm ci
-npm run build      # all 8 packages in dependency order
-npm run typecheck  # all 8 packages (including tests) and examples
+npm run build      # all 6 packages in dependency order
+npm run typecheck  # all 6 packages (including tests) and examples
 npm test           # unit tests of every package; database tests are skipped
 
-# Full integration tests against 3 empty PostgreSQL databases
+# Full integration tests against 2 empty PostgreSQL databases
 # (chat-core and chat-web share CHAT_CORE_TEST_DATABASE_URL sequentially)
 createdb n2n_chat_core_test
 createdb n2n_chat_telegram_test
-createdb n2n_chat_admin_test
 CHAT_CORE_TEST_DATABASE_URL="postgres:///n2n_chat_core_test?host=/var/run/postgresql" \
 CHAT_TELEGRAM_TEST_DATABASE_URL="postgres:///n2n_chat_telegram_test?host=/var/run/postgresql" \
-CHAT_ADMIN_TEST_DATABASE_URL="postgres:///n2n_chat_admin_test?host=/var/run/postgresql" \
 npm test
 dropdb n2n_chat_core_test
 dropdb n2n_chat_telegram_test
-dropdb n2n_chat_admin_test
 ```
 
 A single package runs with `-w`, for example `npm test -w packages/chat-core`. Verify a package's tarball contents with `npm pack --dry-run -w packages/<name>`.
@@ -285,7 +277,7 @@ The CI workflow (`.github/workflows/ci.yml`) runs the same build, typecheck, and
 
 ## Releasing
 
-All packages share one version. Pushing a tag `v<version>` runs `.github/workflows/publish.yml`: it checks that the tag matches every package's version (and that the packages built on `@n2ns/chat-core` depend on `^<version>` of it, `@n2ns/chat-embed` on that of `@n2ns/chat-widget`, and `@n2ns/chat-telegram` on that of `@n2ns/chat-web`), builds and tests with the integration suites, then publishes `@n2ns/chat-core`, `@n2ns/chat-web`, `@n2ns/chat-telegram`, `@n2ns/chat-widget`, `@n2ns/chat-embed`, `@n2ns/chat-admin` and `@n2ns/chat-eval` in that order through npm Trusted Publishing. A rerun skips package versions that are already on npm.
+All packages share one version. Pushing a tag `v<version>` runs `.github/workflows/publish.yml`: it checks that the tag matches every package's version (and that the packages built on `@n2ns/chat-core` depend on `^<version>` of it, `@n2ns/chat-embed` on that of `@n2ns/chat-widget`, and `@n2ns/chat-telegram` on that of `@n2ns/chat-web`), builds and tests with the integration suites, then publishes `@n2ns/chat-core`, `@n2ns/chat-tools`, `@n2ns/chat-web`, `@n2ns/chat-telegram`, `@n2ns/chat-widget` and `@n2ns/chat-embed` in that order through npm Trusted Publishing. A rerun skips package versions that are already on npm.
 
 ## License
 
