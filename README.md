@@ -117,6 +117,8 @@ const chat = createChat({
 
 If a client still calls `POST /chat/handoff` when no `agent` is configured, the server replies with `409` (`code: "chat_handoff_unavailable"`), and `ChatWidget` shows `strings.humanUnavailable` and hides the handoff button for that session.
 
+For a complete runnable local demo using a fake `LlmClient` (no API keys required), `@n2ns/chat-web`, and `@n2ns/chat-embed`, see [`examples/`](./examples).
+
 ## Package Relationships
 
 - `@n2ns/chat-core` provides `createChat()`, which returns one `Chat` holding its storage (`chat.store`), per-session queue, live events and background jobs (there is no global runtime), plus the database contract (`ChatDb`), Redis contract (`ChatRedis`), LLM contract (`LlmClient`), and plugin and channel interfaces (`TurnPlugin`, `HandoffPlugin`, `AgentChannel`).

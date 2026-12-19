@@ -1,6 +1,7 @@
 {
   "name": "@n2ns/chat-embed",
   "version": "0.1.0",
+  "description": "Self-contained Shadow DOM embed script and ESM mount entry for n2n-chat with React bundled in.",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -31,7 +32,7 @@
     "./iife": "./dist/chat-embed.js"
   },
   "scripts": {
-    "build": "rm -rf dist && node build.mjs && tsc -p tsconfig.types.json --emitDeclarationOnly",
+    "build": "rm -rf dist && node build.mjs && tsc -p tsconfig.types.json --emitDeclarationOnly && rm -f dist/state.d.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --test \"test/*.test.mjs\""
   },
@@ -44,6 +45,6 @@
     "esbuild": "^0.25.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "typescript": "^6.0.3"
+    "typescript": "^7.0.2"
   }
 }

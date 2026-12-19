@@ -1,4 +1,5 @@
-import { getGlobalState, mount } from "./mount.js";
+import { mount } from "./mount.js";
+import { getGlobalState } from "./state.js";
 import type { ChatEmbedOptions, N2nChatGlobal } from "./types.js";
 
 function parseBoolAttr(value: string | null, defaultValue: boolean): boolean {

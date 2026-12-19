@@ -1,6 +1,7 @@
 import { ChatWidget, type ChatWidgetProps } from "@n2ns/chat-widget";
 import { createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { getGlobalState } from "./state.js";
 import type { ChatEmbedOptions, MountedChat } from "./types.js";
 
 declare const __CHAT_WIDGET_STYLES__: string;
@@ -11,24 +12,6 @@ const BASE_SHADOW_CSS =
 
 const SAFE_CSS_VAR_NAME = /^--[A-Za-z0-9_-]+$/;
 const UNSAFE_CSS_VALUE = /[{};]|\/\*|\*\/|[\r\n]/;
-
-export type EmbedGlobalState = {
-  activeStorageKeys: Set<string>;
-  autoMounted: boolean;
-  auto?: MountedChat;
-};
-
-const STATE_KEY = Symbol.for("@n2ns/chat-embed/state");
-
-export function getGlobalState(): EmbedGlobalState {
-  const target = globalThis as Record<PropertyKey, unknown>;
-  let state = target[STATE_KEY] as EmbedGlobalState | undefined;
-  if (!state) {
-    state = { activeStorageKeys: new Set<string>(), autoMounted: false, auto: undefined };
-    target[STATE_KEY] = state;
-  }
-  return state;
-}
 
 function buildThemeCss(theme?: Record<string, string>): string {
   if (!theme) return "";

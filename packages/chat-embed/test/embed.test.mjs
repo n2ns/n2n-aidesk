@@ -148,6 +148,7 @@ test("rejects CSS injection in theme keys/values and ships self-contained declar
   }
   assert.ok(esmDts.includes("export { mount }"), "ESM declaration entry must re-export mount");
   assert.ok(mountDts.includes("export declare function mount("), "mount declaration must declare mount()");
+  assert.ok(!mountDts.includes("getGlobalState") && !mountDts.includes("EmbedGlobalState"), "internal state helpers must not appear in mount.d.ts");
   assert.ok(typesDts.includes("interface Window") && typesDts.includes("N2nChat?: N2nChatGlobal"));
 });
 
