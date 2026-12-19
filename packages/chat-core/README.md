@@ -146,7 +146,7 @@ Run from the root of the [n2n-chat repository](https://github.com/n2ns/n2n-chat)
 
 ```bash
 npm run build -w packages/chat-core
-npm run typecheck -w packages/chat-core
+npm run typecheck -w packages/chat-core   # the sources, examples and tests (after the build)
 npm test -w packages/chat-core
 
 # Full standalone integration test against an empty database

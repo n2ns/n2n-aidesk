@@ -72,7 +72,7 @@
   },
   "scripts": {
     "build": "tsc",
-    "typecheck": "tsc --noEmit && tsc -p tsconfig.examples.json --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.examples.json --noEmit && tsc -p tsconfig.test.json",
     "test": "node --test --test-force-exit \"test/*.test.ts\""
   },
   "peerDependencies": {

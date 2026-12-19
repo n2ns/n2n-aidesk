@@ -59,6 +59,7 @@ await app.register(chat.fastify);
 Run from the root of the [n2n-chat repository](https://github.com/n2ns/n2n-chat) after `npm ci` and `npm run build`. Database tests run when `CHAT_CORE_TEST_DATABASE_URL` points to an empty PostgreSQL database:
 
 ```bash
+npm run typecheck -w packages/chat-web   # the sources and the tests
 npm test -w packages/chat-web
 
 createdb chat_web_test

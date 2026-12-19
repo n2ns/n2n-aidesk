@@ -14,12 +14,13 @@ import { createChat } from "@n2ns/chat-core";
 import { deliverNow, fixture, useFixture } from "./runtime-fixture.ts";
 import { agentMessagesAfter, listRecentMessages, addAssistantMessageIfAi, addMessage, ensureSession, getSession, listMessages, listPublicMessages, setCustomerContact, setMode, setThread } from "./runtime-fixture.ts";
 import { runAiTurn } from "./runtime-fixture.ts";
+import type { LiveEvent } from "@n2ns/chat-core/events";
 import type {
   ChatDb,
   ChatMessage,
   ChatRedis,
   CoreChatSettings,
-  HandoffChannel,
+  AgentChannel,
   HandoffPlugin,
   LlmClient,
   ModelRequest,
@@ -82,7 +83,7 @@ function createMinimalHandoff(): HandoffPlugin {
   };
 }
 
-function createMemoryChannel(): { channel: HandoffChannel; posts: Array<{ thread: string; text: string }> } {
+function createMemoryChannel(): { channel: AgentChannel; posts: Array<{ thread: string; text: string }> } {
   let next = 1;
   const posts: Array<{ thread: string; text: string }> = [];
   return {
@@ -180,7 +181,7 @@ test("runAiTurn closes the upstream LLM generator if addMessage fails after the 
     },
   };
 
-  const failingDb: ChatDb = {
+  const failingDb: Pick<ChatDb, "query"> = {
     async query(sql: string) {
       if (sql.includes("INSERT INTO chat_messages")) {
         throw new Error("db insert failed");
@@ -337,7 +338,7 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
   let failChannelPost = false;
   let rejectChannelPost = false;
 
-  const guardedChannel: HandoffChannel = {
+  const guardedChannel: AgentChannel = {
     ...channel,
     async post(thread, text) {
       if (failChannelPost) throw new Error("channel down");
@@ -410,7 +411,7 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
   });
   useFixture({
     db: {
-      async query(text, values) {
+      async query(text: string, values?: unknown[]) {
         if (beforeQueryHook) await beforeQueryHook(text, values);
         return pool.query(text, values);
       },
@@ -504,7 +505,7 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
     }
     await setThread(takeoverId, "thr-takeover");
     const agentSaved = await recordAgentReply(takeoverId, "Human agent here.");
-    assert.ok(agentSaved && agentSaved.reopened === true);
+    assert.ok(agentSaved && "reopened" in agentSaved && agentSaved.reopened === true);
     resumeModel.resolve();
     const takeoverRes = await takeoverReq;
     assert.equal(takeoverRes.statusCode, 200);
@@ -723,8 +724,8 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
       })();
     const monoBlocker = new pg.Client({ connectionString: dbUrl, options: `-c search_path=${schema}` });
     await monoBlocker.connect();
-    let agentReplyPromise: Promise<{ id: number; reopened: boolean } | null>;
-    let monoChatPromise: ReturnType<typeof app.inject>;
+    let agentReplyPromise: ReturnType<typeof recordAgentReply>;
+    let monoChatPromise: Promise<{ statusCode: number }>;
     try {
       const { rows: [{ pid: monoPid }] } = await monoBlocker.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
       await monoBlocker.query("BEGIN");
@@ -773,7 +774,7 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
       await monoBlocker.end().catch(() => {});
     }
     const monoAgentSaved = await agentReplyPromise!;
-    assert.ok(monoAgentSaved && monoAgentSaved.reopened === true);
+    assert.ok(monoAgentSaved && "reopened" in monoAgentSaved && monoAgentSaved.reopened === true);
     // Wait until addMessage has committed and runAiTurn is paused mid-generation.
     await monoMidTurn.promise;
     const monoBeforeClose = await listMessages(monoId);
@@ -1238,7 +1239,7 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
 
     // 6. Custom HandoffChannel helpers: uppercase UUIDs still publish SSE events to lowercase subscribers.
     await setThread(histId, "thr-hist");
-    const sseEvents: ChatEvent[] = [];
+    const sseEvents: LiveEvent[] = [];
     const unsub = subscribe(histId, (e) => sseEvents.push(e));
     let staffMessageId = 0;
     try {

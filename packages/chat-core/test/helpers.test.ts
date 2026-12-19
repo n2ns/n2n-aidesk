@@ -14,7 +14,7 @@ import {
   TRANSFER_TO_HUMAN_TOOL,
   translateReply,
 } from "../dist/helpers/index.js";
-import type { ChatDb, ChatRedis, HandoffChannel, LlmClient, StreamEvent, TurnInput } from "../dist/types.js";
+import type { AgentChannel, ChatDb, ChatRedis, LlmClient, StreamEvent, TurnInput } from "../dist/types.js";
 import { runAiTurn, useFixture } from "./runtime-fixture.ts";
 
 test("TRANSFER_TO_HUMAN_TOOL defines a parameterless function tool", () => {
@@ -280,7 +280,7 @@ test("createDefaultHandoffPlugin provides en and zh presets with granular overri
   assert.match(en.staff.presence.left, /left the page/i);
   assert.equal(en.staff.historyLine("user", "Hi"), "Customer: Hi");
   assert.equal(en.staff.deliveryFailed, "The message was saved, but it could not be delivered to the customer.");
-  assert.equal(await en.handoffLabel([], undefined, "Billing"), "Billing");
+  assert.equal(await en.handoffLabel([], undefined, "Billing", { sessionId: "s1", store: {} as any }), "Billing");
 
   const zh = createDefaultHandoffPlugin({
     locale: "zh",
@@ -312,7 +312,7 @@ test("createBasicTurnPlugin runs a full turn with only a system prompt and suppo
   // Run an end-to-end turn through runAiTurn with minimal in-memory DB & fake LLM.
   let nextMsgId = 10;
   const savedMessages: { id: number; role: string; content: string; status: string | null }[] = [];
-  const db: ChatDb = {
+  const db: Pick<ChatDb, "query"> = {
     async query(sql, values = []) {
       if (sql.includes("FROM chat_messages WHERE session_id = $1 ORDER BY id DESC LIMIT 1")) {
         return { rows: [], rowCount: 0 };
@@ -361,7 +361,7 @@ test("createBasicTurnPlugin runs a full turn with only a system prompt and suppo
     },
   };
 
-  const channel: HandoffChannel = {
+  const channel: AgentChannel = {
     maxTitleLength: 128,
     openThread: async () => "thread-1",
     renameThread: async () => {},

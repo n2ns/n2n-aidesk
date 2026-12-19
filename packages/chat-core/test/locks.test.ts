@@ -222,7 +222,7 @@ test("createChatDb: queries and transactions of host code inside held session lo
   const pool = new pg.Pool({ connectionString: dbUrl, max: 2 });
   const db = createChatDb(pool);
   try {
-    const work = async (sessionId: string, holding: Promise<void>, ready: () => void) =>
+    const work = async (sessionId: string, holding: Promise<unknown>, ready: () => void) =>
       withSessionLock(db, sessionId, 3_000, quiet, async () => {
         ready();
         await holding; // both locks are held at once: the pool has no free connection

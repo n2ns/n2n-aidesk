@@ -10,7 +10,8 @@ import { admitChatRequest } from "./runtime-fixture.ts";
 import { nextDayBoundary, type ChatRateOptions, type ChatRateRejection } from "@n2ns/chat-core/rate-limit";
 import { runAiTurn } from "./runtime-fixture.ts";
 import { useFixture } from "./runtime-fixture.ts";
-import type { ChatRedis, ChatRuntime, HandoffPlugin, RateLimitOptions, RateLimitRejection, TurnPlugin } from "@n2ns/chat-core/types";
+import type { ChatRuntime } from "./runtime-fixture.ts";
+import type { ChatRedis, HandoffPlugin, RateLimitOptions, RateLimitRejection, TurnPlugin } from "@n2ns/chat-core/types";
 
 // Compile-time check that rate-limit.ts aliases RateLimitRejection and RateLimitOptions from types.ts.
 const _checkRejection: ChatRateRejection = { window: "minute", retryAfter: 1 } satisfies RateLimitRejection;
@@ -308,6 +309,9 @@ test("admitChatRequest enforces minute and daily limits in-process while Redis f
   assert.ok(warnings.length >= 1);
 });
 
+// whether recordAgentReply reopened the session
+const reopenedOf = (saved: Awaited<ReturnType<typeof recordAgentReply>>) => Boolean(saved && "reopened" in saved && saved.reopened);
+
 // lets queued async work (queries, locks, notices) run; setImmediate is not faked by the mock timers
 async function flushAsync() {
   for (let i = 0; i < 30; i++) await new Promise((resolve) => setImmediate(resolve));
@@ -358,7 +362,7 @@ test("offline notice retry persists away_notice only after post succeeds in Post
         maxTitleLength: 80,
         openThread: async () => "pg-thread-1",
         renameThread: async () => {},
-        post: async (thread, text) => {
+        post: async (thread: string, text: string) => {
           if (failPost) {
             throw new Error("Simulated channel error");
           }
@@ -864,7 +868,7 @@ test("case A: stale pendingWrite='left' after closeHumanMode + recordAgentReply 
       failAwayWrite = false;
       assert.equal(await closeHumanMode(sessionId), true);
       const reopened = await recordAgentReply(sessionId, "Wait, one more detail");
-      assert.equal(reopened?.reopened, true);
+      assert.equal(reopened && "reopened" in reopened && reopened.reopened, true);
 
       // Next sweep must drop the stale pendingWrite from Episode 1 instead of setting away_notice='left' on Episode 2.
       await returnIdle();
@@ -1006,7 +1010,7 @@ test("re-review 1a: new episode left after closeHumanMode + reopen does not inhe
       // Close Episode 1 and reopen Episode 2 via recordAgentReply while away_notice writes still fail.
       assert.equal(await closeHumanMode(sessionId), true);
       const reopened = await recordAgentReply(sessionId, "Reopening");
-      assert.equal(reopened?.reopened, true);
+      assert.equal(reopened && "reopened" in reopened && reopened.reopened, true);
 
       // Episode 2: nobody connects for 60s while away_notice writes still fail.
       const e2 = nextAwayErr();
@@ -1207,8 +1211,8 @@ test("epoch eviction of 10000 other sessions does not drop a pending left post o
     t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
     try {
       // Reopen both sessions via recordAgentReply so both bump sessionEpoch (> 0) and start 60s watch timers.
-      assert.equal((await recordAgentReply(sPost, "Reopening post session"))?.reopened, true);
-      assert.equal((await recordAgentReply(sWrite, "Reopening write session"))?.reopened, true);
+      assert.equal(reopenedOf(await recordAgentReply(sPost, "Reopening post session")), true);
+      assert.equal(reopenedOf(await recordAgentReply(sWrite, "Reopening write session")), true);
       const postEpochBefore = sessionEpoch(sPost);
       const writeEpochBefore = sessionEpoch(sWrite);
       assert.ok(postEpochBefore > 0);
@@ -1390,12 +1394,10 @@ test("direct runAiTurn pins its session epoch across 10001 unrelated bumps and r
       locale: "en",
       mode: "ai",
       handoff_thread: null,
-      pending_action: null,
       shared_location: null,
+      draft_version: null,
       customer_contact: null,
       pending_handoff: null,
-      human_since: null,
-      away_notice: null,
     },
     siteLocale: "en",
     language: "en",
@@ -1404,7 +1406,7 @@ test("direct runAiTurn pins its session epoch across 10001 unrelated bumps and r
     stored: "Hi",
     settings: { ipDaily: 20, sessionDaily: 20, messageMinute: 10, handoffMinute: 5, idleMinutes: 30 },
     signal: new AbortController().signal,
-    log: { error() {} },
+    log: { error() {}, warn() {} },
   });
 
   assert.deepEqual(result, { kind: "reply", text: "Hello back!" });
