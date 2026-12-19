@@ -8,6 +8,7 @@ use Illuminate\Contracts\JsonSchema\JsonSchema;
 use Illuminate\JsonSchema\Types\Type;
 use Laravel\Mcp\Request;
 use Laravel\Mcp\Response;
+use Laravel\Mcp\ResponseFactory;
 use Laravel\Mcp\Server\Attributes\Description;
 use Laravel\Mcp\Server\Attributes\Name;
 use Laravel\Mcp\Server\Tool;
@@ -28,11 +29,16 @@ class GetOrderStatusTool extends Tool
         'ORD-1002' => ['status' => 'processing', 'carrier' => 'pending', 'eta' => '2026-12-25'],
     ];
 
-    public function handle(Request $request): Response
+    public function handle(Request $request): Response|ResponseFactory
     {
         $validated = $request->validate([
             'order_id' => ['required', 'string', 'max:64'],
         ]);
+
+        // Read conversation context forwarded by n2n-chat in tools/call params._meta.
+        $meta = $request->meta() ?? [];
+        $sessionId = is_string($meta['n2n-chat/session'] ?? null) ? $meta['n2n-chat/session'] : null;
+        $locale = is_string($meta['n2n-chat/locale'] ?? null) ? $meta['n2n-chat/locale'] : 'en';
 
         $orderId = strtoupper(trim($validated['order_id']));
         $order = self::SAMPLE_ORDERS[$orderId] ?? null;
@@ -41,12 +47,19 @@ class GetOrderStatusTool extends Tool
             return Response::text("Order {$orderId} was not found.");
         }
 
-        return Response::text(json_encode([
+        $payload = json_encode([
             'order_id' => $orderId,
             'status' => $order['status'],
             'carrier' => $order['carrier'],
             'estimated_delivery' => $order['eta'],
-        ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE));
+            'locale' => $locale,
+            'session_id' => $sessionId,
+        ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
+
+        // Return an action hint in result._meta so n2n-chat displays the configured action button under the reply.
+        return Response::make(Response::text($payload))->withMeta([
+            'n2n-chat/action' => 'confirm-delivery',
+        ]);
     }
 
     /**

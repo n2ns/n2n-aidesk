@@ -7,6 +7,8 @@ import {
   DEFAULT_MAX_REDIRECTS,
   DEFAULT_MAX_RESPONSE_BYTES,
   DEFAULT_TIMEOUT_MS,
+  parseToolHints,
+  type ToolLogger,
   truncateError,
   truncateErrorMessage,
   validateOriginUrl,
@@ -55,6 +57,7 @@ export type McpToolProviderOptions = {
   maxRedirects?: number;
   clientInfo?: { name: string; version: string };
   fetch?: typeof fetch;
+  logger?: ToolLogger;
 };
 
 export type McpToolProvider = ToolProvider & {
@@ -112,6 +115,7 @@ export function createMcpToolProvider(options: McpToolProviderOptions): McpToolP
   );
   const maxRedirects = validatePositiveInt(options.maxRedirects, DEFAULT_MAX_REDIRECTS, "maxRedirects");
   const clientInfo = options.clientInfo ?? { name: "n2n-chat", version: "0.1.0" };
+  const logger: ToolLogger = options.logger ?? console;
 
   const safeFetch = createSafeFetch({
     allowedOrigin: endpoint.origin,
@@ -275,7 +279,7 @@ export function createMcpToolProvider(options: McpToolProviderOptions): McpToolP
   return {
     list: listTools,
 
-    async call(name: string, args: unknown, _context: ToolCallContext, signal: AbortSignal): Promise<ToolResult> {
+    async call(name: string, args: unknown, context: ToolCallContext, signal: AbortSignal): Promise<ToolResult> {
       if (knownTools === null) {
         await listTools(signal);
       }
@@ -289,9 +293,16 @@ export function createMcpToolProvider(options: McpToolProviderOptions): McpToolP
       const normalizedArgs = (args ?? {}) as Record<string, unknown>;
       validateToolArgs(spec.parameters, normalizedArgs, name);
 
+      const meta: Record<string, unknown> = {
+        "n2n-chat/session": context.sessionId,
+        "n2n-chat/channel": context.channel,
+        "n2n-chat/locale": context.locale,
+        ...(context.place ? { "n2n-chat/place": context.place } : {}),
+      };
+
       const result = await withClient(signal, (client) =>
         client.callTool(
-          { name, arguments: normalizedArgs },
+          { name, arguments: normalizedArgs, _meta: meta },
           undefined,
           { signal, timeout: timeoutMs },
         ),
@@ -300,7 +311,19 @@ export function createMcpToolProvider(options: McpToolProviderOptions): McpToolP
       if (isError) {
         throw new Error(truncateErrorMessage(text || `MCP tool "${name}" returned an error`));
       }
-      return { text };
+      const rawMeta = isPlainObject(result) && isPlainObject(result._meta) ? result._meta : undefined;
+      const hints = rawMeta
+        ? parseToolHints(
+            {
+              action: rawMeta["n2n-chat/action"],
+              staffNote: rawMeta["n2n-chat/staffNote"],
+              handoffLabel: rawMeta["n2n-chat/handoffLabel"],
+              handoff: rawMeta["n2n-chat/handoff"],
+            },
+            { allowStringBoolean: false, source: `MCP tool "${name}"`, logger },
+          )
+        : {};
+      return { text, ...hints };
     },
 
     async close(): Promise<void> {

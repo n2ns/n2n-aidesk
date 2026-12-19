@@ -5,6 +5,9 @@ import {
   DEFAULT_MAX_REDIRECTS,
   DEFAULT_MAX_RESPONSE_BYTES,
   DEFAULT_TIMEOUT_MS,
+  parseToolHints,
+  sanitizeHeaderContextValue,
+  type ToolLogger,
   truncateErrorMessage,
   validateOriginUrl,
   validatePositiveInt,
@@ -15,7 +18,16 @@ import {
 const HTTP_METHODS = ["get", "post", "put", "patch", "delete"] as const;
 type HttpMethod = (typeof HTTP_METHODS)[number];
 
-const FORBIDDEN_HEADER_PARAMS = new Set(["authorization", "host", "cookie", "proxy-authorization"]);
+const FORBIDDEN_HEADER_PARAMS = new Set([
+  "authorization",
+  "host",
+  "cookie",
+  "proxy-authorization",
+  "x-n2n-session",
+  "x-n2n-channel",
+  "x-n2n-locale",
+  "x-n2n-place",
+]);
 
 export type OpenApiToolProviderOptions = {
   document: Record<string, unknown> | string;
@@ -25,6 +37,7 @@ export type OpenApiToolProviderOptions = {
   maxResponseBytes?: number;
   maxRedirects?: number;
   fetch?: typeof fetch;
+  logger?: ToolLogger;
 };
 
 type CompiledParam = {
@@ -301,6 +314,7 @@ export function createOpenApiToolProvider(options: OpenApiToolProviderOptions): 
     "maxResponseBytes",
   );
   const maxRedirects = validatePositiveInt(options.maxRedirects, DEFAULT_MAX_REDIRECTS, "maxRedirects");
+  const logger: ToolLogger = options.logger ?? console;
 
   const doc = parseDocument(options.document);
   const operations = compileDocument(doc);
@@ -325,7 +339,7 @@ export function createOpenApiToolProvider(options: OpenApiToolProviderOptions): 
       }));
     },
 
-    async call(name: string, rawArgs: unknown, _context: ToolCallContext, signal: AbortSignal): Promise<ToolResult> {
+    async call(name: string, rawArgs: unknown, context: ToolCallContext, signal: AbortSignal): Promise<ToolResult> {
       const op = operations.get(name);
       if (!op) {
         throw new Error(`Unknown OpenAPI tool "${name}"`);
@@ -379,6 +393,16 @@ export function createOpenApiToolProvider(options: OpenApiToolProviderOptions): 
         }
       }
 
+      const sessionHeader = sanitizeHeaderContextValue(context.sessionId);
+      const channelHeader = sanitizeHeaderContextValue(context.channel);
+      const localeHeader = sanitizeHeaderContextValue(context.locale);
+      if (sessionHeader) headers.set("X-N2n-Session", sessionHeader);
+      if (channelHeader) headers.set("X-N2n-Channel", channelHeader);
+      if (localeHeader) headers.set("X-N2n-Locale", localeHeader);
+      if (context.place) {
+        headers.set("X-N2n-Place", JSON.stringify(context.place));
+      }
+
       const response = await safeFetch(url, {
         method: op.method,
         headers,
@@ -392,7 +416,17 @@ export function createOpenApiToolProvider(options: OpenApiToolProviderOptions): 
         const detail = text.trim();
         throw new Error(truncateErrorMessage(detail ? `${prefix}: ${detail}` : prefix));
       }
-      return { text };
+
+      const hints = parseToolHints(
+        {
+          action: response.headers.get("x-n2n-action") ?? undefined,
+          staffNote: response.headers.get("x-n2n-staff-note") ?? undefined,
+          handoffLabel: response.headers.get("x-n2n-handoff-label") ?? undefined,
+          handoff: response.headers.get("x-n2n-handoff") ?? undefined,
+        },
+        { allowStringBoolean: true, source: `OpenAPI tool "${name}"`, logger },
+      );
+      return { text, ...hints };
     },
   };
 }

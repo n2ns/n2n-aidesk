@@ -1,10 +1,94 @@
 import AjvModule, { type ValidateFunction } from "ajv";
 import Ajv2020Module from "ajv/dist/2020.js";
+import type { ToolResult } from "@n2ns/chat-core/types";
+
+export type ToolLogger = { warn(message: string): void };
 
 export const DEFAULT_TIMEOUT_MS = 15_000;
 export const DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024; // 1 MiB
 export const DEFAULT_MAX_REDIRECTS = 5;
 export const MAX_ERROR_CHARS = 300;
+export const MAX_ACTION_CHARS = 64;
+export const MAX_STAFF_NOTE_CHARS = 2000;
+export const MAX_HANDOFF_LABEL_CHARS = 128;
+
+const ACTION_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+const SINGLE_LINE_CTRL_RE = /[\x00-\x1f\x7f]/;
+const MULTILINE_CTRL_RE = /[\x00-\x08\x0b-\x1f\x7f]/;
+
+export function sanitizeHeaderContextValue(value: string): string {
+  return value.replace(/[\r\n\0]/g, "").trim();
+}
+
+export type RawToolHints = {
+  action?: unknown;
+  staffNote?: unknown;
+  handoffLabel?: unknown;
+  handoff?: unknown;
+};
+
+// Validates optional service hints returned by a tool (from MCP _meta or OpenAPI headers).
+// Invalid values are dropped and logged instead of failing the tool call or poisoning downstream state.
+export function parseToolHints(
+  raw: RawToolHints,
+  options: { allowStringBoolean: boolean; source: string; logger: ToolLogger },
+): Omit<ToolResult, "text"> {
+  const { allowStringBoolean, source, logger } = options;
+  const hints: Omit<ToolResult, "text"> = {};
+
+  if (raw.action !== undefined && raw.action !== null) {
+    if (typeof raw.action === "string") {
+      const trimmed = raw.action.trim();
+      if (trimmed.length > 0 && trimmed.length <= MAX_ACTION_CHARS && ACTION_NAME_RE.test(trimmed)) {
+        hints.action = trimmed;
+      } else {
+        logger.warn(`${source}: dropped invalid action hint`);
+      }
+    } else {
+      logger.warn(`${source}: dropped non-string action hint`);
+    }
+  }
+
+  if (raw.staffNote !== undefined && raw.staffNote !== null) {
+    if (typeof raw.staffNote === "string") {
+      const trimmed = raw.staffNote.trim();
+      if (trimmed.length > 0 && trimmed.length <= MAX_STAFF_NOTE_CHARS && !MULTILINE_CTRL_RE.test(trimmed)) {
+        hints.staffNote = trimmed;
+      } else {
+        logger.warn(`${source}: dropped invalid staffNote hint`);
+      }
+    } else {
+      logger.warn(`${source}: dropped non-string staffNote hint`);
+    }
+  }
+
+  if (raw.handoffLabel !== undefined && raw.handoffLabel !== null) {
+    if (typeof raw.handoffLabel === "string") {
+      const trimmed = raw.handoffLabel.trim();
+      if (trimmed.length > 0 && trimmed.length <= MAX_HANDOFF_LABEL_CHARS && !SINGLE_LINE_CTRL_RE.test(trimmed)) {
+        hints.handoffLabel = trimmed;
+      } else {
+        logger.warn(`${source}: dropped invalid handoffLabel hint`);
+      }
+    } else {
+      logger.warn(`${source}: dropped non-string handoffLabel hint`);
+    }
+  }
+
+  if (raw.handoff !== undefined && raw.handoff !== null) {
+    if (typeof raw.handoff === "boolean") {
+      if (raw.handoff) hints.handoff = true;
+    } else if (allowStringBoolean && typeof raw.handoff === "string") {
+      const normalized = raw.handoff.trim().toLowerCase();
+      if (normalized === "true") hints.handoff = true;
+      else if (normalized !== "false") logger.warn(`${source}: dropped invalid handoff hint`);
+    } else {
+      logger.warn(`${source}: dropped invalid handoff hint`);
+    }
+  }
+
+  return hints;
+}
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 

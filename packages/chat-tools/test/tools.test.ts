@@ -739,3 +739,192 @@ test("MCP does not reset shared connection on non-transport SDK/parse errors", a
     await srv.close();
   }
 });
+
+test("MCP and OpenAPI pass ToolCallContext and parse/validate ToolResult hints", async () => {
+  const secret = "ctx-hints-secret";
+  const warnings: string[] = [];
+  const logger = { warn: (msg: string) => warnings.push(msg) };
+  let receivedMcpMeta: Record<string, unknown> | undefined;
+  let receivedOpenApiHeaders: Record<string, string | undefined> = {};
+
+  const srv = await startServer(async (req, res) => {
+    if (!verifyBearer(req, secret)) {
+      res.writeHead(401, { "content-type": "text/plain" });
+      res.end("unauthorized");
+      return;
+    }
+
+    if (req.url === "/mcp" && req.method === "POST") {
+      const body = (await readJsonBody(req)) as {
+        id?: number | string;
+        method?: string;
+        params?: { name?: string; _meta?: Record<string, unknown> };
+      };
+      if (body?.method === "tools/call") {
+        receivedMcpMeta = body.params?._meta;
+        if (body.params?.name === "valid_hints") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: body.id,
+              result: {
+                content: [{ type: "text", text: "Prepared summary" }],
+                _meta: {
+                  "n2n-chat/action": "confirm-installation",
+                  "n2n-chat/staffNote": "Building: Harbor Tower\nNeeds verification",
+                  "n2n-chat/handoffLabel": "Harbor Tower",
+                  "n2n-chat/handoff": true,
+                },
+              },
+            }),
+          );
+          return;
+        }
+        if (body.params?.name === "invalid_hints") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: body.id,
+              result: {
+                content: [{ type: "text", text: "Fallback text" }],
+                _meta: {
+                  "n2n-chat/action": "bad action with spaces!",
+                  "n2n-chat/staffNote": "x".repeat(2001),
+                  "n2n-chat/handoffLabel": "line1\nline2",
+                  "n2n-chat/handoff": "true",
+                },
+              },
+            }),
+          );
+          return;
+        }
+      }
+
+      const mcpServer = new Server({ name: "ctx-mcp", version: "1.0.0" }, { capabilities: { tools: {} } });
+      mcpServer.setRequestHandler(ListToolsRequestSchema, async () => ({
+        tools: [
+          { name: "valid_hints", description: "Returns valid hints", inputSchema: { type: "object", properties: {} } },
+          { name: "invalid_hints", description: "Returns invalid hints", inputSchema: { type: "object", properties: {} } },
+        ],
+      }));
+      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+      await mcpServer.connect(transport);
+      await transport.handleRequest(req, res, body);
+      return;
+    }
+
+    if (req.url === "/api/valid-hints") {
+      receivedOpenApiHeaders = {
+        session: req.headers["x-n2n-session"] as string | undefined,
+        channel: req.headers["x-n2n-channel"] as string | undefined,
+        locale: req.headers["x-n2n-locale"] as string | undefined,
+        place: req.headers["x-n2n-place"] as string | undefined,
+      };
+      res.writeHead(200, {
+        "content-type": "text/plain",
+        "X-N2n-Action": "confirm-order",
+        "X-N2n-Staff-Note": "VIP customer needs callback",
+        "X-N2n-Handoff-Label": "Order-1001",
+        "X-N2n-Handoff": "true",
+      });
+      res.end("Order ready");
+      return;
+    }
+
+    if (req.url === "/api/invalid-hints") {
+      res.writeHead(200, {
+        "content-type": "text/plain",
+        "X-N2n-Action": "a".repeat(65),
+        "X-N2n-Staff-Note": "   ",
+        "X-N2n-Handoff-Label": "b".repeat(129),
+        "X-N2n-Handoff": "yes",
+      });
+      res.end("Still succeeds");
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  const ctx = {
+    sessionId: "sess-42",
+    channel: "web",
+    locale: "km",
+    place: { latitude: 11.5564, longitude: 104.9282, accuracy: 25 },
+  };
+  const mcpProvider = createMcpToolProvider({ url: `${srv.baseUrl}/mcp`, secret, logger });
+  const openApiProvider = createOpenApiToolProvider({
+    document: {
+      openapi: "3.1.0",
+      paths: {
+        "/valid-hints": {
+          get: {
+            operationId: "validHints",
+            parameters: [{ name: "X-N2n-Session", in: "header", schema: { type: "string" } }],
+          },
+        },
+        "/invalid-hints": { get: { operationId: "invalidHints" } },
+      },
+    },
+    baseUrl: `${srv.baseUrl}/api`,
+    secret,
+    logger,
+  });
+
+  try {
+    const signal = new AbortController().signal;
+
+    // 1. MCP sends context in _meta and parses valid hints.
+    const mcpValid = await mcpProvider.call("valid_hints", {}, ctx, signal);
+    assert.deepEqual(receivedMcpMeta, {
+      "n2n-chat/session": "sess-42",
+      "n2n-chat/channel": "web",
+      "n2n-chat/locale": "km",
+      "n2n-chat/place": { latitude: 11.5564, longitude: 104.9282, accuracy: 25 },
+    });
+    assert.deepEqual(mcpValid, {
+      text: "Prepared summary",
+      action: "confirm-installation",
+      staffNote: "Building: Harbor Tower\nNeeds verification",
+      handoffLabel: "Harbor Tower",
+      handoff: true,
+    });
+    assert.equal(warnings.length, 0);
+
+    // 2. MCP drops invalid hints and logs warnings.
+    const mcpInvalid = await mcpProvider.call("invalid_hints", {}, ctx, signal);
+    assert.deepEqual(mcpInvalid, { text: "Fallback text" });
+    assert.equal(warnings.length, 4);
+
+    // 3. OpenAPI strips forbidden X-N2n-* header params from schema, sends real context headers, and parses valid hints.
+    const openApiSpecs = await openApiProvider.list(signal);
+    const validSpec = openApiSpecs.find((s) => s.name === "validHints");
+    assert.ok(validSpec);
+    assert.equal(Object.hasOwn(validSpec.parameters.properties as Record<string, unknown>, "X-N2n-Session"), false);
+
+    const openApiValid = await openApiProvider.call("validHints", {}, ctx, signal);
+    assert.equal(receivedOpenApiHeaders.session, "sess-42");
+    assert.equal(receivedOpenApiHeaders.channel, "web");
+    assert.equal(receivedOpenApiHeaders.locale, "km");
+    assert.deepEqual(JSON.parse(receivedOpenApiHeaders.place ?? "{}"), ctx.place);
+    assert.deepEqual(openApiValid, {
+      text: "Order ready",
+      action: "confirm-order",
+      staffNote: "VIP customer needs callback",
+      handoffLabel: "Order-1001",
+      handoff: true,
+    });
+
+    // 4. OpenAPI drops invalid response hint headers and logs warnings.
+    const warnBefore = warnings.length;
+    const openApiInvalid = await openApiProvider.call("invalidHints", {}, ctx, signal);
+    assert.deepEqual(openApiInvalid, { text: "Still succeeds" });
+    assert.equal(warnings.length - warnBefore, 4);
+  } finally {
+    await mcpProvider.close();
+    await srv.close();
+  }
+});

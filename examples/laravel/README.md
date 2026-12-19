@@ -27,7 +27,7 @@ Minimal example showing how a Laravel website (PHP + MySQL or any other database
 3. **Copy the middleware, tools, server, and route**:
 
    - [`app/Http/Middleware/VerifyN2nChatSecret.php`](./app/Http/Middleware/VerifyN2nChatSecret.php) — validates `Authorization: Bearer <secret>` using `hash_equals`.
-   - [`app/Mcp/Tools/GetOrderStatusTool.php`](./app/Mcp/Tools/GetOrderStatusTool.php) — looks up order status (swap the sample array for your own Eloquent query).
+   - [`app/Mcp/Tools/GetOrderStatusTool.php`](./app/Mcp/Tools/GetOrderStatusTool.php) — looks up order status, reads `n2n-chat/session` and `n2n-chat/locale` from `$request->meta()`, and returns an `n2n-chat/action` hint via `Response::make(...)->withMeta(...)` (swap the sample array for your own Eloquent query).
    - [`app/Mcp/Tools/CheckProductStockTool.php`](./app/Mcp/Tools/CheckProductStockTool.php) — checks product stock by SKU.
    - [`app/Mcp/Servers/SupportChatServer.php`](./app/Mcp/Servers/SupportChatServer.php) — registers the tools on the MCP server.
    - [`routes/ai.php`](./routes/ai.php) — mounts `POST /mcp/chat` via `Mcp::web(...)` with `VerifyN2nChatSecret`.
