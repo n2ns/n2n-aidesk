@@ -38,6 +38,7 @@ export type ChatStrings = {
   humanEnded: string;
   agent: string;
   humanError: string;
+  humanUnavailable?: string;
   sendLocation?: string;
   myLocation?: string;
   locating?: string;
@@ -83,6 +84,12 @@ async function deliveryUnknown(response: Response) {
   if (!response.headers.get("content-type")?.startsWith("application/json")) return false;
   const body = await response.json().catch(() => null);
   return body?.code === "chat_delivery_unknown";
+}
+
+async function isHandoffUnavailable(response: Response) {
+  if (response.status !== 409 || !response.headers.get("content-type")?.startsWith("application/json")) return false;
+  const body = await response.json().catch(() => null);
+  return body?.code === "chat_handoff_unavailable";
 }
 
 const defaultTelHref = (phone: string) => `tel:${phone.replace(/[^+\d]/g, "")}`;
@@ -257,6 +264,8 @@ export function ChatWidget({
   const [busy, setBusy] = useState(false);
   const [locating, setLocating] = useState(false);
   const [failed, setFailed] = useState("");
+  const [handoffUnavailableFor, setHandoffUnavailableFor] = useState<string | null>(null);
+  const handoffUnavailable = Boolean(sessionId && handoffUnavailableFor === sessionId);
   const fallbackPhone = contact?.phone ?? "";
   const phonePosition = fallbackPhone ? failed.indexOf(fallbackPhone) : -1;
   const conversationRef = useRef<Saved | null>(null);
@@ -749,6 +758,11 @@ export function ChatWidget({
         setFailed(limit);
         return;
       }
+      if (await isHandoffUnavailable(res)) {
+        setHandoffUnavailableFor(activeSessionId);
+        setFailed(stringsRef.current.humanUnavailable ?? stringsRef.current.humanError);
+        return;
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as { mode?: Mode; prompt?: string };
       if (data.mode === "ai" && typeof data.prompt === "string") {
@@ -830,7 +844,7 @@ export function ChatWidget({
             <strong id="chat-title">{strings.title}</strong>
             <small>{mode === "human" ? strings.subHuman : strings.sub}</small>
           </div>
-          {enableHandoff && mode === "ai" && (
+          {enableHandoff && mode === "ai" && !handoffUnavailable && (
             <button type="button" className="chat-human" onClick={askForPerson} disabled={busy}>{strings.human}</button>
           )}
           <button type="button" className="chat-x" aria-label={strings.close} onClick={close}>

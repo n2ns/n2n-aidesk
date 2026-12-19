@@ -92,9 +92,9 @@ export type BasicTurnPluginOptions = {
   contact?: ContactRules;
   // Additional tools offered alongside transfer_to_human.
   tools?: ToolSpec[];
-  // Custom handoff tool or false to disable model-initiated handoff.
+  // Custom handoff tool, or false to disable model-initiated handoff (for AI-only sites without an agent channel).
   handoffTool?: ToolSpec | false;
-  // Treat replies announcing a transfer without calling transfer_to_human as handoffs (default true).
+  // Treat replies announcing a transfer without calling transfer_to_human as handoffs (defaults to true, or false when handoffTool is false).
   detectAnnouncedHandoff?: boolean;
   text?: {
     connecting?: Record<string, string>;

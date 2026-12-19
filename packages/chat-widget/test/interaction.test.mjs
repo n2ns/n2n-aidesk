@@ -345,3 +345,61 @@ test("preset strings work without passing strings prop, enableHandoff hides butt
   await settle();
   assert.equal(container.querySelector("#chat-panel")?.hidden, true);
 });
+
+test("409 chat_handoff_unavailable displays configurable humanUnavailable notice and hides handoff button for the session", async () => {
+  reply("POST", "/chat/handoff", () => json({ error: "Human support is not configured", code: "chat_handoff_unavailable" }, 409));
+  await act(async () => {
+    root.render(createElement(ChatWidget, {
+      apiUrl: API,
+      locale: "zh",
+      storageKey: KEY,
+    }));
+  });
+  await settle();
+  await openChat();
+  assert.ok(container.querySelector(".chat-human"), "handoff button should be visible before 409");
+
+  await act(async () => container.querySelector(".chat-human").click());
+  await settle();
+  assert.ok(shown().some((line) => line.includes("暂不支持在线转人工")), `expected zh humanUnavailable notice, got: ${JSON.stringify(shown())}`);
+  assert.equal(container.querySelector(".chat-human"), null, "handoff button must be hidden after chat_handoff_unavailable");
+
+  // Built-in English preset in a fresh mounted instance.
+  await act(async () => root.unmount());
+  localStorage.clear();
+  root = createRoot(container);
+  reply("POST", "/chat/handoff", () => json({ error: "Human support is not configured", code: "chat_handoff_unavailable" }, 409));
+  await act(async () => {
+    root.render(createElement(ChatWidget, {
+      apiUrl: API,
+      locale: "en",
+      storageKey: `${KEY}-en`,
+    }));
+  });
+  await settle();
+  await openChat();
+  await act(async () => container.querySelector(".chat-human").click());
+  await settle();
+  assert.ok(shown().includes("Human support is not available in chat."));
+  assert.equal(container.querySelector(".chat-human"), null);
+
+  // Custom humanUnavailable override in a fresh mounted instance.
+  await act(async () => root.unmount());
+  localStorage.clear();
+  root = createRoot(container);
+  reply("POST", "/chat/handoff", () => json({ error: "Human support is not configured", code: "chat_handoff_unavailable" }, 409));
+  await act(async () => {
+    root.render(createElement(ChatWidget, {
+      apiUrl: API,
+      locale: "en",
+      storageKey: `${KEY}-custom`,
+      strings: { humanUnavailable: "AI-only chat; email help@example.com." },
+    }));
+  });
+  await settle();
+  await openChat();
+  await act(async () => container.querySelector(".chat-human").click());
+  await settle();
+  assert.ok(shown().includes("AI-only chat; email help@example.com."));
+  assert.equal(container.querySelector(".chat-human"), null);
+});

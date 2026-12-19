@@ -27,6 +27,7 @@ export function defaultChatStrings(locale: string, assistantName?: string, phone
       humanEnded: `人工客服已结束，继续由${name}为您服务`,
       agent: "客服",
       humanError: cleanPhone ? `暂时无法接通人工客服，请致电 ${cleanPhone}。` : "暂时无法接通人工客服，请稍后再试。",
+      humanUnavailable: cleanPhone ? `当前暂不支持在线转人工，请致电 ${cleanPhone}。` : "当前暂不支持在线转人工。",
       sendLocation: "发送我的位置",
       myLocation: "我的位置",
       locating: "正在获取位置…",
@@ -60,6 +61,9 @@ export function defaultChatStrings(locale: string, assistantName?: string, phone
     humanError: cleanPhone
       ? `Could not reach a human agent right now. Please call ${cleanPhone}.`
       : "Could not reach a human agent right now. Please try again shortly.",
+    humanUnavailable: cleanPhone
+      ? `Human support is not available in chat. Please call ${cleanPhone}.`
+      : "Human support is not available in chat.",
     sendLocation: "Share my location",
     myLocation: "My location",
     locating: "Getting location…",

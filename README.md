@@ -90,6 +90,32 @@ or add one script tag to any page:
 
 Set the bot's webhook to `https://api.example.com/telegram/webhook` with the same `secret_token`. Staff answer in the forum topic the handoff opens and send `/close` to give the conversation back to the AI. To let Telegram users chat with the bot as customers, add `telegramCustomer({ bot, webhook })` from `@n2ns/chat-telegram/customer` to `customers` (pass the same `webhook` object to both roles).
 
+### Pure AI site (no human handoff)
+
+If your site only needs AI answers without a staff desk:
+
+- On the server, omit `agent` and `handoff` in `createChat(...)`, and pass `handoffTool: false` to `createBasicTurnPlugin(...)` (this removes the `transfer_to_human` tool and disables announced-handoff detection).
+- In the browser, pass `enableHandoff={false}` on `<ChatWidget />` (or `data-enable-handoff="false"` / `enableHandoff: false` with `@n2ns/chat-embed`).
+
+```ts
+const chat = createChat({
+  db,
+  llm: createOpenAiClient({ baseUrl: "https://api.openai.com/v1", apiKey: env.OPENAI_API_KEY!, model: "gpt-4o-mini", maxTokens: 800 }),
+  turn: createBasicTurnPlugin({
+    locales: ["en", "zh"],
+    system: "You answer questions about Example Ltd. …",
+    handoffTool: false,
+  }),
+  customers: [webChannel()],
+});
+```
+
+```tsx
+<ChatWidget apiUrl="https://api.example.com" locale="en" assistantName="Example Support" enableHandoff={false} />
+```
+
+If a client still calls `POST /chat/handoff` when no `agent` is configured, the server replies with `409` (`code: "chat_handoff_unavailable"`), and `ChatWidget` shows `strings.humanUnavailable` and hides the handoff button for that session.
+
 ## Package Relationships
 
 - `@n2ns/chat-core` provides `createChat()`, which returns one `Chat` holding its storage (`chat.store`), per-session queue, live events and background jobs (there is no global runtime), plus the database contract (`ChatDb`), Redis contract (`ChatRedis`), LLM contract (`LlmClient`), and plugin and channel interfaces (`TurnPlugin`, `HandoffPlugin`, `AgentChannel`).
