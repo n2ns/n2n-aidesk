@@ -66,6 +66,8 @@ export async function createService(config: ServiceConfig, overrides: ServiceOve
     ...(telegram ? {} : { handoffTool: false as const }),
     ...(tools ? { toolProvider: tools } : {}),
     ...(config.phone ? { contact: createPhoneRules(config.phone) } : {}),
+    // the configured phrases that announce a handoff, per language
+    handoffPhrases: Object.fromEntries(config.languages.filter((l) => l.handoffPhrases.length).map((l) => [l.locale, l.handoffPhrases])),
     // a message that shares a location counts toward the daily limit unless the configuration says otherwise
     ...(config.locationCountsTowardDailyLimit ? {} : { countsTowardDailyLimit: ({ place }: { place?: unknown }) => !place }),
   });
@@ -106,7 +108,15 @@ export async function createService(config: ServiceConfig, overrides: ServiceOve
     app,
     chat,
     async close() {
-      await app.close();
+      // A keep-alive connection is closed only once it is idle: close the ones that become idle while the requests in
+      // flight finish, instead of waiting for their keep-alive timeout.
+      const closing = app.close();
+      const idle = setInterval(() => app.server.closeIdleConnections(), 100);
+      try {
+        await closing;
+      } finally {
+        clearInterval(idle);
+      }
       await tools?.close?.();
     },
   };

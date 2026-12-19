@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { backup } from "node:sqlite";
 import { DatabaseSync } from "node:sqlite";
 import { createService } from "./app.js";
@@ -25,6 +26,8 @@ async function main() {
   if (rest[0] === "backup") {
     const target = rest[1];
     if (!target || rest.length > 2) throw new Error(USAGE);
+    // opening a missing file would create an empty database and back that up
+    if (!existsSync(config.databasePath)) throw new Error(`The database ${config.databasePath} does not exist`);
     const source = new DatabaseSync(config.databasePath);
     try {
       const pages = await backup(source, target);

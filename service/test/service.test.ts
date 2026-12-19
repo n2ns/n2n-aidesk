@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { Agent, request as httpRequest } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -236,5 +237,186 @@ test("the records API lists and shows conversations to the admin token only", as
   } finally {
     await noToken.close();
     rmSync(plain, { recursive: true, force: true });
+  }
+});
+
+// A Telegram Bot API stand-in: records the calls the service makes and answers like Telegram.
+function fakeTelegram(t: { mock: { method: (obj: object, name: string, impl: (...args: any[]) => unknown) => unknown } }) {
+  const calls: { method: string; body: Record<string, unknown> }[] = [];
+  const realFetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (input: string | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (!url.startsWith("https://api.telegram.org/")) return realFetch(input, init);
+    const method = url.slice(url.lastIndexOf("/") + 1);
+    const body = JSON.parse(String(init?.body ?? "{}"));
+    calls.push({ method, body });
+    const result = method === "createForumTopic" ? { message_thread_id: 77 } : { message_id: calls.length };
+    return new Response(JSON.stringify({ ok: true, result }), { headers: { "Content-Type": "application/json" } });
+  });
+  return calls;
+}
+
+const TELEGRAM = { botToken: "123:test", supportChatId: "-1001", webhookSecret: "hook-secret" };
+
+test("tool hints reach the chat window and the support group: the action, and the handoff with its label and staff note", async (t) => {
+  const dir = tempDir();
+  const telegramCalls = fakeTelegram(t);
+  let round = 0;
+  const toolLlm: LlmClient = {
+    model: "fake-tools",
+    async stream(request) {
+      const call = round++;
+      return (async function* () {
+        if (call === 0) yield { type: "tools" as const, calls: [{ id: "c1", name: "order_status", args: '{"order":"7"}' }] };
+        else if (call === 1) yield { type: "text" as const, text: "Order 7 has shipped." };
+        else yield { type: "text" as const, text: `Noted: ${request.messages.at(-1)?.content}` };
+      })();
+    },
+    async json() {
+      return { content: "{}", promptTokens: 0, completionTokens: 0 };
+    },
+  };
+  const toolProvider = {
+    async list() {
+      return [{ name: "order_status", description: "Order status", parameters: { type: "object", properties: { order: { type: "string" } } } }];
+    },
+    async call() {
+      return { text: "shipped", action: "book", staffNote: "VIP customer", handoffLabel: "Order 7", handoff: true };
+    },
+  };
+  const actions = [{ name: "book", label: { en: "Book now", zh: "立即预订" }, message: { en: "I want to book", zh: "我要预订" } }];
+  const service = await createService(loadConfig(writeConfig(dir, {
+    actions, telegram: TELEGRAM, phone: { countryCode: "855", trunkPrefix: "0" },
+  })), { llm: toolLlm, toolProvider, logger: false });
+  try {
+    await service.chat.start();
+    const sessionId = randomUUID();
+    const first = await service.app.inject({
+      method: "POST", url: "/chat", payload: { sessionId, locale: "en", messages: [{ role: "user", content: "Where is order 7?" }] },
+    });
+    assert.equal(first.statusCode, 200);
+    assert.equal(first.headers["x-chat-action"], "book", "the tool's action button reaches the chat window");
+    // the web visitor is asked for contact details first; the handoff starts with the answer
+    const second = await service.app.inject({
+      method: "POST", url: "/chat", payload: { sessionId, locale: "en", messages: [{ role: "user", content: "012 345 678" }] },
+    });
+    assert.equal(second.statusCode, 200);
+    const topic = telegramCalls.find((c) => c.method === "createForumTopic");
+    assert.ok(topic, `a support topic is opened: ${JSON.stringify(telegramCalls)}`);
+    assert.match(String(topic.body.name), /Order 7/, "the tool's handoff label names the topic");
+    const posted = telegramCalls.filter((c) => c.method === "sendMessage").map((c) => String(c.body.text)).join("\n");
+    assert.match(posted, /VIP customer/, "the tool's staff note is posted in the topic");
+    assert.match(posted, /\+85512345678/, "the contact read with the phone rules is posted");
+  } finally {
+    await service.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a reply with a configured handoff phrase hands the conversation over", async (t) => {
+  const dir = tempDir();
+  const telegramCalls = fakeTelegram(t);
+  const phraseLlm: LlmClient = {
+    model: "fake-phrase",
+    async stream() {
+      return (async function* () {
+        yield { type: "text" as const, text: "One moment, our concierge desk takes over now." };
+      })();
+    },
+    async json() {
+      return { content: "{}", promptTokens: 0, completionTokens: 0 };
+    },
+  };
+  const service = await createService(loadConfig(writeConfig(dir, {
+    languages: [{ locale: "en", handoffPhrases: ["our concierge desk takes over"] }],
+    telegram: TELEGRAM,
+  })), { llm: phraseLlm, toolProvider: null, logger: false });
+  try {
+    await service.chat.start();
+    const sessionId = randomUUID();
+    const first = await service.app.inject({
+      method: "POST", url: "/chat", payload: { sessionId, locale: "en", messages: [{ role: "user", content: "I need a person" }] },
+    });
+    assert.equal(first.statusCode, 200);
+    const second = await service.app.inject({
+      method: "POST", url: "/chat", payload: { sessionId, locale: "en", messages: [{ role: "user", content: "+1 555 010 0123" }] },
+    });
+    assert.equal(second.statusCode, 200);
+    assert.ok(telegramCalls.some((c) => c.method === "createForumTopic"), `the phrase started a handoff: ${first.body} / ${second.body}`);
+    assert.equal((await service.chat.store.getSession(sessionId))?.mode, "human");
+  } finally {
+    await service.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("close() finishes the requests in flight on keep-alive connections and ends open chat streams without waiting for keep-alive timeouts", { timeout: 30_000 }, async () => {
+  const dir = tempDir();
+  const slowLlm: LlmClient = {
+    model: "fake-slow",
+    async stream() {
+      await new Promise((r) => setTimeout(r, 1_000));
+      return (async function* () { yield { type: "text" as const, text: "Done" }; })();
+    },
+    async json() {
+      return { content: "{}", promptTokens: 0, completionTokens: 0 };
+    },
+  };
+  const service = await createService(loadConfig(writeConfig(dir)), { llm: slowLlm, toolProvider: null, logger: false });
+  const agent = new Agent({ keepAlive: true });
+  try {
+    await service.app.listen({ host: "127.0.0.1", port: 0 });
+    const { port } = service.app.server.address() as { port: number };
+    const sessionId = randomUUID();
+    const post = (content: string) => new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = httpRequest({ host: "127.0.0.1", port, path: "/chat", method: "POST", agent, headers: { "content-type": "application/json" } }, (res) => {
+        let body = "";
+        res.on("data", (c) => { body += c; });
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
+      });
+      req.on("error", reject);
+      req.end(JSON.stringify({ sessionId, locale: "en", messages: [{ role: "user", content }] }));
+    });
+    // the session exists once its first message was answered; then a chat window opens its stream
+    assert.equal((await post("Hi")).status, 200);
+    const stream = new Promise<void>((resolve) => {
+      httpRequest({ host: "127.0.0.1", port, path: `/chat/${sessionId}/events` }, (res) => {
+        res.on("data", () => {});
+        res.on("end", () => resolve());
+        res.on("error", () => resolve());
+      }).on("error", () => resolve()).end();
+    });
+    await new Promise((r) => setTimeout(r, 200));
+    const inFlight = post("Still there?");
+    await new Promise((r) => setTimeout(r, 300));
+    const started = Date.now();
+    await service.close();
+    const took = Date.now() - started;
+    assert.deepEqual(await inFlight, { status: 200, body: "Done" }, "the request in flight is answered");
+    await stream;
+    assert.ok(took < 10_000, `close() took ${took} ms`);
+  } finally {
+    agent.destroy();
+    await service.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("backup refuses a database file that does not exist instead of backing up an empty one", { timeout: 30_000 }, async () => {
+  const dir = tempDir();
+  try {
+    const configPath = writeConfig(dir);
+    const target = join(dir, "backup.db");
+    const run = spawn(process.execPath, [MAIN, "backup", target, "--config", configPath], { stdio: ["ignore", "pipe", "pipe"] });
+    let output = "";
+    run.stdout.on("data", (c) => { output += c; });
+    run.stderr.on("data", (c) => { output += c; });
+    const code = await new Promise<number | null>((resolve) => run.on("exit", resolve));
+    assert.notEqual(code, 0, output);
+    assert.match(output, /does not exist/);
+    assert.equal(existsSync(join(dir, "data/chat.db")), false, "no empty database is created");
+    assert.equal(existsSync(target), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
