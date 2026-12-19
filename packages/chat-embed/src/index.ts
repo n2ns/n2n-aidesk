@@ -10,15 +10,33 @@ function parseBoolAttr(value: string | null, defaultValue: boolean): boolean {
   return defaultValue;
 }
 
+function apiUrlFromScript(script: HTMLScriptElement): string | null {
+  const explicit = script.getAttribute("data-api-url")?.trim();
+  if (explicit) return explicit.replace(/\/+$/, "");
+
+  const rawSrc = script.getAttribute("src")?.trim() || script.src?.trim();
+  if (!rawSrc) return null;
+  try {
+    const base = typeof window !== "undefined" ? window.location.href : undefined;
+    const url = new URL(rawSrc, base);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    const dir = url.pathname.replace(/\/[^/]*$/, "").replace(/\/+$/, "");
+    return `${url.origin}${dir}`;
+  } catch {
+    return null;
+  }
+}
+
 function optionsFromScript(script: HTMLScriptElement): ChatEmbedOptions | null {
-  const apiUrl = script.getAttribute("data-api-url")?.trim();
+  const apiUrl = apiUrlFromScript(script);
   if (!apiUrl) return null;
-  const locale = script.getAttribute("data-locale")?.trim() || document.documentElement?.lang?.trim() || "en";
+  const locale = script.getAttribute("data-locale")?.trim() || document.documentElement?.lang?.trim() || "";
   const assistantName = script.getAttribute("data-assistant-name")?.trim() || undefined;
   const storageKey = script.getAttribute("data-storage-key")?.trim() || undefined;
   const phone = script.getAttribute("data-phone")?.trim() || undefined;
   const enableLocation = parseBoolAttr(script.getAttribute("data-enable-location"), false);
-  const enableHandoff = parseBoolAttr(script.getAttribute("data-enable-handoff"), true);
+  const rawEnableHandoff = script.getAttribute("data-enable-handoff");
+  const enableHandoff = rawEnableHandoff === null ? undefined : parseBoolAttr(rawEnableHandoff, true);
   const hidden = parseBoolAttr(script.getAttribute("data-hidden"), false);
   return {
     apiUrl,
@@ -27,9 +45,25 @@ function optionsFromScript(script: HTMLScriptElement): ChatEmbedOptions | null {
     ...(storageKey ? { storageKey } : {}),
     ...(phone ? { contact: { phone } } : {}),
     enableLocation,
-    enableHandoff,
+    ...(enableHandoff !== undefined ? { enableHandoff } : {}),
     hidden,
   };
+}
+
+function findAutoMountScript(): HTMLScriptElement | null {
+  if (document.currentScript instanceof HTMLScriptElement) {
+    return document.currentScript;
+  }
+  const explicit = document.querySelector<HTMLScriptElement>("script[data-api-url]:not([data-n2n-chat-mounted])");
+  if (explicit) return explicit;
+  const scripts = document.querySelectorAll<HTMLScriptElement>("script[src]:not([data-n2n-chat-mounted])");
+  for (const script of scripts) {
+    const src = script.getAttribute("src") ?? "";
+    if (/\/(?:widget|chat-embed)\.js(?:[?#]|$)/i.test(src)) {
+      return script;
+    }
+  }
+  return null;
 }
 
 function autoMountFromScript(script: HTMLScriptElement | null) {
@@ -65,8 +99,5 @@ if (typeof window !== "undefined") {
     };
     window.N2nChat = api;
   }
-  const current = document.currentScript instanceof HTMLScriptElement
-    ? document.currentScript
-    : document.querySelector<HTMLScriptElement>("script[data-api-url]:not([data-n2n-chat-mounted])");
-  autoMountFromScript(current);
+  autoMountFromScript(findAutoMountScript());
 }

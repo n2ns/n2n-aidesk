@@ -42,7 +42,7 @@ export type ChatEmbedStrings = {
 
 export type ChatEmbedOptions = {
   apiUrl: string;
-  locale: string;
+  locale?: string;
   strings?: Partial<ChatEmbedStrings>;
   assistantName?: string;
   storageKey?: string;

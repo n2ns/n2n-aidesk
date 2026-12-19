@@ -58,7 +58,7 @@ export function mount(options: ChatEmbedOptions): MountedChat {
   let currentOptions: ChatEmbedOptions = {
     ...options,
     storageKey: activeKey,
-    locale: options.locale || document.documentElement?.lang || "en",
+    locale: options.locale !== undefined ? options.locale : (document.documentElement?.lang?.trim() || ""),
   };
 
   const host = document.createElement("div");

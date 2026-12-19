@@ -298,3 +298,95 @@ test("package main export supports ESM import of mount() without requiring Node 
   assert.equal(handle.shadowRoot.querySelector("#chat-title")?.textContent, "ESM Bot");
   handle.unmount();
 });
+
+test("single <script src='https://chat.example.com/widget.js'> derives apiUrl, loads /chat/config, and renders action button", async () => {
+  const prevEventSource = (globalThis as Record<string, unknown>).EventSource;
+  (globalThis as Record<string, unknown>).EventSource = class {
+    addEventListener() {}
+    close() {}
+  };
+  const seenUrls: string[] = [];
+  const postedMessages: string[] = [];
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    seenUrls.push(url);
+    if (url === "https://chat.example.com/chat/config") {
+      return new NativeResponse(
+        JSON.stringify({
+          enableHandoff: false,
+          locales: ["zh", "en"],
+          actions: [
+            {
+              name: "confirm-installation",
+              label: { zh: "确认提交", en: "Confirm" },
+              message: { zh: "确认", en: "Confirm" },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url === "https://chat.example.com/chat" && init?.method === "POST") {
+      const body = JSON.parse(String(init.body)) as { messages: Array<{ content: string }> };
+      const latest = body.messages.at(-1)?.content ?? "";
+      postedMessages.push(latest);
+      if (postedMessages.length === 1) {
+        return new NativeResponse("请确认您的预约信息。", {
+          status: 200,
+          headers: {
+            "content-type": "text/plain; charset=utf-8",
+            "X-Chat-Action": "confirm-installation",
+          },
+        });
+      }
+      return new NativeResponse("已确认提交。", {
+        status: 200,
+        headers: { "content-type": "text/plain; charset=utf-8" },
+      });
+    }
+    return new NativeResponse("Not Found", { status: 404 });
+  };
+
+  try {
+    document.documentElement.lang = "";
+    const script = document.createElement("script");
+    script.setAttribute("src", "https://chat.example.com/widget.js");
+    document.body.append(script);
+
+    executeBundle();
+    await settle();
+
+    assert.ok(seenUrls.includes("https://chat.example.com/chat/config"));
+    const host = document.body.querySelector("[data-n2n-chat-host]");
+    assert.ok(host?.shadowRoot);
+    assert.equal(host.shadowRoot.querySelector(".chat-human"), null, "config enableHandoff=false should hide human button");
+
+    // Open widget and send a message to trigger X-Chat-Action.
+    const fab = host.shadowRoot.querySelector<HTMLButtonElement>(".chat-fab-floating");
+    assert.ok(fab);
+    fab.click();
+    await settle();
+
+    const textarea = host.shadowRoot.querySelector<HTMLTextAreaElement>("textarea");
+    const form = host.shadowRoot.querySelector<HTMLFormElement>(".chat-form");
+    assert.ok(textarea && form);
+    const setValue = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")?.set;
+    assert.ok(setValue);
+    setValue.call(textarea, "我要安装");
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    await settle();
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await settle();
+
+    const actionBtn = host.shadowRoot.querySelector<HTMLButtonElement>(".chat-confirm");
+    assert.ok(actionBtn, "action button from /chat/config should appear inside Shadow DOM");
+    assert.equal(actionBtn.textContent, "确认提交");
+
+    actionBtn.click();
+    await settle();
+    assert.deepEqual(postedMessages, ["我要安装", "确认"]);
+  } finally {
+    if (prevEventSource === undefined) delete (globalThis as Record<string, unknown>).EventSource;
+    else (globalThis as Record<string, unknown>).EventSource = prevEventSource;
+  }
+});

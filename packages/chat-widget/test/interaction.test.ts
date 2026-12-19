@@ -433,3 +433,108 @@ test("409 chat_handoff_unavailable displays configurable humanUnavailable notice
   assert.ok(shown().includes("AI-only chat; email help@example.com."));
   assert.equal(container.querySelector(".chat-human"), null);
 });
+
+test("ChatWidget loads GET /chat/config for actions and enableHandoff while keeping explicit React actions compatible", async () => {
+  reply("GET", "/chat/config", () =>
+    json({
+      enableHandoff: false,
+      locales: ["zh", "en"],
+      actions: [
+        {
+          name: "confirm-installation",
+          label: { zh: "确认安装", en: "Confirm installation" },
+          message: { zh: "确认提交安装单", en: "Confirm installation order" },
+        },
+      ],
+    }),
+  );
+  reply(
+    "POST",
+    "/chat",
+    () =>
+      new NativeResponse("请核对安装信息后确认。", {
+        status: 200,
+        headers: {
+          "content-type": "text/plain; charset=utf-8",
+          "X-Chat-Action": "confirm-installation",
+        },
+      }),
+  );
+  reply("POST", "/chat", () => text("已收到您的安装申请。"));
+
+  await mount({ locale: "zh", storageKey: `${KEY}-cfg` });
+  await openChat();
+
+  // Server config enableHandoff: false hides the human button when prop is omitted.
+  assert.equal(container.querySelector(".chat-human"), null);
+
+  await submit("我要安装宽带");
+  const actionBtn = container.querySelector<HTMLButtonElement>(".chat-confirm");
+  assert.ok(actionBtn, "server-defined action button should render under reply with X-Chat-Action");
+  assert.equal(actionBtn.textContent, "确认安装");
+
+  await act(async () => actionBtn.click());
+  await settle();
+  assert.equal(chatPosts().at(-1)?.body?.messages.at(-1)?.content, "确认提交安装单");
+  assert.ok(shown().includes("已收到您的安装申请。"));
+  assert.equal(container.querySelector(".chat-confirm"), null);
+
+  // Explicit React actions prop overrides server definition and preserves custom className/storageFlag.
+  await act(async () => root.unmount());
+  localStorage.clear();
+  root = createRoot(container);
+  reply("GET", "/chat/config", () =>
+    json({
+      enableHandoff: true,
+      locales: ["en"],
+      actions: [
+        {
+          name: "confirm-installation",
+          label: { en: "Server Label" },
+          message: { en: "Server Message" },
+        },
+      ],
+    }),
+  );
+  reply(
+    "POST",
+    "/chat",
+    () =>
+      new NativeResponse("Review your order.", {
+        status: 200,
+        headers: {
+          "content-type": "text/plain; charset=utf-8",
+          "X-Chat-Action": "confirm-installation",
+        },
+      }),
+  );
+  reply("POST", "/chat", () => text("Submitted."));
+
+  await mount({
+    locale: "en",
+    storageKey: `${KEY}-react-override`,
+    actions: {
+      "confirm-installation": {
+        label: "Confirm Now",
+        message: "Confirm Order",
+        className: "btn btn-primary btn-sm",
+        storageFlag: "confirmInstallation",
+      },
+    },
+  });
+  await openChat();
+  await submit("Install at Tower A");
+
+  const reactBtn = container.querySelector<HTMLButtonElement>(".chat-confirm");
+  assert.ok(reactBtn);
+  assert.equal(reactBtn.textContent, "Confirm Now");
+  assert.ok(reactBtn.classList.contains("btn-primary"));
+  const storedOverride = JSON.parse(localStorage.getItem(`${KEY}-react-override`) ?? "null") as {
+    msgs: Array<Record<string, unknown>>;
+  };
+  assert.equal(storedOverride.msgs.at(-1)?.confirmInstallation, true);
+
+  await act(async () => reactBtn.click());
+  await settle();
+  assert.equal(chatPosts().at(-1)?.body?.messages.at(-1)?.content, "Confirm Order");
+});

@@ -15,6 +15,18 @@ export type ChatActionConfig = {
   storageFlag?: string;
 };
 
+export type ChatServerActionDefinition = {
+  name: string;
+  label: Record<string, string>;
+  message: Record<string, string>;
+};
+
+export type ChatServerConfig = {
+  enableHandoff?: boolean;
+  locales?: string[];
+  actions?: ChatServerActionDefinition[];
+};
+
 export type ChatContactInfo = {
   phone?: string;
   telHref?: (phone: string) => string;
@@ -59,7 +71,7 @@ export type ChatWidgetIcons = {
 
 export type ChatWidgetProps = {
   apiUrl: string;
-  locale: string;
+  locale?: string;
   strings?: Partial<ChatStrings>;
   assistantName?: string;
   storageKey?: string;
@@ -132,6 +144,87 @@ type Saved = { sessionId: string; msgs: Msg[]; mode: Mode; started: boolean; see
 
 const newestReply = (msgs: Msg[]) => msgs.reduce((max, m) => (m.role === "agent" ? Math.max(max, m.id ?? 0) : max), 0);
 const wasEverHuman = (saved: Saved) => Boolean(saved.everHuman || saved.mode === "human" || saved.msgs.some((m) => m.role === "agent" || m.role === "notice"));
+
+function isStringRecord(value: unknown): value is Record<string, string> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  return Object.values(value).every((v) => typeof v === "string");
+}
+
+function pickLocalizedText(
+  map: Record<string, string>,
+  locale: string,
+  fallbackLocales?: readonly string[],
+): string | undefined {
+  const tryKey = (key: string): string | undefined => {
+    const exact = map[key]?.trim();
+    if (exact) return exact;
+    const lower = key.toLowerCase();
+    for (const [k, v] of Object.entries(map)) {
+      if (k.toLowerCase() === lower && v.trim()) return v.trim();
+    }
+    const base = lower.split(/[-_]/)[0];
+    if (base && base !== lower) {
+      for (const [k, v] of Object.entries(map)) {
+        if (k.toLowerCase().split(/[-_]/)[0] === base && v.trim()) return v.trim();
+      }
+    }
+    return undefined;
+  };
+
+  if (locale) {
+    const hit = tryKey(locale);
+    if (hit) return hit;
+  }
+  if (fallbackLocales) {
+    for (const fallback of fallbackLocales) {
+      const hit = tryKey(fallback);
+      if (hit) return hit;
+    }
+  }
+  for (const value of Object.values(map)) {
+    if (value.trim()) return value.trim();
+  }
+  return undefined;
+}
+
+function parseServerConfig(raw: unknown): ChatServerConfig | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const config: ChatServerConfig = {};
+  if (typeof obj.enableHandoff === "boolean") config.enableHandoff = obj.enableHandoff;
+  if (Array.isArray(obj.locales)) {
+    const locales = obj.locales.filter((l): l is string => typeof l === "string" && l.trim().length > 0).map((l) => l.trim());
+    if (locales.length > 0) config.locales = locales;
+  }
+  if (Array.isArray(obj.actions)) {
+    const actions: ChatServerActionDefinition[] = [];
+    for (const item of obj.actions) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const rec = item as Record<string, unknown>;
+      if (typeof rec.name !== "string" || !rec.name.trim()) continue;
+      if (!isStringRecord(rec.label) || !isStringRecord(rec.message)) continue;
+      actions.push({ name: rec.name.trim(), label: rec.label, message: rec.message });
+    }
+    config.actions = actions;
+  }
+  return config;
+}
+
+function resolveServerActions(
+  defs: readonly ChatServerActionDefinition[] | undefined,
+  locale: string,
+  fallbackLocales?: readonly string[],
+): Record<string, ChatActionConfig> {
+  const out: Record<string, ChatActionConfig> = {};
+  if (!defs) return out;
+  for (const def of defs) {
+    const label = pickLocalizedText(def.label, locale, fallbackLocales);
+    if (!label) continue;
+    const message = pickLocalizedText(def.message, locale, fallbackLocales) ?? label;
+    out[def.name] = { label, message };
+  }
+  return out;
+}
 
 function resolveMessageAction(msg: Msg | undefined, actions?: Record<string, ChatActionConfig>): string | undefined {
   if (!msg || !actions) return undefined;
@@ -234,21 +327,51 @@ export function ChatWidget({
   onEvent,
   contact,
   enableLocation = false,
-  enableHandoff = true,
+  enableHandoff,
   hidden = false,
   actions,
   icons,
   children,
 }: ChatWidgetProps) {
-  const strings = resolveChatStrings(locale, stringOverrides, assistantName, contact?.phone);
+  const baseApiUrl = apiUrl.replace(/\/+$/, "");
+  const [serverConfig, setServerConfig] = useState<ChatServerConfig | null>(null);
+
+  useEffect(() => {
+    if (hidden || !baseApiUrl) return;
+    const controller = new AbortController();
+    let active = true;
+    void fetch(`${baseApiUrl}/chat/config`, { signal: controller.signal })
+      .then(async (res) => {
+        if (!res.ok || !res.headers.get("content-type")?.includes("application/json")) return null;
+        return parseServerConfig(await res.json());
+      })
+      .then((parsed) => {
+        if (active && parsed) setServerConfig(parsed);
+      })
+      .catch(() => {
+        // Older backends without GET /chat/config keep working with explicit props and defaults.
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [baseApiUrl, hidden]);
+
+  const effectiveLocale = locale?.trim() || serverConfig?.locales?.[0] || "en";
+  const effectiveEnableHandoff = enableHandoff !== undefined ? enableHandoff : (serverConfig?.enableHandoff ?? true);
+  const serverActions = resolveServerActions(serverConfig?.actions, effectiveLocale, serverConfig?.locales);
+  const resolvedActions: Record<string, ChatActionConfig> | undefined =
+    actions || Object.keys(serverActions).length > 0 ? { ...serverActions, ...actions } : undefined;
+
+  const strings = resolveChatStrings(effectiveLocale, stringOverrides, assistantName, contact?.phone);
   const stringsRef = useRef(strings);
   useEffect(() => {
     stringsRef.current = strings;
   }, [strings]);
-  const actionsRef = useRef(actions);
+  const actionsRef = useRef(resolvedActions);
   useEffect(() => {
-    actionsRef.current = actions;
-  }, [actions]);
+    actionsRef.current = resolvedActions;
+  }, [resolvedActions]);
 
   const [open, setOpen] = useState(false);
   const isOpen = open && !hidden;
@@ -306,7 +429,7 @@ export function ChatWidget({
     const startedSeq = mutationSeq.current;
     const startedRev = latestConversation()?.rev ?? 0;
     try {
-      const res = await fetch(`${apiUrl}/chat/${id}/messages`, { cache: "no-store" });
+      const res = await fetch(`${baseApiUrl}/chat/${id}/messages`, { cache: "no-store" });
       if (!res.ok) return;
       const data = (await res.json()) as {
         mode?: unknown;
@@ -400,7 +523,7 @@ export function ChatWidget({
     } catch {
       // Keep local transcript usable when offline or before a session exists on the server.
     }
-  }, [apiUrl, latestConversation, saveConversation, storageKey]);
+  }, [baseApiUrl, latestConversation, saveConversation, storageKey]);
 
   const openChat = () => {
     setOpen(true);
@@ -498,7 +621,7 @@ export function ChatWidget({
       conversationRef.current?.seen ?? 0,
       conversationRef.current?.syncedMaxId ?? 0,
     );
-    const events = new EventSource(`${apiUrl}/chat/${sessionId}/events?after=${afterId}`);
+    const events = new EventSource(`${baseApiUrl}/chat/${sessionId}/events?after=${afterId}`);
     events.addEventListener("mode", (e) => {
       const { mode: targetMode } = JSON.parse(e.data);
       void remember(sessionId, (saved) => withMode(saved, targetMode));
@@ -512,7 +635,7 @@ export function ChatWidget({
           : { ...saved, msgs: [...saved.msgs, { role: "agent", content, id }] });
     });
     return () => events.close();
-  }, [apiUrl, hidden, started, sessionId, remember, withMode]);
+  }, [baseApiUrl, hidden, started, sessionId, remember, withMode]);
 
   useEffect(() => {
     if (isOpen) logRef.current?.scrollTo({ top: logRef.current.scrollHeight });
@@ -642,12 +765,12 @@ export function ChatWidget({
       return { ...saved, msgs: updatedMsgs };
     });
     try {
-      const res = await fetch(`${apiUrl}/chat`, {
+      const res = await fetch(`${baseApiUrl}/chat`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           sessionId: activeSessionId,
-          locale,
+          locale: effectiveLocale,
           clientMessageId,
           // the support team's replies count as the service side, so the AI knows what they said;
           // the API caps every message at MAX_CHARS, so long replies are cut and the chat can go on
@@ -693,8 +816,8 @@ export function ChatWidget({
         setPending({ sessionId: activeSessionId, msgs: [{ ...assistant, content: reply }] });
       }
       if (!reply) throw new Error("empty reply");
-      const actionHeader = res.headers.get("X-Chat-Action");
-      if (actionHeader && actionsRef.current && Object.hasOwn(actionsRef.current, actionHeader)) {
+      const actionHeader = res.headers.get("X-Chat-Action")?.trim();
+      if (actionHeader) {
         assistant = attachMessageAction(assistant, actionHeader, actionsRef.current);
       }
       await saveReply();
@@ -748,10 +871,10 @@ export function ChatWidget({
     setFailed("");
     try {
       const { sessionId: activeSessionId } = await startConversation();
-      const res = await fetch(`${apiUrl}/chat/handoff`, {
+      const res = await fetch(`${baseApiUrl}/chat/handoff`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sessionId: activeSessionId, locale }),
+        body: JSON.stringify({ sessionId: activeSessionId, locale: effectiveLocale }),
       });
       const limit = await chatLimitMessage(res);
       if (limit) {
@@ -806,9 +929,9 @@ export function ChatWidget({
     mode === "ai" &&
     lastReply?.role === "assistant" &&
     !pending
-      ? resolveMessageAction(lastReply, actions)
+      ? resolveMessageAction(lastReply, resolvedActions)
       : undefined;
-  const pendingAction = pendingActionKey && actions ? actions[pendingActionKey] : null;
+  const pendingAction = pendingActionKey && resolvedActions ? resolvedActions[pendingActionKey] : null;
 
   if (hidden) {
     return <>{typeof children === "function" ? children(null) : children}</>;
@@ -844,7 +967,7 @@ export function ChatWidget({
             <strong id="chat-title">{strings.title}</strong>
             <small>{mode === "human" ? strings.subHuman : strings.sub}</small>
           </div>
-          {enableHandoff && mode === "ai" && !handoffUnavailable && (
+          {effectiveEnableHandoff && mode === "ai" && !handoffUnavailable && (
             <button type="button" className="chat-human" onClick={askForPerson} disabled={busy}>{strings.human}</button>
           )}
           <button type="button" className="chat-x" aria-label={strings.close} onClick={close}>
