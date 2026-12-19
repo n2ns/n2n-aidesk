@@ -357,3 +357,84 @@ test("item 8: telegramAgent trims supportChatId", { skip: !dbUrl }, async (t) =>
   const { rows } = await s.pool.query("SELECT content FROM chat_messages WHERE session_id = $1 AND role = 'agent'", [sessionId]);
   assert.deepEqual(rows.map((r) => r.content), ["Reply in a trimmed group"]);
 });
+
+test("item 9: the webhook answers 401 to a missing or wrong secret and stores nothing", { skip: !dbUrl }, async (t) => {
+  const s = await setup(t);
+  const update = s.privateMessage(9001, 901, { text: "/start" });
+  assert.equal((await s.post(update, "wrong-secret")).statusCode, 401);
+  const missing = await s.app.inject({ method: "POST", url: "/telegram/webhook", payload: update });
+  assert.equal(missing.statusCode, 401);
+  const { rows } = await s.pool.query("SELECT 1 FROM chat_telegram_inbound");
+  assert.equal(rows.length, 0);
+  assert.deepEqual(s.sent, []);
+});
+
+test("item 9: an anonymous admin's reply is stored with a reminder; other sender_chat posts and bots are ignored", { skip: !dbUrl }, async (t) => {
+  const s = await setup(t);
+  const sessionId = await s.humanSession(91);
+  const anonymous = { from: { id: 1087968824, is_bot: true, username: "GroupAnonymousBot" }, sender_chat: { id: SUPPORT, type: "supergroup" } };
+  assert.equal((await s.post(s.topicMessage(9101, 91, { ...anonymous, text: "Anonymous reply" }))).statusCode, 200);
+  assert.equal((await s.post(s.topicMessage(9102, 91, { from: { id: 136817688, is_bot: true, username: "Channel_Bot" }, sender_chat: { id: -100123, type: "channel" }, text: "From a channel" }))).statusCode, 200);
+  assert.equal((await s.post(s.topicMessage(9103, 91, { from: { id: 77, is_bot: true, username: "other_bot" }, text: "From a bot" }))).statusCode, 200);
+  const { rows } = await s.pool.query("SELECT content FROM chat_messages WHERE session_id = $1 AND role = 'agent'", [sessionId]);
+  assert.deepEqual(rows.map((r) => r.content), ["Anonymous reply"]);
+  assert.deepEqual(s.sent.filter((m) => m.chatId === String(SUPPORT)).map((m) => m.text), [TELEGRAM_NOTICES.en.anonymousAdminReminder]);
+});
+
+test("item 9: onReady starts the retry sweep and onClose stops it", { skip: !dbUrl }, async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  // the first send to each chat fails
+  const failed = new Set<unknown>();
+  const s = await setup(t, {
+    respond: (method, body) => method === "sendMessage" && !failed.has(body.chat_id) && failed.add(body.chat_id)
+      ? new Response(JSON.stringify({ ok: false, error_code: 503, description: "Service Unavailable" }), { status: 503 })
+      : undefined,
+  });
+  const pause = () => new Promise((resolve) => setImmediate(resolve)).then(() => new Promise((resolve) => setTimeout(resolve, 200)));
+  const status = async (id: number) =>
+    (await s.pool.query<{ status: string }>("SELECT status FROM chat_telegram_inbound WHERE telegram_update_id = $1", [id])).rows[0].status;
+  await s.post(s.privateMessage(9201, 921, { text: "/start" }));
+  assert.equal(await status(9201), "pending");
+  await s.pool.query("UPDATE chat_telegram_inbound SET next_attempt_at = now()");
+  t.mock.timers.tick(5_000);
+  await pause();
+  assert.equal(await status(9201), "done", "the sweep retried the update while the app is up");
+  assert.deepEqual(s.sent.map((m) => m.text), [TELEGRAM_BOT_TEXTS.welcome.en]);
+
+  await s.post(s.privateMessage(9202, 922, { text: "/start" }));
+  assert.equal(await status(9202), "pending");
+  await s.app.close();
+  await s.pool.query("UPDATE chat_telegram_inbound SET next_attempt_at = now()");
+  t.mock.timers.tick(15_000);
+  await pause();
+  assert.equal(await status(9202), "pending", "no sweep after the app closed");
+});
+
+test("item 9: finishInbound and failInbound of an expired lease leave a newer attempt alone", { skip: !dbUrl }, async (t) => {
+  const s = await setup(t);
+  const { createTelegramStore } = await import("../dist/store.js");
+  const store = createTelegramStore(s.pool, { bumpSessionEpoch: () => 1, emit: () => {} });
+  await store.storeInbound(9301, { update_id: 9301 });
+  assert.equal((await store.claimInbound(9301, 5, false))?.attempts, 1);
+  await s.pool.query("UPDATE chat_telegram_inbound SET locked_until = now() - interval '1 second'");
+  assert.equal((await store.claimInbound(9301, 5, false))?.attempts, 2);
+  await store.finishInbound(9301, 1);
+  assert.equal(await store.failInbound(9301, "stale", 1), false);
+  const { rows: [row] } = await s.pool.query("SELECT status, last_error, locked_until > now() AS locked FROM chat_telegram_inbound");
+  assert.deepEqual(row, { status: "pending", last_error: null, locked: true });
+  await store.finishInbound(9301, 2);
+  const { rows: [done] } = await s.pool.query("SELECT status FROM chat_telegram_inbound");
+  assert.equal(done.status, "done");
+});
+
+test("item 9: a chat with only the customer role ignores support-group messages", { skip: !dbUrl }, async (t) => {
+  const s = await setup(t, { agent: false });
+  const sessionId = await s.humanSession(95);
+  assert.equal((await s.post(s.topicMessage(9501, 95, { text: "Staff reply" }))).statusCode, 200);
+  assert.equal((await s.post(s.topicMessage(9502, 95, { text: "/close" }))).statusCode, 200);
+  assert.equal((await s.post(s.topicMessage(9503, 95, { photo: [{ file_id: "f" }] }))).statusCode, 200);
+  const { rows } = await s.pool.query("SELECT 1 FROM chat_messages WHERE session_id = $1", [sessionId]);
+  assert.equal(rows.length, 0);
+  assert.equal(await s.modeOf(sessionId), "human");
+  assert.deepEqual(s.sent, []);
+});
