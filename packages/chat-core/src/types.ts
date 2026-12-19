@@ -29,6 +29,12 @@ export type ChatMessage = { role: "user" | "assistant"; content: string };
 // A function the model may call. `parameters` is a JSON Schema object, passed to the model unchanged.
 export type ToolSpec = { name: string; description: string; parameters: Record<string, unknown> };
 
+// The site's tools (from its MCP server or OpenAPI document), offered to the model.
+export interface ToolProvider {
+  list(signal: AbortSignal): Promise<ToolSpec[]>;              // 网站提供的工具（名称、说明、参数 JSON Schema）
+  call(name: string, args: unknown, signal: AbortSignal): Promise<string>; // 返回给模型的文本结果，失败时抛错
+}
+
 // One complete tool call as the model sent it; `args` is the raw JSON argument text.
 export type ToolCall = { name: string; args: string };
 
