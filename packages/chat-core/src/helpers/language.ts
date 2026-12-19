@@ -98,6 +98,14 @@ export function createScriptLanguageDetector(
       if (hasDistinctKana && baseTag(safeFallback) === "zh") {
         return matchedNonLatin.find((locale) => baseTag(locale) === "ja")!;
       }
+      // Han-only text without kana preserves a Japanese session locale when both zh and ja are configured.
+      if (
+        !hasDistinctKana &&
+        baseTag(safeFallback) === "ja" &&
+        matchedNonLatin.every((locale) => baseTag(locale) === "zh")
+      ) {
+        return safeFallback;
+      }
       if (matchedNonLatin.includes(safeFallback)) return safeFallback;
       return matchedNonLatin[0];
     }

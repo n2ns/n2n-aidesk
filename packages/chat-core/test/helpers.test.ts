@@ -139,6 +139,18 @@ test("createScriptLanguageDetector detects configured scripts and falls back saf
   assert.equal(cyrillic("Привет", "ru"), "ru");
 });
 
+test("createScriptLanguageDetector preserves ja or zh on Han-only text when both are configured", () => {
+  const detect = createScriptLanguageDetector(["en", "zh", "ja"]);
+  assert.equal(detect("営業時間", "ja"), "ja");
+  assert.equal(detect("营业时间", "zh"), "zh");
+  assert.equal(detect("营业时间", "en"), "zh");
+  assert.equal(detect("こんにちは、営業時間", "zh"), "ja");
+
+  const regional = createScriptLanguageDetector(["en", "zh-CN", "ja-JP"]);
+  assert.equal(regional("電話番号", "ja-JP"), "ja-JP");
+  assert.equal(regional("电话号码", "zh-CN"), "zh-CN");
+});
+
 test("inLanguage verifies prose script while ignoring URLs, quotes, and embedded names", () => {
   assert.equal(inLanguage("We are open from 9am to 6pm. See https://example.com/zh", "en"), true);
   assert.equal(inLanguage("Our office near 东京塔 is open today.", "en"), true);
