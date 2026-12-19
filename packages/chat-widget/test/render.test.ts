@@ -2,11 +2,11 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { test } from "node:test";
-import { createElement } from "react";
+import { createElement, type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { ChatWidget } from "../dist/index.js";
+import { ChatWidget, type ChatStrings, type ChatWidgetProps } from "../dist/index.js";
 
-const strings = {
+const strings: ChatStrings = {
   open: "Open support",
   openUnread: (count) => `Open support (${count})`,
   close: "Close support",
@@ -35,18 +35,15 @@ const strings = {
 
 test("ChatWidget renders strings from props, expected class names, header slot, and optional location", () => {
   const withLocation = renderToStaticMarkup(
-    createElement(
-      ChatWidget,
-      {
-        apiUrl: "https://example.invalid/api",
-        locale: "en",
-        strings,
-        storageKey: "acme-chat",
-        enableLocation: true,
-        actions: { "confirm-order": { label: "Confirm order" } },
-      },
-      (headerLauncher) => createElement("header", { className: "site-header" }, headerLauncher),
-    ),
+    createElement(ChatWidget, {
+      apiUrl: "https://example.invalid/api",
+      locale: "en",
+      strings,
+      storageKey: "acme-chat",
+      enableLocation: true,
+      actions: { "confirm-order": { label: "Confirm order" } },
+      children: (headerLauncher) => createElement("header", { className: "site-header" }, headerLauncher),
+    }),
   );
 
   for (const text of [
@@ -122,22 +119,21 @@ test("ChatWidget uses built-in en/zh presets with assistantName, supports Partia
   assert.ok(!zhDefault.includes('class="chat-human"'), "human button should be hidden when enableHandoff is false");
 
   const hiddenMarkup = renderToStaticMarkup(
-    createElement(
-      ChatWidget,
-      {
-        apiUrl: "https://example.invalid/api",
-        locale: "en",
-        hidden: true,
-      },
-      (headerLauncher) => createElement("main", { className: "site-main" }, headerLauncher, "Page body"),
-    ),
+    createElement(ChatWidget, {
+      apiUrl: "https://example.invalid/api",
+      locale: "en",
+      hidden: true,
+      children: (headerLauncher) => createElement("main", { className: "site-main" }, headerLauncher, "Page body"),
+    }),
   );
   assert.ok(hiddenMarkup.includes("Page body"), "children must stay mounted when hidden is true");
   assert.ok(!hiddenMarkup.includes('class="chat-fab'), "launchers must be hidden when hidden is true");
   assert.ok(!hiddenMarkup.includes('class="chat-panel"'), "panel must be hidden when hidden is true");
 });
 
-function findElement(node, predicate) {
+type AnyElement = ReactElement<{ className?: string; onClick?: () => Promise<void> | void; children?: unknown }>;
+
+function findElement(node: unknown, predicate: (el: AnyElement) => boolean): AnyElement | null {
   if (!node || typeof node !== "object") return null;
   if (Array.isArray(node)) {
     for (const child of node) {
@@ -146,13 +142,14 @@ function findElement(node, predicate) {
     }
     return null;
   }
-  if (predicate(node)) return node;
-  return node.props?.children ? findElement(node.props.children, predicate) : null;
+  const el = node as AnyElement;
+  if (predicate(el)) return el;
+  return el.props?.children ? findElement(el.props.children, predicate) : null;
 }
 
 test("ChatWidget accepts only tel/https/http/mailto telHref schemes and falls back to default tel link", async () => {
-  const states = [];
-  const refs = [];
+  const states: unknown[] = [];
+  const refs: { current: unknown }[] = [];
   let stateIndex = 0;
   let refIndex = 0;
   const resetHooks = () => {
@@ -160,30 +157,31 @@ test("ChatWidget accepts only tel/https/http/mailto telHref schemes and falls ba
     refs.length = 0;
   };
   const reactHarness = {
-    useState(initial) {
+    useState(initial: unknown) {
       const idx = stateIndex++;
-      if (!(idx in states)) states[idx] = typeof initial === "function" ? initial() : initial;
+      if (!(idx in states)) states[idx] = typeof initial === "function" ? (initial as () => unknown)() : initial;
       return [
         states[idx],
-        (next) => {
-          states[idx] = typeof next === "function" ? next(states[idx]) : next;
+        (next: unknown) => {
+          states[idx] = typeof next === "function" ? (next as (prev: unknown) => unknown)(states[idx]) : next;
         },
       ];
     },
-    useRef(initial) {
+    useRef(initial: unknown) {
       const idx = refIndex++;
       if (!(idx in refs)) refs[idx] = { current: initial };
       return refs[idx];
     },
-    useCallback(fn) {
+    useCallback<T>(fn: T): T {
       return fn;
     },
     useEffect() {},
-    useSyncExternalStore(_sub, _get, getServer) {
+    useSyncExternalStore<T>(_sub: unknown, _get: unknown, getServer: () => T): T {
       return getServer();
     },
   };
-  globalThis.__chatWidgetTestReact = reactHarness;
+  const testGlobals = globalThis as Record<string, unknown>;
+  testGlobals.__chatWidgetTestReact = reactHarness;
 
   const hooks = registerHooks({
     resolve(specifier, context, nextResolve) {
@@ -217,14 +215,17 @@ test("ChatWidget accepts only tel/https/http/mailto telHref schemes and falls ba
   };
 
   try {
-    const { ChatWidget: InteractiveChatWidget } = await import("../dist/ChatWidget.js?test-hooks");
+    const modPath = "../dist/ChatWidget.js?test-hooks";
+    const { ChatWidget: InteractiveChatWidget } = (await import(modPath)) as {
+      ChatWidget: (props: ChatWidgetProps) => ReactElement;
+    };
     const phone = "+1 (555) 010-9999";
     const expectedFallback = "tel:+15550109999";
     const errorStrings = { ...strings, humanError: `Please call ${phone} for help.` };
 
-    const renderErrorMarkup = async (telHref) => {
+    const renderErrorMarkup = async (telHref?: (p: string) => string) => {
       resetHooks();
-      const props = {
+      const props: ChatWidgetProps = {
         apiUrl: "https://example.invalid/api",
         locale: "en",
         strings: errorStrings,
@@ -265,7 +266,7 @@ test("ChatWidget accepts only tel/https/http/mailto telHref schemes and falls ba
       );
     }
 
-    const allowedCases = [
+    const allowedCases: [string, string][] = [
       ["tel:+15550109999", "tel:+15550109999"],
       ["TEL:+1-555-010-9999", "TEL:+1-555-010-9999"],
       ["https://example.invalid/call", "https://example.invalid/call"],
@@ -285,7 +286,7 @@ test("ChatWidget accepts only tel/https/http/mailto telHref schemes and falls ba
     }
   } finally {
     globalThis.fetch = originalFetch;
-    delete globalThis.__chatWidgetTestReact;
+    delete testGlobals.__chatWidgetTestReact;
     hooks.deregister();
   }
 });

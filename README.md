@@ -165,7 +165,7 @@ Requires Node.js 24 or later. Run everything from the repository root:
 ```bash
 npm ci
 npm run build      # all 7 packages in dependency order
-npm run typecheck  # chat-core (including examples), chat-embed, chat-admin, chat-eval
+npm run typecheck  # all 7 packages (including tests) and examples
 npm test           # unit tests of every package; database tests are skipped
 
 # Full integration tests against 3 empty PostgreSQL databases

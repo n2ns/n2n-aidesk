@@ -32,7 +32,8 @@
   },
   "scripts": {
     "build": "tsc && cp src/styles.css dist/styles.css",
-    "test": "node --test \"test/*.test.mjs\""
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "test": "node --test \"test/*.test.ts\""
   },
   "peerDependencies": {
     "react": "^19.0.0",

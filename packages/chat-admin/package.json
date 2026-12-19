@@ -41,7 +41,7 @@
   },
   "scripts": {
     "build": "tsc && cp src/styles.css dist/styles.css",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
     "test": "node --test --test-force-exit \"test/*.test.ts\""
   },
   "dependencies": {

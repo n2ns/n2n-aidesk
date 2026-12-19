@@ -194,7 +194,8 @@ test("runEvalSuite executes single-turn & multi-turn scenarios, filters with onl
     assert.equal(summary.tokens.total, summary.tokens.prompt + summary.tokens.completion);
     assert.deepEqual(seenHistories.filter((n) => n === 2).length, 2);
 
-    assert.ok(summary.reports?.markdown && summary.reports?.json);
+    assert.ok(summary.reports);
+    assert.ok(summary.reports.markdown && summary.reports.json);
     const md = readFileSync(summary.reports.markdown, "utf8");
     const jsonRaw = readFileSync(summary.reports.json, "utf8");
     assert.equal(md, formatMarkdownReport(summary));
@@ -324,7 +325,8 @@ test("runEvalSuite runs case checks once when turns is empty with input and avoi
       cases: [{ id: "second-run", topic: "faq", input: "Hi" }],
       runCase: async () => ({ text: "Hello" }),
     });
-    assert.ok(first.reports && second.reports);
+    assert.ok(first.reports);
+    assert.ok(second.reports);
     assert.notEqual(first.reports.markdown, second.reports.markdown, "back-to-back runs must not overwrite markdown report");
     assert.notEqual(first.reports.json, second.reports.json, "back-to-back runs must not overwrite json report");
     assert.equal(JSON.parse(readFileSync(first.reports.json, "utf8")).results[0].caseId, "empty-turns-fallback");

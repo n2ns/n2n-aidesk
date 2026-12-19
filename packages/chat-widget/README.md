@@ -79,7 +79,7 @@ npm run build -w packages/chat-widget
 npm test -w packages/chat-widget
 ```
 
-`test/render.test.mjs` checks server-side rendering, built-in `en`/`zh` presets, `enableHandoff`, `hidden`, and contact URL sanitization; `test/interaction.test.mjs` mounts the built widget in a `happy-dom` document with a fake `fetch` and `EventSource` and covers sending, retries with `clientMessageId`, SSE mode and agent messages, the human button, `hidden` / `enableHandoff` behavior, and cross-tab updates.
+`test/render.test.ts` checks server-side rendering, built-in `en`/`zh` presets, `enableHandoff`, `hidden`, and contact URL sanitization; `test/interaction.test.ts` mounts the built widget in a `happy-dom` document with a fake `fetch` and `EventSource` and covers sending, retries with `clientMessageId`, SSE mode and agent messages, the human button, `409 chat_handoff_unavailable`, `hidden` / `enableHandoff` behavior, and cross-tab updates.
 
 ## License
 

@@ -18,6 +18,9 @@ const testDatabaseUrl = process.env.CHAT_ADMIN_TEST_DATABASE_URL ?? process.env.
 test("getSession returns null without querying DB when id is not a UUID", async () => {
   let called = false;
   const db: ChatDb = {
+    async connect() {
+      throw new Error("unexpected connect");
+    },
     async query() {
       called = true;
       return { rows: [], rowCount: 0 };
@@ -28,7 +31,14 @@ test("getSession returns null without querying DB when id is not a UUID", async 
 });
 
 test("chatAdminRoutes rejects missing, empty, or non-function preHandler", async () => {
-  const db: ChatDb = { async query() { return { rows: [], rowCount: 0 }; } };
+  const db: ChatDb = {
+    async connect() {
+      throw new Error("unexpected connect");
+    },
+    async query() {
+      return { rows: [], rowCount: 0 };
+    },
+  };
 
   for (const invalid of [undefined, [], [null], "not-a-fn"]) {
     assert.throws(
@@ -45,6 +55,9 @@ test("chatAdminRoutes enforces host preHandler, serves GET /sessions and GET /se
   const last = new Date("2026-01-10T08:05:00Z");
 
   const db: ChatDb = {
+    async connect() {
+      throw new Error("unexpected connect");
+    },
     async query(sql) {
       if (sql.includes("count(*)::int AS total")) {
         return { rows: [{ total: 1 } as never], rowCount: 1 };
