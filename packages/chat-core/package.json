@@ -76,6 +76,9 @@
     "typecheck": "tsc --noEmit && tsc -p tsconfig.examples.json --noEmit && tsc -p tsconfig.test.json",
     "test": "node --test --test-force-exit \"test/*.test.ts\""
   },
+  "dependencies": {
+    "ajv": "^8.20.0"
+  },
   "peerDependencies": {
     "pg": "^8.0.0"
   },

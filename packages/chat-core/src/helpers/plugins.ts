@@ -1,3 +1,5 @@
+import AjvModule, { type ValidateFunction } from "ajv";
+import Ajv2020Module from "ajv/dist/2020.js";
 import type {
   ChatMessage,
   ContactRules,
@@ -68,6 +70,64 @@ export const BASIC_TURN_TEXTS: Record<BuiltinLocale, BasicTurnLocaleTexts> = {
 };
 
 const DEFAULT_MAX_TOOL_ROUNDS = 5;
+const DEFAULT_MAX_TOOL_CALLS_PER_ROUND = 5;
+const DEFAULT_TOOL_TIMEOUT_MS = 60_000;
+// Must stay strictly below chat-core's default 120s session lock timeout.
+const MAX_TOOL_TIMEOUT_MS = 120_000;
+const MAX_TOOL_ERROR_CHARS = 300;
+
+type AjvCtor = new (opts?: Record<string, unknown>) => {
+  compile(schema: Record<string, unknown>): ValidateFunction;
+  errorsText(errors?: ValidateFunction["errors"]): string;
+};
+
+const Ajv7Ctor = ((AjvModule as unknown as { default?: AjvCtor }).default ?? AjvModule) as unknown as AjvCtor;
+const Ajv2020Ctor = ((Ajv2020Module as unknown as { default?: AjvCtor }).default ?? Ajv2020Module) as unknown as AjvCtor;
+
+const ajvDraft7 = new Ajv7Ctor({ allErrors: true, strict: false, validateFormats: false });
+const ajvDraft2020 = new Ajv2020Ctor({ allErrors: true, strict: false, validateFormats: false });
+const toolArgValidators = new WeakMap<Record<string, unknown>, { ajv: typeof ajvDraft7; validate: ValidateFunction }>();
+
+function truncateToolError(text: string, maxChars = MAX_TOOL_ERROR_CHARS): string {
+  const compact = text.replace(/\s+/g, " ").trim();
+  if (compact.length <= maxChars) return compact;
+  return `${compact.slice(0, Math.max(0, maxChars - 1))}…`;
+}
+
+function logTruncatedError(log: TurnInput["log"], err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const truncated = truncateToolError(raw);
+  log.error(new Error(truncated));
+  return truncated;
+}
+
+function validateArgsAgainstSchema(schema: Record<string, unknown>, args: unknown): string | null {
+  let entry = toolArgValidators.get(schema);
+  if (!entry) {
+    const rawSchemaUri = typeof schema.$schema === "string" ? schema.$schema : "";
+    const use2020 = rawSchemaUri.includes("2020-12");
+    const ajv = use2020 ? ajvDraft2020 : ajvDraft7;
+
+    const cleaned: Record<string, unknown> = { ...schema };
+    delete cleaned.$id;
+    if (rawSchemaUri && !use2020 && !rawSchemaUri.includes("draft-07")) {
+      delete cleaned.$schema;
+    }
+
+    let validate: ValidateFunction;
+    try {
+      validate = ajv.compile(cleaned);
+    } catch {
+      const fallback = { ...cleaned };
+      delete fallback.$schema;
+      validate = ajvDraft7.compile(fallback);
+    }
+    entry = { ajv, validate };
+    toolArgValidators.set(schema, entry);
+  }
+  if (entry.validate(args)) return null;
+  return entry.ajv.errorsText(entry.validate.errors);
+}
 
 function builtinLocale(locale: string): BuiltinLocale {
   return locale.toLowerCase().startsWith("zh") ? "zh" : "en";
@@ -103,6 +163,10 @@ export type BasicTurnPluginOptions = {
   toolProvider?: ToolProvider;
   // Maximum number of tool execution rounds per turn when toolProvider is set (default 5).
   maxToolRounds?: number;
+  // Maximum number of tool calls executed in a single round when toolProvider is set (default 5).
+  maxToolCallsPerRound?: number;
+  // Total wall-clock time budget in ms for the multi-round tool phase (default 60000; must be < 120000).
+  toolTimeoutMs?: number;
   // Custom handoff tool, or false to disable model-initiated handoff (for AI-only sites without an agent channel).
   handoffTool?: ToolSpec | false;
   // Treat replies announcing a transfer without calling transfer_to_human as handoffs (defaults to true, or false when handoffTool is false).
@@ -128,14 +192,24 @@ export type BasicTurnPluginOptions = {
 
 // Creates a ready-to-use TurnPlugin with built-in en/zh texts so a site can start with just a system prompt.
 export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlugin {
-  if (options.tools?.length && !options.finalize && !options.toolProvider) {
+  if (options.tools?.length && !options.finalize) {
     throw new Error(
-      "createBasicTurnPlugin: custom `tools` require a `finalize` handler (or `toolProvider`) to process tool calls (the default finalize ignores tool calls)",
+      "createBasicTurnPlugin: custom `tools` require a `finalize` handler to process tool calls (the default finalize ignores custom tools)",
     );
   }
   const maxToolRounds = options.maxToolRounds ?? DEFAULT_MAX_TOOL_ROUNDS;
   if (!Number.isInteger(maxToolRounds) || maxToolRounds < 1) {
     throw new Error("createBasicTurnPlugin: `maxToolRounds` must be a positive integer");
+  }
+  const maxToolCallsPerRound = options.maxToolCallsPerRound ?? DEFAULT_MAX_TOOL_CALLS_PER_ROUND;
+  if (!Number.isInteger(maxToolCallsPerRound) || maxToolCallsPerRound < 1) {
+    throw new Error("createBasicTurnPlugin: `maxToolCallsPerRound` must be a positive integer");
+  }
+  const toolTimeoutMs = options.toolTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS;
+  if (!Number.isFinite(toolTimeoutMs) || toolTimeoutMs < 1 || toolTimeoutMs >= MAX_TOOL_TIMEOUT_MS) {
+    throw new Error(
+      `createBasicTurnPlugin: \`toolTimeoutMs\` must be a positive number smaller than ${MAX_TOOL_TIMEOUT_MS}ms`,
+    );
   }
   const locales = options.locales?.length ? [...options.locales] : ["en"];
   const detectLocale = options.languageOf ?? createScriptLanguageDetector(locales);
@@ -144,7 +218,10 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
   const handoffTool = options.handoffTool === false ? undefined : (options.handoffTool ?? TRANSFER_TO_HUMAN_TOOL);
   const detectAnnounced = options.detectAnnouncedHandoff ?? handoffTool !== undefined;
   const selectCalls = options.selectCalls ?? ((_state: unknown, calls: ToolCall[]) => calls);
-  const turnRequests = new WeakMap<TurnInput, Omit<ModelRequest, "messages">>();
+  const turnMeta = new WeakMap<
+    TurnInput,
+    { baseReq: Omit<ModelRequest, "messages">; providerTools: Map<string, ToolSpec> }
+  >();
 
   const resolveSettings = async (): Promise<CoreChatSettings> => {
     if (typeof options.settings === "function") return await options.settings();
@@ -159,48 +236,84 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
     };
   };
 
-  const buildBaseModelRequest = async (turn: TurnInput, state: unknown): Promise<Omit<ModelRequest, "messages">> => {
+  const buildBaseModelRequest = async (
+    turn: TurnInput,
+    state: unknown,
+  ): Promise<{ baseReq: Omit<ModelRequest, "messages">; providerTools: Map<string, ToolSpec> }> => {
     const system = typeof options.system === "function" ? await options.system(turn, state) : options.system;
-    let providerTools: ToolSpec[] = [];
+    let listedTools: ToolSpec[] = [];
     if (options.toolProvider) {
       try {
-        providerTools = await options.toolProvider.list(turn.signal);
+        listedTools = await options.toolProvider.list(turn.signal);
       } catch (err) {
         if (turn.signal.aborted) throw err;
-        turn.log.error(err);
+        logTruncatedError(turn.log, err);
       }
     }
     const reserved = new Set<string>(handoffTool ? [handoffTool.name] : []);
     const mergedTools: ToolSpec[] = [...(handoffTool ? [handoffTool] : [])];
-    for (const tool of [...providerTools, ...(options.tools ?? [])]) {
+    const providerTools = new Map<string, ToolSpec>();
+    for (const tool of listedTools) {
+      if (reserved.has(tool.name)) continue;
+      reserved.add(tool.name);
+      providerTools.set(tool.name, tool);
+      mergedTools.push(tool);
+    }
+    for (const tool of options.tools ?? []) {
       if (reserved.has(tool.name)) continue;
       reserved.add(tool.name);
       mergedTools.push(tool);
     }
     return {
-      system,
-      ...(mergedTools.length > 0 ? { tools: mergedTools } : {}),
-      ...(handoffTool ? { handoffTool: handoffTool.name } : {}),
+      baseReq: {
+        system,
+        ...(mergedTools.length > 0 ? { tools: mergedTools } : {}),
+        ...(handoffTool ? { handoffTool: handoffTool.name } : {}),
+      },
+      providerTools,
     };
   };
 
-  async function executeToolCall(provider: ToolProvider, call: ToolCall, turn: TurnInput): Promise<string> {
+  async function executeToolCall(
+    provider: ToolProvider,
+    providerTools: Map<string, ToolSpec>,
+    call: ToolCall,
+    turn: TurnInput,
+    budgetSignal: AbortSignal,
+  ): Promise<string> {
+    const spec = providerTools.get(call.name);
+    if (!spec) {
+      return truncateToolError(`Error: tool "${call.name}" is not available`);
+    }
+
     let parsedArgs: unknown = {};
     if (call.args.trim() !== "") {
       try {
         parsedArgs = JSON.parse(call.args);
       } catch (err) {
-        turn.log.error(err);
-        return `Error: invalid JSON arguments for tool "${call.name}": ${err instanceof Error ? err.message : String(err)}`;
+        const detail = logTruncatedError(turn.log, err);
+        return truncateToolError(`Error: invalid JSON arguments for tool "${call.name}": ${detail}`);
       }
     }
+    if (typeof parsedArgs !== "object" || parsedArgs === null || Array.isArray(parsedArgs)) {
+      return truncateToolError(`Error: invalid arguments for tool "${call.name}": expected a JSON object`);
+    }
+
+    const validationError = validateArgsAgainstSchema(spec.parameters, parsedArgs);
+    if (validationError) {
+      return truncateToolError(`Error: invalid arguments for tool "${call.name}": ${validationError}`);
+    }
+
+    const callSignal = AbortSignal.any([turn.signal, budgetSignal]);
     try {
-      return await provider.call(call.name, parsedArgs, turn.signal);
+      return await provider.call(call.name, parsedArgs, callSignal);
     } catch (err) {
       if (turn.signal.aborted) throw err;
-      turn.log.error(err);
-      const detail = err instanceof Error ? err.message : String(err);
-      return `Error calling tool "${call.name}": ${detail}`;
+      if (budgetSignal.aborted) {
+        return "Error: tool execution time limit exceeded";
+      }
+      const detail = logTruncatedError(turn.log, err);
+      return truncateToolError(`Error calling tool "${call.name}": ${detail}`);
     }
   }
 
@@ -230,11 +343,14 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
     keepsPendingAction: options.keepsPendingAction ?? (() => false),
 
     modelRequest: async (turn, state) => {
-      const req = options.modelRequest
-        ? await options.modelRequest(turn, state)
-        : await buildBaseModelRequest(turn, state);
-      turnRequests.set(turn, req);
-      return req;
+      if (options.modelRequest) {
+        const req = await options.modelRequest(turn, state);
+        turnMeta.set(turn, { baseReq: req, providerTools: new Map() });
+        return req;
+      }
+      const meta = await buildBaseModelRequest(turn, state);
+      turnMeta.set(turn, meta);
+      return meta.baseReq;
     },
 
     selectCalls,
@@ -249,63 +365,84 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
         let ranTools = false;
 
         if (provider && !currentDraft.handoff && currentDraft.calls.length > 0) {
-          const baseReq = turnRequests.get(turn) ?? (await buildBaseModelRequest(turn, state));
+          const meta = turnMeta.get(turn) ?? (await buildBaseModelRequest(turn, state));
+          const { baseReq, providerTools } = meta;
           const messages: ChatMessage[] = [...turn.messages];
+          const deadline = Date.now() + toolTimeoutMs;
+          const budgetAc = new AbortController();
+          const budgetTimer = setTimeout(
+            () => budgetAc.abort(new Error("Tool execution time limit exceeded")),
+            toolTimeoutMs,
+          );
 
-          for (let round = 0; round < maxToolRounds && currentDraft.calls.length > 0 && !currentDraft.handoff; round++) {
-            if (turn.signal.aborted) break;
-            ranTools = true;
-            const normalizedCalls: ToolCall[] = currentDraft.calls.map((call, idx) => ({
-              id: call.id || `call_${round + 1}_${idx + 1}`,
-              name: call.name,
-              args: call.args,
-            }));
-            messages.push({
-              role: "assistant",
-              content: currentDraft.text,
-              tool_calls: normalizedCalls,
-            });
-
-            for (const call of normalizedCalls) {
-              const result = await executeToolCall(provider, call, turn);
+          try {
+            for (let round = 0; round < maxToolRounds && currentDraft.calls.length > 0 && !currentDraft.handoff; round++) {
+              if (turn.signal.aborted) break;
+              ranTools = true;
+              const normalizedCalls: ToolCall[] = currentDraft.calls.map((call, idx) => ({
+                id: call.id || `call_${round + 1}_${idx + 1}`,
+                name: call.name,
+                args: call.args,
+              }));
               messages.push({
-                role: "tool",
-                tool_call_id: call.id,
-                content: result,
+                role: "assistant",
+                content: currentDraft.text,
+                tool_calls: normalizedCalls,
               });
-            }
 
-            // On the final allowed round, drop site tools so the model answers with the gathered tool results.
-            const isFinalRound = round === maxToolRounds - 1;
-            const followUpReq: ModelRequest = isFinalRound
-              ? {
-                  system: baseReq.system,
-                  messages,
-                  ...(handoffTool ? { tools: [handoffTool], handoffTool: handoffTool.name } : {}),
+              for (let i = 0; i < normalizedCalls.length; i++) {
+                const call = normalizedCalls[i];
+                let result: string;
+                if (i >= maxToolCallsPerRound) {
+                  result = `Error: exceeded maximum of ${maxToolCallsPerRound} tool calls in a single round`;
+                } else if (budgetAc.signal.aborted || Date.now() >= deadline) {
+                  result = "Error: tool execution time limit exceeded";
+                } else {
+                  result = await executeToolCall(provider, providerTools, call, turn, budgetAc.signal);
                 }
-              : { ...baseReq, messages };
-
-            let roundText = "";
-            let roundHandoff = false;
-            let roundCalls: ToolCall[] = [];
-            try {
-              const stream = await turn.llm.stream(followUpReq, turn.signal);
-              for await (const event of stream) {
-                if (event.type === "text") roundText += event.text;
-                else if (event.type === "handoff") roundHandoff = true;
-                else if (event.type === "tools") roundCalls.push(...selectCalls(state, event.calls));
-                else if (event.type === "usage") {
-                  extraPrompt += event.prompt;
-                  extraCompletion += event.completion;
-                }
+                messages.push({
+                  role: "tool",
+                  tool_call_id: call.id,
+                  content: result,
+                });
               }
-            } catch (err) {
-              if (turn.signal.aborted) throw err;
-              turn.log.error(err);
-              currentDraft = { text: "", handoff: false, calls: [] };
-              break;
+
+              // On the final allowed round or once the tool-phase budget expires, drop site tools so the model answers.
+              const budgetExhausted = budgetAc.signal.aborted || Date.now() >= deadline;
+              const isFinalRound = round === maxToolRounds - 1 || budgetExhausted;
+              const followUpReq: ModelRequest = isFinalRound
+                ? {
+                    system: baseReq.system,
+                    messages,
+                    ...(handoffTool ? { tools: [handoffTool], handoffTool: handoffTool.name } : {}),
+                  }
+                : { ...baseReq, messages };
+
+              let roundText = "";
+              let roundHandoff = false;
+              let roundCalls: ToolCall[] = [];
+              try {
+                const stream = await turn.llm.stream(followUpReq, turn.signal);
+                for await (const event of stream) {
+                  if (event.type === "text") roundText += event.text;
+                  else if (event.type === "handoff") roundHandoff = true;
+                  else if (event.type === "tools") roundCalls.push(...selectCalls(state, event.calls));
+                  else if (event.type === "usage") {
+                    extraPrompt += event.prompt;
+                    extraCompletion += event.completion;
+                  }
+                }
+              } catch (err) {
+                if (turn.signal.aborted) throw err;
+                logTruncatedError(turn.log, err);
+                currentDraft = { text: "", handoff: false, calls: [] };
+                break;
+              }
+              currentDraft = { text: roundText, handoff: roundHandoff, calls: isFinalRound ? [] : roundCalls };
+              if (isFinalRound) break;
             }
-            currentDraft = { text: roundText, handoff: roundHandoff, calls: roundCalls };
+          } finally {
+            clearTimeout(budgetTimer);
           }
         }
 

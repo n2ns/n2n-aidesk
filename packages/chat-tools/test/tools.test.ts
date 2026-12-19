@@ -184,7 +184,11 @@ test("createMcpToolProvider lists and calls tools over Streamable HTTP with Bear
 });
 
 test("createMcpToolProvider blocks cross-origin redirects and enforces timeout", async () => {
-  const otherOrigin = await startServer((_req, res) => {
+  let otherOriginHits = 0;
+  const otherOriginAuthHeaders: Array<string | undefined> = [];
+  const otherOrigin = await startServer((req, res) => {
+    otherOriginHits++;
+    otherOriginAuthHeaders.push(req.headers.authorization);
     res.statusCode = 200;
     res.end("stolen");
   });
@@ -213,6 +217,8 @@ test("createMcpToolProvider blocks cross-origin redirects and enforces timeout",
       () => redirectProvider.list(new AbortController().signal),
       /origin/i,
     );
+    assert.equal(otherOriginHits, 0, "cross-origin redirect target must never be contacted");
+    assert.deepEqual(otherOriginAuthHeaders, [], "Authorization header must never leak to another origin");
     await assert.rejects(
       () => slowProvider.list(new AbortController().signal),
       /abort|timeout|timed out/i,
@@ -521,6 +527,152 @@ test("review fixes: MCP concurrent connect survives single-caller abort and redi
       /embedded credentials/i,
     );
   } finally {
+    await srv.close();
+  }
+});
+
+test("independent review findings 1, 2, 4, 5, 6 in chat-tools", async () => {
+  const secret = "review-secret-2";
+  let mcpCallRequests = 0;
+  let openApiRequests = 0;
+  const longBody = "X".repeat(2000);
+
+  const srv = await startServer(async (req, res) => {
+    if (!verifyBearer(req, secret)) {
+      res.writeHead(401, { "content-type": "text/plain" });
+      res.end("unauthorized");
+      return;
+    }
+
+    if (req.url === "/mcp-500") {
+      res.writeHead(500, { "content-type": "text/plain" });
+      res.end(longBody);
+      return;
+    }
+
+    if (req.url === "/mcp" && req.method === "POST") {
+      const parsedBody = (await readJsonBody(req)) as { method?: string; params?: { name?: string } } | undefined;
+      if (parsedBody?.method === "tools/call") mcpCallRequests++;
+
+      const mcpServer = new Server({ name: "concurrent-review-mcp", version: "1.0.0" }, { capabilities: { tools: {} } });
+      mcpServer.setRequestHandler(ListToolsRequestSchema, async () => ({
+        tools: [
+          {
+            name: "slow_tool",
+            description: "Slow lookup",
+            inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false },
+          },
+          {
+            name: "rpc_fail_tool",
+            description: "Returns a JSON-RPC error",
+            inputSchema: { type: "object", properties: {} },
+          },
+        ],
+      }));
+      mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
+        if (request.params.name === "slow_tool") {
+          await new Promise((resolve) => setTimeout(resolve, 90));
+          return { content: [{ type: "text", text: `slow-ok:${String(request.params.arguments?.id ?? "")}` }] };
+        }
+        if (request.params.name === "rpc_fail_tool") {
+          throw new Error("invalid params on server");
+        }
+        throw new Error(`unknown tool: ${request.params.name}`);
+      });
+
+      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+      await mcpServer.connect(transport);
+      await transport.handleRequest(req, res, parsedBody);
+      return;
+    }
+
+    openApiRequests++;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ url: req.url }));
+  });
+
+  const mcpProvider = createMcpToolProvider({ url: `${srv.baseUrl}/mcp`, secret, timeoutMs: 5000 });
+  const mcp500Provider = createMcpToolProvider({ url: `${srv.baseUrl}/mcp-500`, secret, timeoutMs: 5000 });
+  const openApiProvider = createOpenApiToolProvider({
+    document: {
+      openapi: "3.1.0",
+      paths: {
+        "/{segment}": {
+          get: {
+            operationId: "getSegment",
+            parameters: [
+              { name: "segment", in: "path", required: true, schema: { type: "string" } },
+              { name: "filter", in: "query", schema: { type: "string" } },
+              { name: "X-Tag", in: "header", schema: { type: "string" } },
+            ],
+          },
+        },
+      },
+    },
+    baseUrl: `${srv.baseUrl}/api/v1`,
+    secret,
+  });
+
+  try {
+    const signal = new AbortController().signal;
+    await mcpProvider.list(signal);
+
+    // Finding 1: A runs a slow tool while B triggers a JSON-RPC error and C calls an unlisted tool.
+    // A must succeed and not be aborted by B/C.
+    const slowPromise = mcpProvider.call("slow_tool", { id: "A1" }, signal);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const rpcErrPromise = mcpProvider.call("rpc_fail_tool", {}, signal);
+    const unlistedPromise = mcpProvider.call("never_listed_tool", {}, signal);
+
+    const [slowRes, rpcErrRes, unlistedRes] = await Promise.allSettled([
+      slowPromise,
+      rpcErrPromise,
+      unlistedPromise,
+    ]);
+    assert.equal(rpcErrRes.status, "rejected");
+    assert.equal(unlistedRes.status, "rejected");
+    assert.equal(slowRes.status, "fulfilled", "in-flight slow tool call must survive another caller's JSON-RPC error");
+    if (slowRes.status === "fulfilled") {
+      assert.equal(slowRes.value, "slow-ok:A1");
+    }
+
+    // Finding 2 (MCP): unlisted tools and schema-invalid args are rejected locally without contacting the server.
+    const callsBefore = mcpCallRequests;
+    await assert.rejects(() => mcpProvider.call("unlisted_again", {}, signal), /not listed|unknown|not available/i);
+    await assert.rejects(() => mcpProvider.call("slow_tool", { id: 123 }, signal), /invalid|schema|string/i);
+    await assert.rejects(() => mcpProvider.call("slow_tool", {}, signal), /invalid|schema|required/i);
+    assert.equal(mcpCallRequests, callsBefore, "unlisted or schema-invalid MCP calls must not hit the site");
+
+    // Finding 4: MCP HTTP error body is truncated to <= 300 chars.
+    let httpErr: unknown;
+    try {
+      await mcp500Provider.list(signal);
+    } catch (err) {
+      httpErr = err;
+    }
+    assert.ok(httpErr instanceof Error);
+    assert.ok(httpErr.message.length <= 300, `expected MCP HTTP error <= 300 chars, got ${httpErr.message.length}`);
+
+    // Finding 5 & 6: OpenAPI rejects "." / ".." path segments and objects that would stringify to "[object Object]".
+    const openApiBefore = openApiRequests;
+    await assert.rejects(() => openApiProvider.call("getSegment", { segment: ".." }, signal), /path|invalid|segment/i);
+    await assert.rejects(() => openApiProvider.call("getSegment", { segment: "." }, signal), /path|invalid|segment/i);
+    await assert.rejects(
+      () => openApiProvider.call("getSegment", { segment: { evil: true } }, signal),
+      /invalid|schema|string|primitive/i,
+    );
+    await assert.rejects(
+      () => openApiProvider.call("getSegment", { segment: "ok", filter: { nested: 1 } }, signal),
+      /invalid|schema|string|primitive/i,
+    );
+    await assert.rejects(
+      () => openApiProvider.call("getSegment", { segment: "ok", "X-Tag": { nested: 1 } }, signal),
+      /invalid|schema|string|primitive/i,
+    );
+    assert.equal(openApiRequests, openApiBefore, "invalid OpenAPI path/param calls must not hit the site");
+  } finally {
+    await mcpProvider.close();
+    await mcp500Provider.close();
     await srv.close();
   }
 });

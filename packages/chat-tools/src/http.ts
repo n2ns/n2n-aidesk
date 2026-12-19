@@ -1,8 +1,73 @@
+import AjvModule, { type ValidateFunction } from "ajv";
+import Ajv2020Module from "ajv/dist/2020.js";
+
 export const DEFAULT_TIMEOUT_MS = 15_000;
 export const DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024; // 1 MiB
 export const DEFAULT_MAX_REDIRECTS = 5;
+export const MAX_ERROR_CHARS = 300;
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+type AjvCtor = new (opts?: Record<string, unknown>) => {
+  compile(schema: Record<string, unknown>): ValidateFunction;
+  errorsText(errors?: ValidateFunction["errors"]): string;
+};
+
+const Ajv7Ctor = ((AjvModule as unknown as { default?: AjvCtor }).default ?? AjvModule) as unknown as AjvCtor;
+const Ajv2020Ctor = ((Ajv2020Module as unknown as { default?: AjvCtor }).default ?? Ajv2020Module) as unknown as AjvCtor;
+
+const ajvDraft7 = new Ajv7Ctor({ allErrors: true, strict: false, validateFormats: false });
+const ajvDraft2020 = new Ajv2020Ctor({ allErrors: true, strict: false, validateFormats: false });
+const compiledValidators = new WeakMap<Record<string, unknown>, { ajv: typeof ajvDraft7; validate: ValidateFunction }>();
+
+export function truncateErrorMessage(message: string, maxChars = MAX_ERROR_CHARS): string {
+  const compact = message.replace(/\s+/g, " ").trim();
+  if (compact.length <= maxChars) return compact;
+  return `${compact.slice(0, Math.max(0, maxChars - 1))}…`;
+}
+
+export function truncateError(err: unknown, maxChars = MAX_ERROR_CHARS): Error {
+  const raw = err instanceof Error ? err.message : String(err);
+  const truncated = truncateErrorMessage(raw, maxChars);
+  if (err instanceof Error && err.message === truncated) return err;
+  return new Error(truncated);
+}
+
+function getValidator(schema: Record<string, unknown>): { ajv: typeof ajvDraft7; validate: ValidateFunction } {
+  const cached = compiledValidators.get(schema);
+  if (cached) return cached;
+
+  const rawSchemaUri = typeof schema.$schema === "string" ? schema.$schema : "";
+  const use2020 = rawSchemaUri.includes("2020-12");
+  const ajv = use2020 ? ajvDraft2020 : ajvDraft7;
+
+  const cleaned: Record<string, unknown> = { ...schema };
+  delete cleaned.$id;
+  if (rawSchemaUri && !use2020 && !rawSchemaUri.includes("draft-07")) {
+    delete cleaned.$schema;
+  }
+
+  let validate: ValidateFunction;
+  try {
+    validate = ajv.compile(cleaned);
+  } catch {
+    const fallback = { ...cleaned };
+    delete fallback.$schema;
+    validate = ajvDraft7.compile(fallback);
+  }
+
+  const entry = { ajv, validate };
+  compiledValidators.set(schema, entry);
+  return entry;
+}
+
+export function validateToolArgs(schema: Record<string, unknown>, args: unknown, toolName: string): void {
+  const { ajv, validate } = getValidator(schema);
+  if (!validate(args)) {
+    const reason = ajv.errorsText(validate.errors);
+    throw new Error(truncateErrorMessage(`Invalid arguments for tool "${toolName}": ${reason}`));
+  }
+}
 
 export function isLoopbackHost(hostname: string): boolean {
   const bare = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");

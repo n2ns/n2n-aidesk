@@ -37,7 +37,8 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",
-    "@n2ns/chat-core": "^0.1.0"
+    "@n2ns/chat-core": "^0.1.0",
+    "ajv": "^8.20.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

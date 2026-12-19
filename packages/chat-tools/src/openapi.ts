@@ -5,16 +5,17 @@ import {
   DEFAULT_MAX_REDIRECTS,
   DEFAULT_MAX_RESPONSE_BYTES,
   DEFAULT_TIMEOUT_MS,
+  truncateErrorMessage,
   validateOriginUrl,
   validatePositiveInt,
   validateSecret,
+  validateToolArgs,
 } from "./http.js";
 
 const HTTP_METHODS = ["get", "post", "put", "patch", "delete"] as const;
 type HttpMethod = (typeof HTTP_METHODS)[number];
 
 const FORBIDDEN_HEADER_PARAMS = new Set(["authorization", "host", "cookie", "proxy-authorization"]);
-const MAX_ERROR_SNIPPET = 300;
 
 export type OpenApiToolProviderOptions = {
   document: Record<string, unknown> | string;
@@ -253,13 +254,29 @@ function compileDocument(doc: Record<string, unknown>): Map<string, CompiledOper
   return operations;
 }
 
+function formatPrimitiveParam(value: unknown, paramName: string, location: "path" | "query" | "header"): string {
+  if (typeof value === "string") {
+    if (location === "header" && /[\r\n]/.test(value)) {
+      throw new Error(`Invalid header parameter "${paramName}": newlines are not allowed`);
+    }
+    return value;
+  }
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  if (typeof value === "boolean") return String(value);
+  throw new Error(`Invalid ${location} parameter "${paramName}": expected a primitive value`);
+}
+
 function buildOperationUrl(baseUrl: URL, pathTemplate: string, args: Record<string, unknown>): URL {
   const resolvedPath = pathTemplate.replace(/\{([^}]+)\}/g, (_, paramName: string) => {
     const raw = args[paramName];
     if (raw === undefined || raw === null || raw === "") {
       throw new Error(`Missing required path parameter "${paramName}"`);
     }
-    return encodeURIComponent(String(raw));
+    const str = formatPrimitiveParam(raw, paramName, "path");
+    if (str === "" || str === "." || str === "..") {
+      throw new Error(`Invalid path parameter "${paramName}": dot segments are not allowed`);
+    }
+    return encodeURIComponent(str);
   });
 
   const basePath = baseUrl.pathname.replace(/\/+$/, "");
@@ -267,6 +284,9 @@ function buildOperationUrl(baseUrl: URL, pathTemplate: string, args: Record<stri
   const target = new URL(baseUrl.origin);
   target.pathname = joinedPath;
   assertSameOrigin(target, baseUrl.origin, "OpenAPI request URL");
+  if (basePath !== "" && target.pathname !== basePath && !target.pathname.startsWith(`${basePath}/`)) {
+    throw new Error(`OpenAPI request path "${target.pathname}" escapes configured base path "${basePath}"`);
+  }
   return target;
 }
 
@@ -314,6 +334,7 @@ export function createOpenApiToolProvider(options: OpenApiToolProviderOptions): 
         throw new Error(`OpenAPI tool "${name}" arguments must be a JSON object`);
       }
       const args = (rawArgs ?? {}) as Record<string, unknown>;
+      validateToolArgs(op.spec.parameters, args, name);
 
       const url = buildOperationUrl(baseUrl, op.pathTemplate, args);
       const headers = new Headers({ Accept: "application/json, text/plain;q=0.9, */*;q=0.1" });
@@ -328,12 +349,14 @@ export function createOpenApiToolProvider(options: OpenApiToolProviderOptions): 
         }
         if (param.location === "query") {
           if (Array.isArray(value)) {
-            for (const item of value) url.searchParams.append(param.name, String(item));
+            for (const item of value) {
+              url.searchParams.append(param.name, formatPrimitiveParam(item, param.name, "query"));
+            }
           } else {
-            url.searchParams.set(param.name, String(value));
+            url.searchParams.set(param.name, formatPrimitiveParam(value, param.name, "query"));
           }
         } else if (param.location === "header") {
-          headers.set(param.name, String(value));
+          headers.set(param.name, formatPrimitiveParam(value, param.name, "header"));
         }
       }
 
@@ -365,12 +388,9 @@ export function createOpenApiToolProvider(options: OpenApiToolProviderOptions): 
 
       const text = await response.text();
       if (!response.ok) {
-        const snippet = text.trim().slice(0, MAX_ERROR_SNIPPET);
-        throw new Error(
-          snippet
-            ? `OpenAPI tool "${name}" failed with HTTP ${response.status}: ${snippet}`
-            : `OpenAPI tool "${name}" failed with HTTP ${response.status}`,
-        );
+        const prefix = `OpenAPI tool "${name}" failed with HTTP ${response.status}`;
+        const detail = text.trim();
+        throw new Error(truncateErrorMessage(detail ? `${prefix}: ${detail}` : prefix));
       }
       return text;
     },

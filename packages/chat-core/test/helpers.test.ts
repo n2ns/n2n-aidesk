@@ -807,3 +807,398 @@ test("createBasicTurnPlugin executes multi-round ToolProvider calls with native 
   // Invalid maxToolRounds throws at construction time.
   assert.throws(() => createBasicTurnPlugin({ system: "Support", maxToolRounds: 0 }), /maxToolRounds/i);
 });
+
+test("independent review findings 2, 3, 4 in createBasicTurnPlugin", async () => {
+  const createMemoryDb = (): ChatDb => {
+    let nextId = 1;
+    return {
+      async connect() {
+        throw new Error("unexpected connect");
+      },
+      async query(sql) {
+        if (sql.includes("FROM chat_messages WHERE session_id = $1 ORDER BY id DESC LIMIT 1")) {
+          return { rows: [], rowCount: 0 };
+        }
+        if (sql.includes("INSERT INTO chat_messages")) {
+          return { rows: [{ id: String(++nextId) } as never], rowCount: 1 };
+        }
+        if (sql.includes("mode <> 'ai'")) {
+          return { rows: [{ mode: "ai", advanced: false } as never], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 0 };
+      },
+    };
+  };
+
+  const baseSession = {
+    id: "00000000-0000-4000-8000-000000000003",
+    channel: "web",
+    locale: "en",
+    mode: "ai" as const,
+    handoff_thread: null,
+    shared_location: null,
+    draft_version: null,
+  };
+
+  // Finding 2: custom `tools` without `finalize` must still throw even when `toolProvider` is set.
+  const dummyProvider: ToolProvider = { async list() { return []; }, async call() { return ""; } };
+  assert.throws(
+    () =>
+      createBasicTurnPlugin({
+        system: "Support",
+        toolProvider: dummyProvider,
+        tools: [{ name: "local_only", description: "Local tool", parameters: { type: "object", properties: {} } }],
+      }),
+    /finalize/i,
+  );
+
+  // Finding 3: invalid toolTimeoutMs (>= 120s lock timeout or <= 0) and invalid maxToolCallsPerRound throw.
+  assert.throws(
+    () => createBasicTurnPlugin({ system: "Support", toolProvider: dummyProvider, toolTimeoutMs: 120_000 }),
+    /toolTimeoutMs/i,
+  );
+  assert.throws(
+    () => createBasicTurnPlugin({ system: "Support", toolProvider: dummyProvider, toolTimeoutMs: 0 }),
+    /toolTimeoutMs/i,
+  );
+  assert.throws(
+    () => createBasicTurnPlugin({ system: "Support", toolProvider: dummyProvider, maxToolCallsPerRound: 0 }),
+    /maxToolCallsPerRound/i,
+  );
+
+  // Finding 2: unlisted tools, list() failures, and JSON-Schema-invalid args never call provider.call().
+  let siteCalls = 0;
+  const schemaProvider: ToolProvider = {
+    async list() {
+      return [
+        {
+          name: "get_order",
+          description: "Get order",
+          parameters: {
+            type: "object",
+            properties: { order_id: { type: "string", minLength: 1 } },
+            required: ["order_id"],
+            additionalProperties: false,
+          },
+        },
+      ];
+    },
+    async call(name, args) {
+      siteCalls++;
+      return JSON.stringify({ name, args });
+    },
+  };
+
+  const seenToolResults: string[] = [];
+  let schemaRound = 0;
+  const schemaLlm: LlmClient = {
+    model: "fake-schema-model",
+    async stream(req) {
+      const idx = schemaRound++;
+      if (idx === 1) {
+        for (const m of req.messages) {
+          if (m.role === "tool") seenToolResults.push(m.content);
+        }
+      }
+      return (async function* (): AsyncGenerator<StreamEvent> {
+        if (idx === 0) {
+          yield {
+            type: "tools",
+            calls: [
+              { id: "c1", name: "not_in_list", args: "{}" },
+              { id: "c2", name: "get_order", args: '{"order_id":123}' },
+              { id: "c3", name: "get_order", args: "{}" },
+            ],
+          };
+        } else {
+          yield { type: "text", text: "Handled invalid calls." };
+        }
+      })();
+    },
+    async json() {
+      return { content: "{}", promptTokens: 0, completionTokens: 0 };
+    },
+  };
+
+  const schemaPlugin = createBasicTurnPlugin({
+    system: "Support",
+    handoffTool: false,
+    toolProvider: schemaProvider,
+  });
+  useFixture({
+    db: createMemoryDb(),
+    redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
+    llm: schemaLlm,
+    turn: schemaPlugin,
+    handoff: createDefaultHandoffPlugin(),
+  });
+  const schemaRes = await runAiTurn({
+    session: baseSession,
+    siteLocale: "en",
+    language: "en",
+    messages: [{ role: "user", content: "Check order" }],
+    lastContent: "Check order",
+    stored: "Check order",
+    settings: await schemaPlugin.settings(),
+    signal: new AbortController().signal,
+    log: { error: () => {}, warn: () => {} },
+  });
+  assert.deepEqual(schemaRes, { kind: "reply", text: "Handled invalid calls." });
+  assert.equal(siteCalls, 0, "unlisted and schema-invalid tool calls must never hit toolProvider.call");
+  assert.equal(seenToolResults.length, 3);
+  assert.match(seenToolResults[0], /not available|not listed|unknown/i);
+  assert.match(seenToolResults[1], /invalid|schema|string/i);
+  assert.match(seenToolResults[2], /invalid|schema|required/i);
+
+  // Finding 2: if list() fails, hallucinated tool calls must never invoke provider.call().
+  let listFailedSiteCalls = 0;
+  const listFailingProvider: ToolProvider = {
+    async list() {
+      throw new Error("site down");
+    },
+    async call() {
+      listFailedSiteCalls++;
+      return "should not run";
+    },
+  };
+  let listFailIdx = 0;
+  const hallucinatingLlm: LlmClient = {
+    model: "fake-hallucinate",
+    async stream() {
+      const idx = listFailIdx++;
+      return (async function* (): AsyncGenerator<StreamEvent> {
+        if (idx === 0) {
+          yield { type: "tools", calls: [{ id: "h1", name: "get_order", args: '{"order_id":"ORD-1"}' }] };
+        } else {
+          yield { type: "text", text: "Unable to look up orders right now." };
+        }
+      })();
+    },
+    async json() {
+      return { content: "{}", promptTokens: 0, completionTokens: 0 };
+    },
+  };
+  const listFailPlugin = createBasicTurnPlugin({
+    system: "Support",
+    handoffTool: false,
+    toolProvider: listFailingProvider,
+  });
+  useFixture({
+    db: createMemoryDb(),
+    redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
+    llm: hallucinatingLlm,
+    turn: listFailPlugin,
+    handoff: createDefaultHandoffPlugin(),
+  });
+  const listFailRes = await runAiTurn({
+    session: baseSession,
+    siteLocale: "en",
+    language: "en",
+    messages: [{ role: "user", content: "Check order" }],
+    lastContent: "Check order",
+    stored: "Check order",
+    settings: await listFailPlugin.settings(),
+    signal: new AbortController().signal,
+    log: { error: () => {}, warn: () => {} },
+  });
+  assert.equal(listFailRes.kind, "reply");
+  assert.equal(listFailedSiteCalls, 0);
+
+  // Finding 3: per-round call limit (maxToolCallsPerRound) and total tool-phase time limit (toolTimeoutMs).
+  let batchExecCount = 0;
+  const batchProvider: ToolProvider = {
+    async list() {
+      return [{ name: "ping", description: "Ping", parameters: { type: "object", properties: {} } }];
+    },
+    async call() {
+      batchExecCount++;
+      return "pong";
+    },
+  };
+  let batchRound = 0;
+  let batchToolMsgs: string[] = [];
+  const batchLlm: LlmClient = {
+    model: "fake-batch",
+    async stream(req) {
+      const idx = batchRound++;
+      if (idx === 1) batchToolMsgs = req.messages.filter((m) => m.role === "tool").map((m) => m.content);
+      return (async function* (): AsyncGenerator<StreamEvent> {
+        if (idx === 0) {
+          yield {
+            type: "tools",
+            calls: [
+              { id: "b1", name: "ping", args: "{}" },
+              { id: "b2", name: "ping", args: "{}" },
+              { id: "b3", name: "ping", args: "{}" },
+              { id: "b4", name: "ping", args: "{}" },
+            ],
+          };
+        } else {
+          yield { type: "text", text: "Done batch." };
+        }
+      })();
+    },
+    async json() {
+      return { content: "{}", promptTokens: 0, completionTokens: 0 };
+    },
+  };
+  const batchPlugin = createBasicTurnPlugin({
+    system: "Support",
+    handoffTool: false,
+    toolProvider: batchProvider,
+    maxToolCallsPerRound: 2,
+  });
+  useFixture({
+    db: createMemoryDb(),
+    redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
+    llm: batchLlm,
+    turn: batchPlugin,
+    handoff: createDefaultHandoffPlugin(),
+  });
+  const batchRes = await runAiTurn({
+    session: baseSession,
+    siteLocale: "en",
+    language: "en",
+    messages: [{ role: "user", content: "Ping 4 times" }],
+    lastContent: "Ping 4 times",
+    stored: "Ping 4 times",
+    settings: await batchPlugin.settings(),
+    signal: new AbortController().signal,
+    log: { error: () => {}, warn: () => {} },
+  });
+  assert.deepEqual(batchRes, { kind: "reply", text: "Done batch." });
+  assert.equal(batchExecCount, 2, "must cap executed tool calls per round to maxToolCallsPerRound");
+  assert.equal(batchToolMsgs.length, 4);
+  assert.match(batchToolMsgs[2], /maximum|limit/i);
+  assert.match(batchToolMsgs[3], /maximum|limit/i);
+
+  // Total tool phase timeout (toolTimeoutMs): stops further tool calls and returns a reply without 502.
+  let slowToolExecs = 0;
+  const slowProvider: ToolProvider = {
+    async list() {
+      return [{ name: "slow", description: "Slow", parameters: { type: "object", properties: {} } }];
+    },
+    async call(_name, _args, signal) {
+      slowToolExecs++;
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, 120);
+        signal.addEventListener("abort", () => {
+          clearTimeout(timer);
+          reject(signal.reason ?? new Error("aborted"));
+        }, { once: true });
+      });
+      return "late";
+    },
+  };
+  let timeoutRound = 0;
+  let finalTimeoutTools: unknown = "unset";
+  const timeoutLlm: LlmClient = {
+    model: "fake-timeout",
+    async stream(req) {
+      const idx = timeoutRound++;
+      if (idx === 1) finalTimeoutTools = req.tools;
+      return (async function* (): AsyncGenerator<StreamEvent> {
+        if (idx === 0) {
+          yield {
+            type: "tools",
+            calls: [
+              { id: "t1", name: "slow", args: "{}" },
+              { id: "t2", name: "slow", args: "{}" },
+            ],
+          };
+        } else {
+          yield { type: "text", text: "Lookup timed out, here is what I can share." };
+        }
+      })();
+    },
+    async json() {
+      return { content: "{}", promptTokens: 0, completionTokens: 0 };
+    },
+  };
+  const timeoutPlugin = createBasicTurnPlugin({
+    system: "Support",
+    handoffTool: false,
+    toolProvider: slowProvider,
+    toolTimeoutMs: 40,
+  });
+  useFixture({
+    db: createMemoryDb(),
+    redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
+    llm: timeoutLlm,
+    turn: timeoutPlugin,
+    handoff: createDefaultHandoffPlugin(),
+  });
+  const timeoutRes = await runAiTurn({
+    session: baseSession,
+    siteLocale: "en",
+    language: "en",
+    messages: [{ role: "user", content: "Run slow" }],
+    lastContent: "Run slow",
+    stored: "Run slow",
+    settings: await timeoutPlugin.settings(),
+    signal: new AbortController().signal,
+    log: { error: () => {}, warn: () => {} },
+  });
+  assert.deepEqual(timeoutRes, { kind: "reply", text: "Lookup timed out, here is what I can share." });
+  assert.equal(slowToolExecs, 1, "must not start second tool call after total tool timeout expires");
+  assert.equal(finalTimeoutTools, undefined, "must drop site tools on post-timeout final reply");
+
+  // Finding 4: huge tool error messages are truncated to <= 300 chars in both logs and model context.
+  const hugeErrLogs: unknown[] = [];
+  let hugeErrModelMsg = "";
+  const hugeErrProvider: ToolProvider = {
+    async list() {
+      return [{ name: "boom", description: "Boom", parameters: { type: "object", properties: {} } }];
+    },
+    async call() {
+      throw new Error("E".repeat(2000));
+    },
+  };
+  let hugeRound = 0;
+  const hugeErrLlm: LlmClient = {
+    model: "fake-huge-err",
+    async stream(req) {
+      const idx = hugeRound++;
+      if (idx === 1) {
+        hugeErrModelMsg = req.messages.find((m) => m.role === "tool")?.content ?? "";
+      }
+      return (async function* (): AsyncGenerator<StreamEvent> {
+        if (idx === 0) {
+          yield { type: "tools", calls: [{ id: "e1", name: "boom", args: "{}" }] };
+        } else {
+          yield { type: "text", text: "Error handled." };
+        }
+      })();
+    },
+    async json() {
+      return { content: "{}", promptTokens: 0, completionTokens: 0 };
+    },
+  };
+  const hugeErrPlugin = createBasicTurnPlugin({
+    system: "Support",
+    handoffTool: false,
+    toolProvider: hugeErrProvider,
+  });
+  useFixture({
+    db: createMemoryDb(),
+    redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
+    llm: hugeErrLlm,
+    turn: hugeErrPlugin,
+    handoff: createDefaultHandoffPlugin(),
+  });
+  await runAiTurn({
+    session: baseSession,
+    siteLocale: "en",
+    language: "en",
+    messages: [{ role: "user", content: "Trigger boom" }],
+    lastContent: "Trigger boom",
+    stored: "Trigger boom",
+    settings: await hugeErrPlugin.settings(),
+    signal: new AbortController().signal,
+    log: { error: (e) => hugeErrLogs.push(e), warn: () => {} },
+  });
+  assert.ok(hugeErrModelMsg.length <= 300, `model tool error must be <= 300 chars, got ${hugeErrModelMsg.length}`);
+  assert.equal(hugeErrLogs.length, 1);
+  const loggedStr = hugeErrLogs[0] instanceof Error ? hugeErrLogs[0].message : String(hugeErrLogs[0]);
+  assert.ok(loggedStr.length <= 300, `logged tool error must be <= 300 chars, got ${loggedStr.length}`);
+});
