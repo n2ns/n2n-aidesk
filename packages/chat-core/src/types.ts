@@ -283,7 +283,8 @@ export type ChannelCapabilities = {
 export type DeliveryTarget = { sessionId: string };
 export type OutboundMessage = { id: number; content: string };
 // sentParts: parts of a long message already sent; onPart records progress so a resend continues after them.
-export type DeliveryProgress = { sentParts: number; onPart(sentParts: number): Promise<void> };
+// signal aborts when the outbox gives the call up (after 2 minutes); the row is then retried with backoff.
+export type DeliveryProgress = { sentParts: number; onPart(sentParts: number): Promise<void>; signal?: AbortSignal };
 
 // Thrown by CustomerChannel.deliver: permanent when the platform refused for good (any other error is retried).
 export class DeliveryError extends Error {

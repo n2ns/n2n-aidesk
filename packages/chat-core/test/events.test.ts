@@ -78,11 +78,7 @@ test("H5: LISTEN end/error reconnects, skips ownEchoes while disconnected, and c
     };
     const live = createLiveEvents(wrappedPool as any, quiet);
     const seen: LiveEvent[] = [];
-    let lastId = Number(m1.id);
-    const unsub = (live.subscribe as any)(sessionId, (e: LiveEvent) => {
-      seen.push(e);
-      if (e.type === "message") lastId = Math.max(lastId, e.id);
-    }, () => lastId);
+    const unsub = live.subscribe(sessionId, (e: LiveEvent) => { seen.push(e); });
 
     await live.listen();
     assert.equal(clients.length, 1);
@@ -103,14 +99,19 @@ test("H5: LISTEN end/error reconnects, skips ownEchoes while disconnected, and c
 
     // Wait for reconnect + catch-up (reconnecting happens ~1s after disconnect)
     const deadline = Date.now() + 5_000;
-    while (Date.now() < deadline && !seen.some((e) => e.type === "message" && e.id === Number(m2.id))) {
+    while (Date.now() < deadline && !seen.some((e) => e.type === "mode" && e.mode === "ai")) {
       await new Promise((r) => setTimeout(r, 50));
     }
     assert.ok(clients.length >= 2, "LISTEN client must reconnect after 'end'");
-    assert.ok(
-      seen.some((e) => e.type === "message" && e.id === Number(m2.id) && e.content === "missed during drop"),
-      `missed message must be caught up after reconnect, saw: ${JSON.stringify(seen)}`,
-    );
+    assert.deepEqual(seen, [{ type: "sync" }, { type: "mode", mode: "ai" }], "after a reconnect subscribers read again and get the mode");
+    assert.ok(Number(m2.id) > Number(m1.id));
+
+    // a staff message NOTIFY from another process reaches subscribers as a hint with its id
+    seen.length = 0;
+    await pool.query("SELECT pg_notify('n2n_chat', $1)", [`${sessionId}:${m2.id}`]);
+    const hintDeadline = Date.now() + 2_000;
+    while (Date.now() < hintDeadline && !seen.length) await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(seen, [{ type: "message", id: Number(m2.id) }]);
 
     // After reconnect, another process notifying mode must NOT be swallowed by stale ownEchoes
     seen.length = 0;
@@ -197,51 +198,4 @@ test("review-fix 1 & 2: disconnect right as LISTEN resolves still reconnects, an
   await live3.listen();
   await live3.unlisten();
   assert.equal(c3.listeners("end").includes(poolEndListener), true, "unlisten must not strip pg-pool's own 'end' listener");
-});
-
-test("review-fix 3: reconnect catchUp buffers live NOTIFY so a newer message cannot cause an older missed message to be skipped", async () => {
-  const sessionId = randomUUID();
-  const c1 = Object.assign(new EventEmitter(), { query: async () => ({ rows: [], rowCount: 0 }), release: () => {} });
-  const c2 = Object.assign(new EventEmitter(), { query: async () => ({ rows: [], rowCount: 0 }), release: () => {} });
-  let connects = 0;
-  const catchUpQueryStarted = Promise.withResolvers<void>();
-  const releaseCatchUp = Promise.withResolvers<void>();
-  const fakePool = {
-    query: async (text: string, values?: unknown[]) => {
-      if (text.includes("AND id > $2")) {
-        catchUpQueryStarted.resolve();
-        await releaseCatchUp.promise;
-        return { rows: [{ id: "11", content: "missed-11" }, { id: "12", content: "live-12" }], rowCount: 2 };
-      }
-      if (text.includes("WHERE id = $1 AND session_id = $2")) {
-        return { rows: [{ id: String(values?.[0]), content: "live-12" }], rowCount: 1 };
-      }
-      if (text.includes("SELECT mode FROM chat_sessions")) {
-        return { rows: [{ mode: "human" }], rowCount: 1 };
-      }
-      return { rows: [], rowCount: 0 };
-    },
-    connect: async () => (++connects === 1 ? c1 : c2),
-  };
-  const live = createLiveEvents(fakePool as any, quiet);
-  let lastSeen = 10;
-  const received: number[] = [];
-  live.subscribe(sessionId, (e) => {
-    if (e.type === "message") {
-      if (e.id <= lastSeen) return; // same monotonic dedup as routes.ts
-      lastSeen = e.id;
-      received.push(e.id);
-    }
-  }, () => lastSeen);
-
-  await live.listen();
-  c1.emit("end");
-  await catchUpQueryStarted.promise;
-  // While catchUp() is still reading message 11 from DB, live NOTIFY for message 12 arrives on c2!
-  c2.emit("notification", { channel: "n2n_chat", payload: `${sessionId}:12` });
-  await new Promise((r) => setTimeout(r, 30));
-  releaseCatchUp.resolve();
-  await new Promise((r) => setTimeout(r, 50));
-  assert.deepEqual(received, [11, 12], `catchUp must deliver 11 before live 12, got: ${JSON.stringify(received)}`);
-  await live.unlisten();
 });

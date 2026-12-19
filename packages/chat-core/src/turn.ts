@@ -12,7 +12,7 @@ type RelayOutcome =
   | { kind: "self-handoff-empty" }
   | { kind: "superseded" }
   | { kind: "save-error" }
-  | { kind: "error" };
+  | { kind: "error"; unavailable?: true };
 
 export type RunAiTurnParams = {
   session: Session;
@@ -109,7 +109,8 @@ export function createTurns(ctx: ChatContext) {
     // Expire stale pending handoffs after idleMinutes so returning visitors start normal AI chat cleanly.
     // Store first so the handoff summary includes the reply exactly once.
     const asksContact = capabilitiesOf(ctx, session.channel).asksContactBeforeHandoff;
-    if (session.pending_handoff && asksContact) {
+    // without an agent channel no handoff can start: a pending one (from an earlier configuration) is ignored
+    if (session.pending_handoff && asksContact && ctx.agent) {
       if (!isPendingHandoffActive(session, settings.idleMinutes, asksContact)) {
         await clearExpiredPendingHandoff(id, settings.idleMinutes).catch((e) => log.error(e));
       } else {
@@ -225,6 +226,9 @@ export function createTurns(ctx: ChatContext) {
     if (outcome.kind === "save-error") {
       return { kind: "error", statusCode: 502, error: "The reply could not be saved" };
     }
+    if (outcome.kind === "error" && outcome.unavailable) {
+      return { kind: "error", statusCode: 502, error: "The assistant is unavailable" };
+    }
     if (outcome.kind === "error" || !outcome.text.trim()) {
       return { kind: "error", statusCode: 502, error: "No agent could be reached" };
     }
@@ -278,6 +282,7 @@ export function createTurns(ctx: ChatContext) {
     let superseded = false;
     let selfHandedOff = false;
     let status: "complete" | "aborted" | "error" = "complete";
+    let unavailable = false;
 
     const isSuperseded = async (): Promise<boolean> => {
       if (sessionEpoch(id) !== startEpoch) return true;
@@ -351,6 +356,18 @@ export function createTurns(ctx: ChatContext) {
         wantsPerson = true;
         note = plugin.failureNote(turn);
         text = plugin.text.connecting[turn.language];
+      }
+    }
+
+    // Without an agent channel nobody can take over: a requested handoff becomes a normal reply, and a failed turn
+    // answers that the assistant is unavailable.
+    if (wantsPerson && !ctx.agent) {
+      wantsPerson = false;
+      if (status === "error") {
+        text = null;
+        unavailable = true;
+      } else if (!signal.aborted && !superseded) {
+        ctx.logger.warn(`Session ${id}: the model asked for a person, but this chat has no agent channel; replying without a handoff`);
       }
     }
 
@@ -443,7 +460,7 @@ export function createTurns(ctx: ChatContext) {
       const finalStatus = superseded || (signal.aborted && !keepOnAbort) ? "aborted" : status;
       await addMessage(id, "assistant", "(no text)", { ...replyMeta, status: finalStatus }).catch((e) => log.error(e));
       if (superseded) return { kind: "superseded" };
-      return { kind: "error" };
+      return unavailable ? { kind: "error", unavailable: true } : { kind: "error" };
     }
 
     // Normal AI reply (including keepOnAbort and contact-deferral prompt):

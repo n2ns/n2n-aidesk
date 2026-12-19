@@ -216,3 +216,103 @@ test("L4: migrate rolls back a failing SQL file without recording it while keepi
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("createChatDb: queries and transactions of host code inside held session locks use the locking connection", { skip: !dbUrl, timeout: 10_000 }, async () => {
+  const { createChatDb } = await import("../dist/index.js");
+  const pool = new pg.Pool({ connectionString: dbUrl, max: 2 });
+  const db = createChatDb(pool);
+  try {
+    const work = async (sessionId: string, holding: Promise<unknown>, ready: () => void) =>
+      withSessionLock(db, sessionId, 3_000, quiet, async () => {
+        ready();
+        await holding; // both locks are held at once: the pool has no free connection
+        const { rows } = await db.query<{ n: number }>("SELECT 1 AS n");
+        const client = await db.connect();
+        try {
+          await client.query("BEGIN");
+          await client.query("SELECT 2");
+          await client.query("COMMIT");
+        } finally {
+          client.release();
+        }
+        return rows[0].n;
+      });
+    const a = Promise.withResolvers<void>();
+    const b = Promise.withResolvers<void>();
+    const both = Promise.all([a.promise, b.promise]);
+    const results = await Promise.all([work(randomUUID(), both, a.resolve), work(randomUUID(), both, b.resolve)]);
+    assert.deepEqual(results, [1, 1]);
+    assert.equal(pool.totalCount, 2);
+    // outside a lock it is the pool
+    const outside = await db.connect();
+    outside.release();
+    assert.equal((await db.query<{ n: number }>("SELECT 3 AS n")).rows[0].n, 3);
+  } finally {
+    await pool.end();
+  }
+});
+
+test("a hanging unlock destroys the connection instead of holding the caller", { timeout: 5_000 }, async () => {
+  const released: unknown[] = [];
+  const fakePool = {
+    query: async () => ({ rows: [], rowCount: 0 }),
+    connect: async () => ({
+      query: (text: string) => text.includes("pg_advisory_unlock")
+        ? new Promise(() => {})
+        : Promise.resolve({ rows: [{ ok: true }], rowCount: 1 }),
+      release: (destroy?: unknown) => { released.push(destroy); },
+    }),
+  };
+  const started = Date.now();
+  assert.equal(await withSessionLock(fakePool as any, "s-unlock", 100, quiet, async () => "done"), "done");
+  assert.ok(Date.now() - started < 2_000, "the unlock is bounded");
+  assert.equal(released.length, 1);
+  assert.ok(released[0], "the connection is destroyed, which releases the lock");
+});
+
+test("a job that runs past its timeout is aborted and its lock connection destroyed", { timeout: 5_000 }, async () => {
+  const released: unknown[] = [];
+  const fakePool = {
+    query: async () => ({ rows: [], rowCount: 0 }),
+    connect: async () => ({
+      query: async () => ({ rows: [{ ok: true, unlocked: true }], rowCount: 1 }),
+      release: (destroy?: unknown) => { released.push(destroy); },
+    }),
+  };
+  let signal: AbortSignal | undefined;
+  const started = Date.now();
+  await assert.rejects(
+    (withJobLock as any)(fakePool, "hanging-job", quiet, (s: AbortSignal) => { signal = s; return new Promise(() => {}); }, 100),
+    /did not finish within 100 ms/,
+  );
+  assert.ok(Date.now() - started < 2_000);
+  assert.ok(signal?.aborted, "the job's signal is aborted");
+  assert.equal(released.length, 1);
+  assert.ok(released[0], "the connection is destroyed, which releases the job lock");
+});
+
+test("two instances migrating at once apply each file exactly once", { skip: !dbUrl }, async () => {
+  const schema = `mig_cc_${randomUUID().replace(/-/g, "")}`;
+  const dir = await mkdtemp(join(tmpdir(), "n2n-chat-mig-cc-"));
+  const admin = new pg.Client({ connectionString: dbUrl });
+  await admin.connect();
+  await admin.query(`CREATE SCHEMA ${schema}`);
+  const pools = [0, 1].map(() => new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` }));
+  try {
+    // without IF NOT EXISTS: a second application would fail, and the counter shows each run
+    await writeFile(join(dir, "0001_a.sql"), "CREATE TABLE runs (name text); INSERT INTO runs VALUES ('0001'); SELECT pg_sleep(0.2);");
+    await writeFile(join(dir, "0002_b.sql"), "CREATE TABLE b_tbl (id int); INSERT INTO runs VALUES ('0002');");
+    const sets = [{ package: "cc-pkg", dir: pathToFileURL(dir + "/") }];
+    const [first, second] = await Promise.all(pools.map((pool) => migrate(pool, sets, quiet)));
+    assert.deepEqual([...first, ...second].sort(), ["cc-pkg/0001_a.sql", "cc-pkg/0002_b.sql"]);
+    const { rows } = await pools[0].query<{ name: string }>("SELECT name FROM runs ORDER BY name");
+    assert.deepEqual(rows.map((r) => r.name), ["0001", "0002"]);
+    const { rows: recorded } = await pools[0].query<{ n: number }>("SELECT count(*)::int AS n FROM n2n_chat_migrations WHERE package = 'cc-pkg'");
+    assert.equal(recorded[0].n, 2);
+  } finally {
+    for (const pool of pools) await pool.end();
+    await admin.query(`DROP SCHEMA ${schema} CASCADE`);
+    await admin.end();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

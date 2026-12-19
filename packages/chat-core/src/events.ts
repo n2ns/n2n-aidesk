@@ -1,17 +1,18 @@
-import { outsideSessionLock, removeClientListener } from "./locks.js";
+import { outsideSessionLock, removeClientListener, unwrapDb } from "./locks.js";
 import type { ChatDb, ChatDbClient, ChatLogger } from "./types.js";
 
 // Live updates for open chat windows, per session. A change is published to the subscribers of this process at once
-// and to the other processes through NOTIFY n2n_chat ('<session_id>:<message_id>' for a staff message,
-// '<session_id>:mode' for a mode change); each process LISTENs on one connection and reads the change from the database.
-export type LiveEvent = { type: "mode"; mode: "ai" | "human" } | { type: "message"; id: number; content: string };
+// and to the other processes through NOTIFY n2n_chat ('<session_id>:<message_id>' when a staff message is being
+// delivered, '<session_id>:mode' for a mode change); each process LISTENs on one connection. A "message" event only
+// says that staff messages up to that id may be there: subscribers read them from the database. "sync" asks them to
+// read again after LISTEN was disconnected, when notifications may have been missed.
+export type LiveEvent = { type: "mode"; mode: "ai" | "human" } | { type: "message"; id: number } | { type: "sync" };
 
 export type LiveEvents = ReturnType<typeof createLiveEvents>;
 
 const CHANNEL = "n2n_chat";
 const BASE_RECONNECT_MS = 1_000;
 const MAX_RECONNECT_MS = 30_000;
-const CATCHUP_PAGE_SIZE = 100;
 
 type ListenClient = ChatDbClient & {
   on?(event: string, fn: (...args: any[]) => void): void;
@@ -24,14 +25,8 @@ type ActiveConnection = {
   release(destroy?: boolean | Error): void;
 };
 
-type Subscription = {
-  fn: (e: LiveEvent) => void;
-  getLastMessageId?: () => number;
-  lastSeen: number;
-};
-
 export function createLiveEvents(db?: ChatDb, logger: ChatLogger = console) {
-  const listeners = new Map<string, Set<Subscription>>();
+  const listeners = new Map<string, Set<(e: LiveEvent) => void>>();
   // payloads this process notified while actively listening and will hear back from its own LISTEN connection
   const ownEchoes = new Map<string, number>();
   let active: ActiveConnection | undefined;
@@ -41,27 +36,29 @@ export function createLiveEvents(db?: ChatDb, logger: ChatLogger = console) {
   let reconnectAttempt = 0;
   let reconnect: NodeJS.Timeout | undefined;
 
-  function subscribe(sessionId: string, fn: (e: LiveEvent) => void, getLastMessageId?: () => number) {
+  function subscribe(sessionId: string, fn: (e: LiveEvent) => void) {
     let set = listeners.get(sessionId);
     if (!set) listeners.set(sessionId, (set = new Set()));
-    const sub: Subscription = { fn, getLastMessageId, lastSeen: getLastMessageId?.() ?? 0 };
-    set.add(sub);
+    set.add(fn);
     return () => {
-      set.delete(sub);
+      set.delete(fn);
       if (!set.size) listeners.delete(sessionId);
     };
   }
 
-  function deliverTo(sub: Subscription, event: LiveEvent) {
-    if (event.type === "message") sub.lastSeen = Math.max(sub.lastSeen, event.id);
-    sub.fn(event);
-  }
-
   function deliver(sessionId: string, event: LiveEvent) {
-    listeners.get(sessionId)?.forEach((sub) => deliverTo(sub, event));
+    listeners.get(sessionId)?.forEach((fn) => {
+      try {
+        fn(event);
+      } catch (err) {
+        logger.error(err);
+      }
+    });
   }
 
-  function publish(sessionId: string, event: LiveEvent) {
+  // Tells this process's subscribers at once and the other processes through NOTIFY; resolves once the NOTIFY was
+  // sent (rejects when it failed). Without a started chat (not listening) only this process is told.
+  async function notify(sessionId: string, event: Exclude<LiveEvent, { type: "sync" }>): Promise<void> {
     deliver(sessionId, event);
     if (!db || !listening) return;
     const payload = event.type === "message" ? `${sessionId}:${event.id}` : `${sessionId}:mode`;
@@ -69,12 +66,17 @@ export function createLiveEvents(db?: ChatDb, logger: ChatLogger = console) {
     // we will not hear the echo back, so recording it would swallow future notifications from other processes.
     const expectEcho = active !== undefined;
     if (expectEcho) ownEchoes.set(payload, (ownEchoes.get(payload) ?? 0) + 1);
-    outsideSessionLock(() => {
-      void db.query("SELECT pg_notify($1, $2)", [CHANNEL, payload]).catch((err) => {
-        if (expectEcho) forgetEcho(payload);
-        logger.error(err);
-      });
-    });
+    try {
+      await outsideSessionLock(() => db.query("SELECT pg_notify($1, $2)", [CHANNEL, payload]));
+    } catch (err) {
+      if (expectEcho) forgetEcho(payload);
+      throw err;
+    }
+  }
+
+  // notify() without waiting; a failed NOTIFY is logged.
+  function publish(sessionId: string, event: Exclude<LiveEvent, { type: "sync" }>) {
+    void notify(sessionId, event).catch((err) => logger.error(err));
   }
 
   function forgetEcho(payload: string) {
@@ -99,57 +101,22 @@ export function createLiveEvents(db?: ChatDb, logger: ChatLogger = console) {
       );
       if (rows[0]) deliver(sessionId, { type: "mode", mode: rows[0].mode });
     } else if (/^\d+$/.test(what)) {
-      const { rows } = await outsideSessionLock(() =>
-        db.query<{ id: string; content: string }>(
-          "SELECT id::text, content FROM chat_messages WHERE id = $1 AND session_id = $2 AND role = 'agent'",
-          [what, sessionId],
-        ),
-      );
-      if (rows[0]) deliver(sessionId, { type: "message", id: Number(rows[0].id), content: rows[0].content });
+      const id = Number(what);
+      if (Number.isSafeInteger(id)) deliver(sessionId, { type: "message", id });
     }
   }
 
-  // Replays messages and current mode missed while LISTEN was disconnected, per subscriber's last message id.
+  // After LISTEN was disconnected: every subscriber reads its messages again and gets the current mode.
   async function catchUp() {
     if (!db || !listening || listeners.size === 0) return;
-    for (const [sessionId, set] of [...listeners.entries()]) {
+    for (const sessionId of [...listeners.keys()]) {
       if (!listening) return;
-      const subs = [...set];
-      if (!subs.length) continue;
+      deliver(sessionId, { type: "sync" });
       try {
-        const afterBySub = new Map<Subscription, number>();
-        let minAfter = Infinity;
-        for (const sub of subs) {
-          const last = Math.max(sub.lastSeen, sub.getLastMessageId?.() ?? 0);
-          afterBySub.set(sub, last);
-          if (last < minAfter) minAfter = last;
-        }
-        let cursor = Number.isFinite(minAfter) ? minAfter : 0;
-        for (;;) {
-          if (!listening) return;
-          const { rows } = await outsideSessionLock(() =>
-            db.query<{ id: string; content: string }>(
-              "SELECT id::text, content FROM chat_messages WHERE session_id = $1 AND role = 'agent' AND id > $2 ORDER BY id LIMIT $3",
-              [sessionId, cursor, CATCHUP_PAGE_SIZE],
-            ),
-          );
-          for (const row of rows) {
-            const id = Number(row.id);
-            cursor = id;
-            const liveSet = listeners.get(sessionId);
-            if (!liveSet) break;
-            for (const sub of [...liveSet]) {
-              const after = Math.max(afterBySub.get(sub) ?? sub.lastSeen, sub.getLastMessageId?.() ?? 0);
-              if (id > after) deliverTo(sub, { type: "message", id, content: row.content });
-            }
-          }
-          if (rows.length < CATCHUP_PAGE_SIZE) break;
-        }
-        if (!listening || !listeners.has(sessionId)) continue;
-        const { rows: sessionRows } = await outsideSessionLock(() =>
+        const { rows } = await outsideSessionLock(() =>
           db.query<{ mode: "ai" | "human" }>("SELECT mode FROM chat_sessions WHERE id = $1", [sessionId]),
         );
-        if (sessionRows[0]) deliver(sessionId, { type: "mode", mode: sessionRows[0].mode });
+        if (listening && rows[0]) deliver(sessionId, { type: "mode", mode: rows[0].mode });
       } catch (err) {
         logger.error(err);
       }
@@ -161,9 +128,6 @@ export function createLiveEvents(db?: ChatDb, logger: ChatLogger = console) {
     const myGen = generation;
     let next: ListenClient | undefined;
     let released = false;
-    // Buffer incoming NOTIFY payloads during reconnect catchUp so a newer live message cannot advance lastSeen past
-    // an older missed message that catchUp is still reading from PostgreSQL.
-    let pendingPayloads: string[] | null = needsCatchUp ? [] : null;
 
     const releaseClient = (destroy?: boolean | Error) => {
       if (released || !next) return;
@@ -180,10 +144,6 @@ export function createLiveEvents(db?: ChatDb, logger: ChatLogger = console) {
 
     const onNotification = (msg: { channel: string; payload?: string }) => {
       if (msg.channel !== CHANNEL || !msg.payload) return;
-      if (pendingPayloads !== null) {
-        pendingPayloads.push(msg.payload);
-        return;
-      }
       outsideSessionLock(() => {
         void heard(msg.payload!).catch((err) => logger.error(err));
       });
@@ -205,7 +165,7 @@ export function createLiveEvents(db?: ChatDb, logger: ChatLogger = console) {
     const onEnd = () => onDisconnect();
 
     try {
-      next = await db.connect() as ListenClient;
+      next = await unwrapDb(db).connect() as ListenClient;
       if (!listening || myGen !== generation) {
         releaseClient();
         return;
@@ -233,16 +193,7 @@ export function createLiveEvents(db?: ChatDb, logger: ChatLogger = console) {
       active = { client: next, release: releaseClient };
       if (doCatchUp) {
         outsideSessionLock(() => {
-          void catchUp()
-            .catch((err) => logger.error(err))
-            .finally(() => {
-              const buffered = pendingPayloads ?? [];
-              pendingPayloads = null;
-              if (!listening || myGen !== generation) return;
-              for (const payload of buffered) {
-                void heard(payload).catch((err) => logger.error(err));
-              }
-            });
+          void catchUp().catch((err) => logger.error(err));
         });
       }
     } catch (err) {
@@ -294,5 +245,5 @@ export function createLiveEvents(db?: ChatDb, logger: ChatLogger = console) {
     }
   }
 
-  return { subscribe, publish, listen, unlisten };
+  return { subscribe, notify, publish, listen, unlisten };
 }

@@ -32,23 +32,43 @@ export class SessionLockTimeout extends Error {
 }
 
 // The database of a Chat: the locking connection inside a session's serialized work, the pool everywhere else.
+// connect() inside held work hands out the locking connection too (its release() does nothing), so a transaction
+// of host or plugin code runs there instead of waiting for a second pool connection.
 export function routedDb(pool: ChatDb): ChatDb {
   const raw = unwrapDb(pool);
+  const heldClient = (): SessionStore | undefined => {
+    const held = sessionClient.getStore();
+    return held && held.db === raw ? held : undefined;
+  };
+  const onHeld = (held: SessionStore, text: string, values?: unknown[]) => {
+    if (!held.active || held.signal.aborted) {
+      return Promise.reject(held.signal.reason ?? new Error("The session lock is no longer held"));
+    }
+    return held.client.query(text, values);
+  };
   const proxy: ChatDb = {
     query: ((text: string, values?: unknown[]) => {
-      const held = sessionClient.getStore();
-      if (held && held.db === raw) {
-        if (!held.active || held.signal.aborted) {
-          return Promise.reject(held.signal.reason ?? new Error("The session lock is no longer held"));
-        }
-        return held.client.query(text, values);
-      }
-      return raw.query(text, values);
+      const held = heldClient();
+      return held ? onHeld(held, text, values) : raw.query(text, values);
     }) as ChatDb["query"],
-    connect: () => raw.connect(),
+    connect: async () => {
+      const held = heldClient();
+      if (!held) return raw.connect();
+      if (!held.active || held.signal.aborted) throw held.signal.reason ?? new Error("The session lock is no longer held");
+      return {
+        query: ((text: string, values?: unknown[]) => onHeld(held, text, values)) as ChatDb["query"],
+        release() {},
+      };
+    },
   };
   rawPools.set(proxy, raw);
   return proxy;
+}
+
+// The database to give createChat() and to use in host and plugin code: inside a session's serialized work its
+// queries and connect() run on the connection holding the session lock, elsewhere it is the pool.
+export function createChatDb(pool: ChatDb): ChatDb {
+  return routedDb(pool);
 }
 
 const lockKey = (name: string) => `n2n-chat:${name}`;
@@ -56,6 +76,44 @@ const lockKey = (name: string) => `n2n-chat:${name}`;
 export function removeClientListener(client: EventfulClient, event: string, fn: (...args: any[]) => void) {
   if (typeof client.off === "function") client.off(event, fn);
   else if (typeof client.removeListener === "function") client.removeListener(event, fn);
+}
+
+// Longest wait for pg_advisory_unlock; past it the connection is destroyed, which releases the lock.
+const UNLOCK_TIMEOUT_MS = 10_000;
+// Default bound of one background job run (withJobLock).
+export const JOB_TIMEOUT_MS = 120_000;
+
+export class JobLockTimeout extends Error {
+  constructor(name: string, ms: number) {
+    super(`The job ${name} did not finish within ${ms} ms`);
+    this.name = "JobLockTimeout";
+  }
+}
+
+// Unlocks key on client and releases the connection; a failed, empty or slow unlock destroys it instead.
+async function unlockAndRelease(
+  client: ChatDbClient,
+  key: string,
+  ms: number,
+  logger: ChatLogger,
+  detachAndRelease: (destroy?: boolean | Error) => void,
+) {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const { rows } = await Promise.race([
+      client.query<{ unlocked: boolean }>("SELECT pg_advisory_unlock(hashtextextended($1, 0)) AS unlocked", [key]),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(`Unlocking ${key} did not finish within ${ms} ms`)), ms);
+      }),
+    ]);
+    if (rows[0]?.unlocked === true) detachAndRelease();
+    else detachAndRelease(new Error(`The lock ${key} was not held at unlock`));
+  } catch (err) {
+    logger.error(err);
+    detachAndRelease(err instanceof Error ? err : true);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // Runs fn holding pg_advisory_lock on a connection of its own. The lock is released in finally; when unlocking fails
@@ -136,33 +194,33 @@ export async function withSessionLock<T>(
       if (!locked) {
         detachAndRelease();
       } else {
-        try {
-          const { rows } = await client.query<{ unlocked: boolean }>(
-            "SELECT pg_advisory_unlock(hashtextextended($1, 0)) AS unlocked",
-            [lockKey(sessionId)],
-          );
-          if (rows[0]?.unlocked === true) detachAndRelease();
-          else detachAndRelease(new Error(`Session lock of ${sessionId} was not held at unlock`));
-        } catch (err) {
-          logger.error(err);
-          detachAndRelease(err instanceof Error ? err : true);
-        }
+        await unlockAndRelease(client, lockKey(sessionId), Math.min(timeoutMs, UNLOCK_TIMEOUT_MS), logger, detachAndRelease);
       }
     }
   }
 }
 
 // Runs fn only when no other process runs the job of this name (pg_try_advisory_lock); returns false when it did not.
-export async function withJobLock(pool: ChatDb, name: string, logger: ChatLogger, fn: () => Promise<void>): Promise<boolean> {
+// Past timeoutMs (including waiting for pool.connect()) the AbortSignal passed to fn is aborted, the connection is
+// destroyed (which releases the lock) and JobLockTimeout is thrown, so a hanging job never holds up the other
+// processes or a stop() waiting for it.
+export async function withJobLock(
+  pool: ChatDb,
+  name: string,
+  logger: ChatLogger,
+  fn: (signal: AbortSignal) => Promise<void>,
+  timeoutMs: number = JOB_TIMEOUT_MS,
+): Promise<boolean> {
   const raw = unwrapDb(pool);
-  const client = await raw.connect() as EventfulClient;
   const ac = new AbortController();
+  let client: EventfulClient | undefined;
   let store: SessionStore | undefined;
   let released = false;
+  let timedOut = false;
   let ok = false;
 
   const detachAndRelease = (destroy?: boolean | Error) => {
-    if (released) return;
+    if (released || !client) return;
     released = true;
     if (store) store.active = false;
     removeClientListener(client, "error", onClientError);
@@ -178,30 +236,47 @@ export async function withJobLock(pool: ChatDb, name: string, logger: ChatLogger
     if (!ac.signal.aborted) ac.abort(err instanceof Error ? err : new Error(String(err)));
     detachAndRelease(err instanceof Error ? err : true);
   };
-  client.on?.("error", onClientError);
+
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      const err = new JobLockTimeout(name, timeoutMs);
+      if (!ac.signal.aborted) ac.abort(err);
+      detachAndRelease(err);
+      reject(err);
+    }, timeoutMs);
+  });
 
   try {
-    const { rows } = await client.query<{ ok: boolean }>("SELECT pg_try_advisory_lock(hashtextextended($1, 0)) AS ok", [lockKey(name)]);
-    ok = rows[0]?.ok === true;
-    if (ok) {
-      store = { client, db: raw, active: true, signal: ac.signal };
-      await sessionClient.run(store, fn);
-    }
-    return ok;
-  } finally {
-    if (store) store.active = false;
-    if (!released) {
-      if (!ok) detachAndRelease();
-      else {
+    const run = (async () => {
+      const next = await raw.connect() as EventfulClient;
+      if (timedOut) {
         try {
-          const { rows } = await client.query<{ unlocked: boolean }>("SELECT pg_advisory_unlock(hashtextextended($1, 0)) AS unlocked", [lockKey(name)]);
-          if (rows[0]?.unlocked === true) detachAndRelease();
-          else detachAndRelease(true);
+          next.release();
         } catch (err) {
           logger.error(err);
-          detachAndRelease(err instanceof Error ? err : true);
         }
+        throw ac.signal.reason ?? new JobLockTimeout(name, timeoutMs);
       }
+      client = next;
+      next.on?.("error", onClientError);
+      const { rows } = await next.query<{ ok: boolean }>("SELECT pg_try_advisory_lock(hashtextextended($1, 0)) AS ok", [lockKey(name)]);
+      ok = rows[0]?.ok === true;
+      if (!ok) return false;
+      if (released || ac.signal.aborted) throw ac.signal.reason ?? new JobLockTimeout(name, timeoutMs);
+      store = { client: next, db: raw, active: true, signal: ac.signal };
+      await sessionClient.run(store, () => fn(ac.signal));
+      return true;
+    })();
+    run.catch(() => {}); // after a timeout the job may still fail; its result is no longer wanted
+    return await Promise.race([run, timeout]);
+  } finally {
+    clearTimeout(timer);
+    if (store) store.active = false;
+    if (client && !released) {
+      if (!ok) detachAndRelease();
+      else await unlockAndRelease(client, lockKey(name), Math.min(timeoutMs, UNLOCK_TIMEOUT_MS), logger, detachAndRelease);
     }
   }
 }

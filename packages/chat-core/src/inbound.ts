@@ -53,8 +53,13 @@ export type HandoffRequestInput = {
   log?: ChatLogger;
 };
 
+// The handoff request of a chat without an agent channel (HandoffRequestResult "unavailable").
+export const HANDOFF_UNAVAILABLE = "chat_handoff_unavailable";
+
 export type HandoffRequestResult =
   | { kind: "human" }
+  // the chat has no agent channel: nothing was stored, the conversation stays with the AI
+  | { kind: "unavailable" }
   // the channel asks for contact details first: prompt is stored and shown; the next message starts the handoff
   | { kind: "ask-contact"; prompt: string }
   | { kind: "limited"; rejection: RateLimitRejection; notice: LimitNotice }
@@ -229,6 +234,7 @@ export function createInbound(ctx: ChatContext) {
     return runSerially(id, async (): Promise<HandoffRequestResult> => {
       const existing = await store.getSession(id);
       if (existing && existing.channel !== input.channel) return { kind: "error", statusCode: 404, error: "Unknown chat session" };
+      if (!ctx.agent) return { kind: "unavailable" };
       const { settings, limited } = await admitted({ ...input, sessionId: id }, "handoff", false, lang, log);
       if (limited) return limited;
       const session = await store.ensureSession(id, lang, input.ip ?? null, input.channel);

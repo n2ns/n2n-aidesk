@@ -18,9 +18,11 @@ import type {
 } from "./types.js";
 
 const DAY_MS = 86_400_000;
+// the daily purge may delete many rows: it gets longer than the other jobs before it is stopped
+const PURGE_TIMEOUT_MS = 30 * 60_000;
 
 export type ChatOptions = {
-  // a pg.Pool (query + connect)
+  // a pg.Pool (query + connect), or createChatDb(pool), which host and plugin code should use for their own queries
   db: ChatDb;
   // optional: without it, rate limits count per process
   redis?: ChatRedis;
@@ -117,7 +119,7 @@ export function createChat(options: ChatOptions): Chat {
     if (purging) return purging;
     const channelPurges = [ctx.agent, ...ctx.customers.values()]
       .flatMap((channel) => (channel?.purge ? [channel.purge.bind(channel)] : []));
-    purging = withJobLock(options.db, "purge", logger, () => ctx.store.purge(retentionDays, channelPurges))
+    purging = withJobLock(options.db, "purge", logger, () => ctx.store.purge(retentionDays, channelPurges), PURGE_TIMEOUT_MS)
       .then(() => {}, (err) => logger.error(err))
       .finally(() => { purging = undefined; });
     return purging;

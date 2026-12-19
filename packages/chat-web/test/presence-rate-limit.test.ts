@@ -10,7 +10,8 @@ import { admitChatRequest } from "./runtime-fixture.ts";
 import { nextDayBoundary, type ChatRateOptions, type ChatRateRejection } from "@n2ns/chat-core/rate-limit";
 import { runAiTurn } from "./runtime-fixture.ts";
 import { useFixture } from "./runtime-fixture.ts";
-import type { ChatRedis, ChatRuntime, HandoffPlugin, RateLimitOptions, RateLimitRejection, TurnPlugin } from "@n2ns/chat-core/types";
+import type { ChatRuntime } from "./runtime-fixture.ts";
+import type { ChatRedis, HandoffPlugin, RateLimitOptions, RateLimitRejection, TurnPlugin } from "@n2ns/chat-core/types";
 
 // Compile-time check that rate-limit.ts aliases RateLimitRejection and RateLimitOptions from types.ts.
 const _checkRejection: ChatRateRejection = { window: "minute", retryAfter: 1 } satisfies RateLimitRejection;
@@ -308,6 +309,9 @@ test("admitChatRequest enforces minute and daily limits in-process while Redis f
   assert.ok(warnings.length >= 1);
 });
 
+// whether recordAgentReply reopened the session
+const reopenedOf = (saved: Awaited<ReturnType<typeof recordAgentReply>>) => Boolean(saved && "reopened" in saved && saved.reopened);
+
 // lets queued async work (queries, locks, notices) run; setImmediate is not faked by the mock timers
 async function flushAsync() {
   for (let i = 0; i < 30; i++) await new Promise((resolve) => setImmediate(resolve));
@@ -358,7 +362,7 @@ test("offline notice retry persists away_notice only after post succeeds in Post
         maxTitleLength: 80,
         openThread: async () => "pg-thread-1",
         renameThread: async () => {},
-        post: async (thread, text) => {
+        post: async (thread: string, text: string) => {
           if (failPost) {
             throw new Error("Simulated channel error");
           }
@@ -372,7 +376,9 @@ test("offline notice retry persists away_notice only after post succeeds in Post
     try {
       let notifyError!: () => void;
       const firstError = new Promise<void>((r) => { notifyError = r; });
-      await startPresence({ error: () => { notifyError(); } });
+      // Earlier tests of this file leave open streams in this process whose heartbeat upserts fail here (their
+      // session ids are not UUIDs); only the failed post of the notice under test counts.
+      await startPresence({ error: (e: unknown) => { if ((e as Error)?.message === "Simulated channel error") notifyError(); } });
       t.mock.timers.tick(60_000);
       await firstError;
       // Wait for notice()'s catch block and any same-tick interval sweep to settle while post is still failing.
@@ -862,7 +868,7 @@ test("case A: stale pendingWrite='left' after closeHumanMode + recordAgentReply 
       failAwayWrite = false;
       assert.equal(await closeHumanMode(sessionId), true);
       const reopened = await recordAgentReply(sessionId, "Wait, one more detail");
-      assert.equal(reopened?.reopened, true);
+      assert.equal(reopened && "reopened" in reopened && reopened.reopened, true);
 
       // Next sweep must drop the stale pendingWrite from Episode 1 instead of setting away_notice='left' on Episode 2.
       await returnIdle();
@@ -1004,7 +1010,7 @@ test("re-review 1a: new episode left after closeHumanMode + reopen does not inhe
       // Close Episode 1 and reopen Episode 2 via recordAgentReply while away_notice writes still fail.
       assert.equal(await closeHumanMode(sessionId), true);
       const reopened = await recordAgentReply(sessionId, "Reopening");
-      assert.equal(reopened?.reopened, true);
+      assert.equal(reopened && "reopened" in reopened && reopened.reopened, true);
 
       // Episode 2: nobody connects for 60s while away_notice writes still fail.
       const e2 = nextAwayErr();
@@ -1205,8 +1211,8 @@ test("epoch eviction of 10000 other sessions does not drop a pending left post o
     t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
     try {
       // Reopen both sessions via recordAgentReply so both bump sessionEpoch (> 0) and start 60s watch timers.
-      assert.equal((await recordAgentReply(sPost, "Reopening post session"))?.reopened, true);
-      assert.equal((await recordAgentReply(sWrite, "Reopening write session"))?.reopened, true);
+      assert.equal(reopenedOf(await recordAgentReply(sPost, "Reopening post session")), true);
+      assert.equal(reopenedOf(await recordAgentReply(sWrite, "Reopening write session")), true);
       const postEpochBefore = sessionEpoch(sPost);
       const writeEpochBefore = sessionEpoch(sWrite);
       assert.ok(postEpochBefore > 0);
@@ -1388,12 +1394,10 @@ test("direct runAiTurn pins its session epoch across 10001 unrelated bumps and r
       locale: "en",
       mode: "ai",
       handoff_thread: null,
-      pending_action: null,
       shared_location: null,
+      draft_version: null,
       customer_contact: null,
       pending_handoff: null,
-      human_since: null,
-      away_notice: null,
     },
     siteLocale: "en",
     language: "en",
@@ -1402,7 +1406,7 @@ test("direct runAiTurn pins its session epoch across 10001 unrelated bumps and r
     stored: "Hi",
     settings: { ipDaily: 20, sessionDaily: 20, messageMinute: 10, handoffMinute: 5, idleMinutes: 30 },
     signal: new AbortController().signal,
-    log: { error() {} },
+    log: { error() {}, warn() {} },
   });
 
   assert.deepEqual(result, { kind: "reply", text: "Hello back!" });
@@ -1518,6 +1522,43 @@ test("throwing logger.error does not prevent registering pendingPost or pendingW
     ]);
     assert.equal(sessions.get(sPost)?.away_notice, "left");
     assert.equal(sessions.get(sWrite)?.away_notice, "left");
+  } finally {
+    await stopPresence();
+    t.mock.timers.reset();
+  }
+});
+
+test("a left notice whose post outlived the presence lock is recorded but never posted again", async (t) => {
+  const sessionId = "sess-lock-timeout-left";
+  const sessions = new Map<string, { mode: "ai" | "human"; away_notice: string | null; handoff_thread: string | null }>([
+    [sessionId, { mode: "human", away_notice: null, handoff_thread: "thread-lock-timeout" }],
+  ]);
+  const posted: string[] = [];
+  let finishFirstPost!: () => void;
+  const firstPostStarted = Promise.withResolvers<void>();
+  useFixture(makePresenceRuntime({
+    sessions,
+    post: async (_thread, text) => {
+      if (posted.length === 0 && !finishFirstPost) {
+        firstPostStarted.resolve();
+        await new Promise<void>((resolve) => { finishFirstPost = resolve; });
+      }
+      posted.push(text);
+    },
+  }));
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  try {
+    await startPresence({ error: () => {}, warn: () => {} } as any);
+    t.mock.timers.tick(60_000); // the customer has been away a minute: "left" is posted, and the post hangs
+    await firstPostStarted.promise;
+    t.mock.timers.tick(30_000); // the presence lock times out while the post is in flight
+    await flushAsync();
+    await returnIdle(); // the retry sweep runs while the first post is still in flight
+    finishFirstPost(); // the first post went through after all
+    await flushAsync();
+    await returnIdle();
+    assert.deepEqual(posted, ["Customer left."], "the notice is not posted a second time");
+    assert.equal(sessions.get(sessionId)?.away_notice, "left", "the notice counts as posted");
   } finally {
     await stopPresence();
     t.mock.timers.reset();

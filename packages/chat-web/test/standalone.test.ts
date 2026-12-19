@@ -11,12 +11,12 @@ import { chatRateIp } from "@n2ns/chat-core/rate-limit";
 import { useFixture } from "./runtime-fixture.ts";
 import { ensureSession, getSession, listMessages, purgeChat } from "./runtime-fixture.ts";
 import { runAiTurn } from "./runtime-fixture.ts";
+import type { ChatRuntime } from "./runtime-fixture.ts";
 import type {
   ChatDb,
   ChatRedis,
-  ChatRuntime,
   CoreChatSettings,
-  HandoffChannel,
+  AgentChannel,
   HandoffPlugin,
   LlmClient,
   Place,
@@ -163,7 +163,7 @@ test("chat core runs standalone against core.sql with a minimal plugin, in-memor
   const renamed: Array<{ thread: string; title: string }> = [];
   const posts: Array<{ thread: string; text: string }> = [];
   const locations: Array<{ thread: string; place: Place }> = [];
-  const channel: HandoffChannel = {
+  const channel: AgentChannel = {
     maxTitleLength: 80,
     async openThread(title) {
       const thread = `mem-${nextThread++}`;
@@ -289,7 +289,7 @@ test("chat core runs standalone against core.sql with a minimal plugin, in-memor
     },
   };
 
-  const queryOnlyDb: ChatDb = {
+  const queryOnlyDb: Pick<ChatDb, "query"> = {
     query: (text, values) => pool.query(text, values),
   };
 
@@ -322,7 +322,7 @@ test("chat core runs standalone against core.sql with a minimal plugin, in-memor
     assert.equal(redisEvalCalls, 1);
 
     // 2. Arbitrary site locale works against core.sql and runAiTurn persists user + assistant messages.
-    const session = await ensureSession(sessionId, "fr", "203.0.113.10");
+    const session = (await ensureSession(sessionId, "fr", "203.0.113.10"))!;
     assert.equal(session.locale, "fr");
     assert.equal(session.mode, "ai");
 
@@ -360,7 +360,7 @@ test("chat core runs standalone against core.sql with a minimal plugin, in-memor
 
     // 3b. Core trusts final.handoff === false and never re-scans final.text into a false handoff.
     const noHandoffSessionId = randomUUID();
-    const noHandoffSession = await ensureSession(noHandoffSessionId, "fr", "203.0.113.11");
+    const noHandoffSession = (await ensureSession(noHandoffSessionId, "fr", "203.0.113.11"))!;
     const noHandoffResult = await runAiTurn({
       session: noHandoffSession,
       siteLocale: "fr",

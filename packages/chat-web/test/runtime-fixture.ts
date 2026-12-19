@@ -5,14 +5,21 @@ import { chatContext } from "@n2ns/chat-core/internal";
 import { createRateLimiter } from "@n2ns/chat-core/rate-limit";
 import { createStore } from "@n2ns/chat-core/store";
 import type { ChatDb, ChatRedis } from "@n2ns/chat-core/types";
-import { WEB_INTERNALS, webChannel } from "../dist/index.js";
+import { webChannel } from "../dist/index.js";
 
-type Runtime = { db: any; redis?: any; llm: any; turn: any; handoff: any; channel?: any };
+// the test-only internals of a web channel (not exported by the package)
+const WEB_INTERNALS = Symbol.for("n2n-chat.web-internals");
+
+// the swappable dependencies of the test Chat
+export type ChatRuntime = { db: any; redis?: any; llm: any; turn: any; handoff: any; channel?: any };
+type Runtime = ChatRuntime;
 
 // Each test file runs in a separate process. Its sequential tests swap the fixture dependencies without
 // replacing the Chat, so in-process state (queues, presence timers) carries over as before.
 export const fixture = {} as Runtime;
-let logger: { error(e: unknown): void; warn(m: string): void } = console;
+// tests may pass a logger without warn
+type TestLogger = { error(e: unknown): void; warn?(m: string): void };
+let logger: TestLogger = console;
 
 const db: ChatDb = {
   query: (text: string, values?: unknown[]) => fixture.db.query(text, values),
@@ -44,7 +51,7 @@ export const chat = createChat({
   handoff: delegate("handoff") as any,
   agent: () => delegate("channel") as any,
   customers: [webChannel()],
-  logger: { error: (e) => logger.error(e), warn: (m) => logger.warn(m) },
+  logger: { error: (e) => logger.error(e), warn: (m) => logger.warn?.(m) },
 });
 export const ctx = chatContext(chat);
 const web = (ctx.customers.get("web") as any)[WEB_INTERNALS] as { presence: any; routes: any };

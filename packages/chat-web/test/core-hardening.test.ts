@@ -14,12 +14,13 @@ import { createChat } from "@n2ns/chat-core";
 import { deliverNow, fixture, useFixture } from "./runtime-fixture.ts";
 import { agentMessagesAfter, listRecentMessages, addAssistantMessageIfAi, addMessage, ensureSession, getSession, listMessages, listPublicMessages, setCustomerContact, setMode, setThread } from "./runtime-fixture.ts";
 import { runAiTurn } from "./runtime-fixture.ts";
+import type { LiveEvent } from "@n2ns/chat-core/events";
 import type {
   ChatDb,
   ChatMessage,
   ChatRedis,
   CoreChatSettings,
-  HandoffChannel,
+  AgentChannel,
   HandoffPlugin,
   LlmClient,
   ModelRequest,
@@ -82,7 +83,7 @@ function createMinimalHandoff(): HandoffPlugin {
   };
 }
 
-function createMemoryChannel(): { channel: HandoffChannel; posts: Array<{ thread: string; text: string }> } {
+function createMemoryChannel(): { channel: AgentChannel; posts: Array<{ thread: string; text: string }> } {
   let next = 1;
   const posts: Array<{ thread: string; text: string }> = [];
   return {
@@ -180,7 +181,7 @@ test("runAiTurn closes the upstream LLM generator if addMessage fails after the 
     },
   };
 
-  const failingDb: ChatDb = {
+  const failingDb: Pick<ChatDb, "query"> = {
     async query(sql: string) {
       if (sql.includes("INSERT INTO chat_messages")) {
         throw new Error("db insert failed");
@@ -337,7 +338,7 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
   let failChannelPost = false;
   let rejectChannelPost = false;
 
-  const guardedChannel: HandoffChannel = {
+  const guardedChannel: AgentChannel = {
     ...channel,
     async post(thread, text) {
       if (failChannelPost) throw new Error("channel down");
@@ -410,7 +411,7 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
   });
   useFixture({
     db: {
-      async query(text, values) {
+      async query(text: string, values?: unknown[]) {
         if (beforeQueryHook) await beforeQueryHook(text, values);
         return pool.query(text, values);
       },
@@ -504,7 +505,7 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
     }
     await setThread(takeoverId, "thr-takeover");
     const agentSaved = await recordAgentReply(takeoverId, "Human agent here.");
-    assert.ok(agentSaved && agentSaved.reopened === true);
+    assert.ok(agentSaved && "reopened" in agentSaved && agentSaved.reopened === true);
     resumeModel.resolve();
     const takeoverRes = await takeoverReq;
     assert.equal(takeoverRes.statusCode, 200);
@@ -723,8 +724,8 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
       })();
     const monoBlocker = new pg.Client({ connectionString: dbUrl, options: `-c search_path=${schema}` });
     await monoBlocker.connect();
-    let agentReplyPromise: Promise<{ id: number; reopened: boolean } | null>;
-    let monoChatPromise: ReturnType<typeof app.inject>;
+    let agentReplyPromise: ReturnType<typeof recordAgentReply>;
+    let monoChatPromise: Promise<{ statusCode: number }>;
     try {
       const { rows: [{ pid: monoPid }] } = await monoBlocker.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
       await monoBlocker.query("BEGIN");
@@ -773,7 +774,7 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
       await monoBlocker.end().catch(() => {});
     }
     const monoAgentSaved = await agentReplyPromise!;
-    assert.ok(monoAgentSaved && monoAgentSaved.reopened === true);
+    assert.ok(monoAgentSaved && "reopened" in monoAgentSaved && monoAgentSaved.reopened === true);
     // Wait until addMessage has committed and runAiTurn is paused mid-generation.
     await monoMidTurn.promise;
     const monoBeforeClose = await listMessages(monoId);
@@ -1238,10 +1239,12 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
 
     // 6. Custom HandoffChannel helpers: uppercase UUIDs still publish SSE events to lowercase subscribers.
     await setThread(histId, "thr-hist");
-    const sseEvents: ChatEvent[] = [];
+    const sseEvents: LiveEvent[] = [];
     const unsub = subscribe(histId, (e) => sseEvents.push(e));
+    let staffMessageId = 0;
     try {
       const reply = await recordAgentReply(histId.toUpperCase(), "Hello from staff");
+      if (reply && "id" in reply) staffMessageId = reply.id;
       assert.ok(reply && "reopened" in reply && reply.reopened === true);
       await deliverNow();
       assert.equal(await closeHumanMode(histId.toUpperCase()), true);
@@ -1250,10 +1253,10 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
       unsub();
     }
     assert.deepEqual(
-      sseEvents.map((e) => (e.type === "mode" ? ["mode", e.mode] : ["message", e.content])),
+      sseEvents.map((e) => (e.type === "mode" ? ["mode", e.mode] : e.type === "message" ? ["message", e.id] : [e.type])),
       [
         ["mode", "human"],
-        ["message", "Hello from staff"],
+        ["message", staffMessageId],
         ["mode", "ai"],
       ],
     );
@@ -1467,7 +1470,7 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
       beforeQueryHook = async sql => {
         if (!sql.includes("role = 'agent'")) return;
         publish(id, { type: "mode", mode: "human" });
-        publish(id, { type: "message", id: next, content: "live" });
+        publish(id, { type: "message", id: next });
       };
       const response = await fetch(`${address}/chat/${id}/events`, {
         headers: { "x-test-drain": "1" }, signal: AbortSignal.timeout(3000),
@@ -1481,7 +1484,8 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
         text += chunk.value;
       }
       await reader.cancel();
-      assert.match(text, /"offline"[\s\S]*"ai"[\s\S]*"human"[\s\S]*"live"/);
+      // both staff messages were stored before the stream opened; the mode change during the backlog follows it
+      assert.match(text, /"offline"[\s\S]*"live"[\s\S]*"ai"[\s\S]*"human"/);
     });
     await t.test("SSE rejects a fourth concurrent stream", async () => {
       const url = `${address}/chat/${seqSessionId}/events`;
@@ -1558,8 +1562,10 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
         if (count === 1) {
           setTimeout(() => {
             publish(id, { type: "mode", mode: "human" });
-            publish(id, { type: "message", id: 999_999, content: "after-drain" });
-            setTimeout(() => { if (!raw.destroyed) raw.emit("drain"); }, 10);
+            void addMessage(id, "agent", "after-drain").then((messageId) => {
+              publish(id, { type: "message", id: messageId });
+              setTimeout(() => { if (!raw.destroyed) raw.emit("drain"); }, 10);
+            });
           }, 10);
           return false;
         }

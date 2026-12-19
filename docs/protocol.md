@@ -39,6 +39,8 @@ No other properties are allowed. The server uses only the last message (and its 
 | `502` | `{"error": "...", "code": "chat_delivery_unknown"}` | the message was stored but it is unknown whether staff received it; every resend with the same `clientMessageId` gets this answer again. Resend under a new `clientMessageId` (staff may then see it twice). |
 | `502` | `{"error": "..."}` without `code` | the message could not be handled; a resend with the same `clientMessageId` is safe. `error` is one of `The message could not be passed on`, `No agent could be reached`, `The reply could not be saved`, `The assistant is unavailable`, `The session is busy`. When the channel definitely did not post a human-mode message, a resend with the same `clientMessageId` forwards the stored message again without storing a second copy. |
 
+A site without an agent channel (AI only) never hands over: when the model asks for a person the reply is answered as usual (`200`, nothing stored for a handoff), and a turn that fails answers `502` `The assistant is unavailable`.
+
 Without a `clientMessageId`, every resend is a new message. The key never deduplicates AI turns: a resend in AI mode runs a new turn.
 
 ## `POST /chat/handoff`
@@ -52,6 +54,7 @@ Request: `{ "sessionId": "<uuid>", "locale": "<locale>" }` (both required, nothi
 | `200` | `{"mode": "human"}` | the session is with a person (now or already) |
 | `200` | `{"mode": "ai", "prompt": "..."}` | the server needs contact details first; `prompt` is the site's `askContact` text, also stored as an assistant message. The customer's next `POST /chat` starts the handoff. |
 | `404` | `{"error": "Unknown chat session"}` | |
+| `409` | `{"error": "No staff desk is configured", "code": "chat_handoff_unavailable"}` | the site runs without an agent channel (AI only): nothing was stored and the conversation stays with the AI |
 | `429` | the site's `limitNotice` with `Retry-After` | handoff requests have their own minute limit and never count against the daily limits |
 | `502` | `{"error": "No agent could be reached"}` or `{"error": "The session is busy"}` | the staff desk could not be reached, or the session's lock timed out |
 
@@ -71,7 +74,7 @@ The stored conversation, for restoring a chat window. Rate limited to 30 request
 
 - `mode`: `"ai"` or `"human"`.
 - `hasEverHuman`: `true` once the session has had a handoff thread, is in human mode, or has a staff message.
-- `messages`: the latest 200 messages, oldest first. `role` is `"user"`, `"assistant"` or `"agent"` (staff, including presence and handback notices); assistant messages that failed or were aborted are left out. `at` is the creation time in milliseconds.
+- `messages`: the latest 200 messages, oldest first. `role` is `"user"`, `"assistant"` or `"agent"` (staff replies; presence, handback and delivery-failure notices go only to the staff thread and are not part of the conversation); assistant messages that failed or were aborted are left out. `at` is the creation time in milliseconds.
 
 `404 {"error": "Unknown chat session"}` when the session does not exist or belongs to another channel.
 
@@ -103,7 +106,7 @@ data: {"content":"Hello, this is Anna from support."}
 ```
 
 - `mode` (no id): `"ai"` or `"human"`. On connect, a session in human mode gets `human` first; a session in AI mode gets `ai` after the staff messages it missed. Later mode changes follow as they happen.
-- `message` (id = the staff message's id): every staff message (role `agent`) after `after` / `Last-Event-ID`, oldest first, read from the database in pages of 100, then live ones as they are stored; each id is sent once per stream.
-- `: ping` comment every 25 seconds.
+- `message` (id = the staff message's id): every staff message (role `agent`) after `after` / `Last-Event-ID`, oldest first, read from the database in pages of 100; then, as the delivery worker of any process delivers them, the newer ones, always in id order (a message is never sent after a newer one); each id is sent once per stream.
+- `: ping` comment every 25 seconds; with it the stream reads the delivered staff messages again, so one whose notification was lost arrives within 25 seconds.
 
-The server closes the stream when it shuts down, when a write does not drain within one second, when a live event arrives while a write is still waiting to drain, or when more than 100 live events queue up while the backlog is being read. The client reconnects with `Last-Event-ID` (or `after`) to resume.
+The server closes the stream when it shuts down, when a write does not drain within one second, when a live event arrives while a write is still waiting to drain, or when more than 100 live events queue up unsent. The client reconnects with `Last-Event-ID` (or `after`) to resume.
