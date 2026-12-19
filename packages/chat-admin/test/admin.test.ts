@@ -27,6 +27,18 @@ test("getSession returns null without querying DB when id is not a UUID", async 
   assert.equal(called, false);
 });
 
+test("chatAdminRoutes rejects missing, empty, or non-function preHandler", async () => {
+  const db: ChatDb = { async query() { return { rows: [], rowCount: 0 }; } };
+
+  for (const invalid of [undefined, [], [null], "not-a-fn"]) {
+    assert.throws(
+      () => chatAdminRoutes({ db, preHandler: invalid as never }),
+      /preHandler/i,
+      `expected chatAdminRoutes to reject invalid preHandler: ${JSON.stringify(invalid)}`,
+    );
+  }
+});
+
 test("chatAdminRoutes enforces host preHandler, serves GET /sessions and GET /sessions/:id, and supports enrichment", async () => {
   const sessionId = randomUUID();
   const created = new Date("2026-01-10T08:00:00Z");
@@ -168,7 +180,7 @@ test("chatAdminRoutes enforces host preHandler, serves GET /sessions and GET /se
 
   // prefix: "/" must mount at /sessions (not //sessions).
   const rootApp = Fastify();
-  await rootApp.register(chatAdminRoutes({ db, prefix: "/" }));
+  await rootApp.register(chatAdminRoutes({ db, prefix: "/", preHandler: async () => {} }));
   try {
     const res = await rootApp.inject({ method: "GET", url: "/sessions" });
     assert.equal(res.statusCode, 200);
@@ -314,8 +326,8 @@ test(
            ($1, 'user', 'Do you offer 100% fiber uptime?', NULL, NULL, NULL, NULL, NULL, '2026-01-01T10:00:00Z'),
            ($1, 'assistant', 'Yes, our SLA is documented online.', 'complete', 'model-a', 100, 40, NULL, '2026-01-01T10:01:00Z'),
            ($1, 'assistant', 'Second answer', 'complete', 'model-b', 50, 20, 'Internal note', '2026-01-01T10:05:00Z'),
-           ($2, 'user', '你好，需要人工处理订单', NULL, NULL, NULL, NULL, NULL, '2026-01-05T10:00:00Z'),
-           ($2, 'agent', '好的，我来跟进。', NULL, NULL, NULL, NULL, NULL, '2026-01-05T12:00:00Z'),
+           ($2, 'user', '你好，需要人工处理订单 1000', NULL, NULL, NULL, NULL, NULL, '2026-01-05T10:00:00Z'),
+           ($2, 'agent', '好的，LiteralXunderscore 我来跟进。', NULL, NULL, NULL, NULL, NULL, '2026-01-05T12:00:00Z'),
            ($3, 'user', 'Literal_underscore query', NULL, NULL, NULL, NULL, NULL, '2026-01-10T09:00:00Z')`,
         [s1, s2, s3],
       );
@@ -363,7 +375,7 @@ test(
       // Missing session returns null and 404 over Fastify.
       assert.equal(await getSession(pool, randomUUID()), null);
       const app = Fastify();
-      await app.register(chatAdminRoutes({ db: pool, prefix: "/admin" }));
+      await app.register(chatAdminRoutes({ db: pool, prefix: "/admin", preHandler: async () => {} }));
       try {
         const res = await app.inject({ method: "GET", url: `/admin/sessions/${s2}` });
         assert.equal(res.statusCode, 200);

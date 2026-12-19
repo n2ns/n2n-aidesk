@@ -26,6 +26,7 @@ beforeEach(() => {
   localStorage.clear();
   sessionStorage.clear();
   delete window.N2nChat;
+  delete globalThis[Symbol.for("@n2ns/chat-embed/state")];
   globalThis.fetch = async () =>
     new NativeResponse("Hello from embed API", {
       status: 200,
@@ -37,6 +38,7 @@ afterEach(() => {
   document.head.innerHTML = "";
   document.body.innerHTML = "";
   delete window.N2nChat;
+  delete globalThis[Symbol.for("@n2ns/chat-embed/state")];
 });
 
 test("auto-mounts from script data-api-url and data-locale inside an isolated Shadow DOM", async () => {
@@ -142,4 +144,105 @@ test("rejects CSS injection in theme keys/values and ships self-contained declar
   assert.ok(!dts.includes("@n2ns/chat-widget"), "published .d.ts must not reference devDependency @n2ns/chat-widget");
   assert.ok(!dts.includes("export declare function mount"), "IIFE bundle must not declare non-existent ESM function export");
   assert.ok(dts.includes("interface Window") && dts.includes("N2nChat?: N2nChatGlobal"));
+});
+
+test("prevents duplicate auto-mount, rejects duplicate active storageKey, and exposes window.N2nChat.auto", async () => {
+  const script1 = document.createElement("script");
+  script1.setAttribute("data-api-url", "https://api.example.com");
+  script1.setAttribute("data-locale", "en");
+  script1.setAttribute("data-hidden", "true");
+  document.body.append(script1);
+
+  executeBundle();
+  await settle();
+
+  assert.equal(document.body.querySelectorAll("[data-n2n-chat-host]").length, 1);
+  assert.ok(window.N2nChat?.auto, "auto-mounted instance should be exposed on window.N2nChat.auto");
+  assert.equal(window.N2nChat.auto.shadowRoot.querySelector("#chat-panel"), null);
+
+  // Host can update the auto-mounted instance via window.N2nChat.auto.
+  window.N2nChat.auto.update({ hidden: false });
+  await settle();
+  assert.ok(window.N2nChat.auto.shadowRoot.querySelector("#chat-panel"));
+
+  // Executing the script a second time (even with a second script tag) must not create another auto-mounted instance.
+  const script2 = document.createElement("script");
+  script2.setAttribute("data-api-url", "https://api.example.com");
+  script2.setAttribute("data-locale", "zh");
+  document.body.append(script2);
+  executeBundle();
+  await settle();
+  assert.equal(document.body.querySelectorAll("[data-n2n-chat-host]").length, 1);
+
+  // Manual mount reusing the same storageKey ("chat-widget") must throw.
+  assert.throws(
+    () => window.N2nChat.mount({ apiUrl: "https://api.example.com", locale: "en" }),
+    /storageKey/i,
+  );
+
+  // Manual mount with a distinct storageKey succeeds.
+  const second = window.N2nChat.mount({
+    apiUrl: "https://api.example.com",
+    locale: "en",
+    storageKey: "second-widget",
+  });
+  await settle();
+  assert.equal(document.body.querySelectorAll("[data-n2n-chat-host]").length, 2);
+
+  // Unmounting frees both storage keys and clears window.N2nChat.auto.
+  window.N2nChat.auto.unmount();
+  second.unmount();
+  await settle();
+  assert.equal(window.N2nChat.auto, undefined);
+  const reMounted = window.N2nChat.mount({ apiUrl: "https://api.example.com", locale: "en" });
+  reMounted.unmount();
+});
+
+test("waits for DOMContentLoaded when document.readyState is loading and bundles a single React copy", async () => {
+  const originalReadyState = Object.getOwnPropertyDescriptor(document, "readyState");
+  Object.defineProperty(document, "readyState", { configurable: true, get: () => "loading" });
+  try {
+    const script = document.createElement("script");
+    script.setAttribute("data-api-url", "https://api.example.com");
+    script.setAttribute("data-locale", "en");
+    document.body.append(script);
+
+    executeBundle();
+    await settle();
+    assert.equal(document.body.querySelectorAll("[data-n2n-chat-host]").length, 0, "must not mount before DOMContentLoaded");
+
+    document.dispatchEvent(new Event("DOMContentLoaded"));
+    await settle();
+    assert.equal(document.body.querySelectorAll("[data-n2n-chat-host]").length, 1, "must mount after DOMContentLoaded");
+    assert.ok(window.N2nChat?.auto);
+    window.N2nChat.auto.unmount();
+  } finally {
+    if (originalReadyState) Object.defineProperty(document, "readyState", originalReadyState);
+    else delete document.readyState;
+  }
+
+  // Verify the built IIFE bundles only one copy of React and ReactDOM.
+  assert.equal(
+    (bundleCode.match(/rendererPackageName:"react-dom"/g) ?? []).length,
+    1,
+    "expected exactly one react-dom renderer in dist/chat-embed.js",
+  );
+  assert.equal(
+    (bundleCode.match(/reconcilerVersion:"[^"]+"/g) ?? []).length,
+    1,
+    "expected exactly one React reconciler version marker in dist/chat-embed.js",
+  );
+  const esbuild = await import("esbuild");
+  const metaResult = await esbuild.build({
+    entryPoints: [new URL("../src/index.ts", import.meta.url).pathname],
+    bundle: true,
+    format: "iife",
+    platform: "browser",
+    write: false,
+    metafile: true,
+    define: { "process.env.NODE_ENV": '"production"', __CHAT_WIDGET_STYLES__: '""' },
+  });
+  const inputs = Object.keys(metaResult.metafile.inputs);
+  assert.equal(inputs.filter((p) => p.endsWith("/react/index.js")).length, 1, "expected exactly one react/index.js input");
+  assert.equal(inputs.filter((p) => p.endsWith("/react-dom/index.js")).length, 1, "expected exactly one react-dom/index.js input");
 });

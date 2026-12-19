@@ -44,7 +44,7 @@ const summary = await runEvalSuite({
 });
 ```
 
-When any case fails, `runEvalSuite` sets `process.exitCode = 1` (override with `setExitCode: false` when embedding in a custom harness).
+When any case fails, `runEvalSuite` sets `process.exitCode = 1` (override with `setExitCode: false` when embedding in a custom harness). When a `judge` is configured, unsupported claims returned by the judge fail the case by default; pass `failOnUnsupported: false` to record them as flagged without failing. Cases marked `expectsDeclined: true` also fail if the assistant returns an empty reply.
 
 ## Testing
 

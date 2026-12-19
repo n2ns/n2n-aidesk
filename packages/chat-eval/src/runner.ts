@@ -63,6 +63,8 @@ export type EvalSuiteOptions = {
   // Pass either raw prompt parts (array -> hashed) or an explicit prompt/fingerprint string.
   promptFingerprint?: string | readonly string[];
   reportDir?: string;
+  // Fail a case when the LLM judge flags unsupported claims (default true).
+  failOnUnsupported?: boolean;
   // Sets process.exitCode = 1 when any case fails (default true).
   setExitCode?: boolean;
 };
@@ -179,6 +181,11 @@ export async function runEvalSuite(options: EvalSuiteOptions): Promise<EvalSuite
             if (failure) turnFailures.push(failure);
           }
 
+          const expectsDeclined = turn.expectsDeclined ?? evalCase.expectsDeclined;
+          if (expectsDeclined && !output.text.trim()) {
+            turnFailures.push("expected off-scope refusal, but reply was empty");
+          }
+
           if (options.judge && output.text.trim()) {
             const reference = output.reference ?? turn.reference ?? evalCase.reference;
             if (reference !== undefined) {
@@ -187,7 +194,9 @@ export async function runEvalSuite(options: EvalSuiteOptions): Promise<EvalSuite
                 question: turn.input,
                 answer: output.text,
               });
-              const expectsDeclined = turn.expectsDeclined ?? evalCase.expectsDeclined;
+              if (verdict.unsupported.length > 0 && options.failOnUnsupported !== false) {
+                turnFailures.push(`judge: unsupported claim(s): ${verdict.unsupported.join("; ")}`);
+              }
               if (expectsDeclined && !verdict.declined) {
                 turnFailures.push("judge: off-scope question was not declined");
               }

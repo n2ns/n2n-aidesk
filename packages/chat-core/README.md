@@ -96,9 +96,23 @@ await stopPresence();    // 3. Clear the idle sweep interval, pending away timer
 await pool.end();        // 4. Close the PostgreSQL pool (and Redis client)
 ```
 
+## Helpers (`@n2ns/chat-core/helpers`)
+
+Optional pure functions and plugin factories so a host site can start with just a system prompt and override only what it needs (all helpers take their dependencies such as `llm` or `redis` as parameters and never touch the global runtime):
+
+- **`TRANSFER_TO_HUMAN_TOOL`**: standard parameterless `transfer_to_human` `ToolSpec`.
+- **`createBasicTurnPlugin(options)`**: builds a complete `TurnPlugin` with built-in `en` and `zh` texts (every field overridable). Provide `system` (a string or async builder) to run full turns immediately.
+  - **Custom `tools` require `finalize`**: if you pass non-empty `tools`, you must also pass a `finalize` handler; the default `finalize` ignores tool calls, so constructing with `tools` and no `finalize` throws an error.
+  - **`handoffTool: false`**: disables both the transfer tool and reply-text handoff detection by default; pass `detectAnnouncedHandoff: true` explicitly if you still want text-based detection.
+- **`createDefaultHandoffPlugin(options)`**: builds a `HandoffPlugin` with built-in `en` or `zh` staff copy where every field (`languageName`, `source`, `presence`, `handoffLabel`, etc.) can be overridden.
+- **`announcesHandoff(text, locale?)` / `stripHandoffAnnouncement(text, locale?, extra?)`**: detects unambiguous transfer announcements (ignoring questions, conditionals, and negated transfer phrases) and strips them while keeping substantive lead text.
+- **`formatStoredLocation(content, place?, locale?)` / `stripStoredLocation(stored)` / `mapLink(place)`**: formats a shared location with a Google Maps link and reverses it for model history.
+- **`createScriptLanguageDetector(locales, customScripts?)` / `inLanguage(text, locale, customScripts?)` / `translateReply(llm, text, locale, signal, options?)`**: Unicode script-based language detection constrained to your configured `locales`, prose script validation, and translation fallback using the passed `LlmClient`.
+- **`createCooldownAlert({ redis?, prefix, cooldownSeconds, send })`**: sends at most one alert per key per cooldown window, coordinating via Redis (with token-owned locks) when ready and falling back to an in-memory cooldown map otherwise.
+
 ## Exports
 
-- `@n2ns/chat-core/contact`, `events`, `handoff`, `llm`, `presence`, `queue`, `rate-limit`, `routes`, `runtime`, `store`, `turn`, `types`
+- `@n2ns/chat-core/contact`, `events`, `handoff`, `helpers`, `llm`, `presence`, `queue`, `rate-limit`, `routes`, `runtime`, `store`, `turn`, `types`
 - `@n2ns/chat-core/migrations/0001_core.sql`, `@n2ns/chat-core/migrations/0002_forward_rejected.sql`
 
 ## Testing

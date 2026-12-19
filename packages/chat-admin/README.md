@@ -5,7 +5,7 @@ Read-only conversation records queries, Fastify routes, and React components for
 ## Subpaths
 
 - **`@n2ns/chat-admin/queries`**: `listSessions(db, filters)` (locale, mode, channel, contact/message text search, date range, pagination) and `getSession(db, id)` (session metadata, token/model totals, and chronological messages).
-- **`@n2ns/chat-admin/server`**: `chatAdminRoutes({ db, prefix?, preHandler?, enrichSessions?, enrichSession? })` exposing read-only `GET /sessions` and `GET /sessions/:id`. Authorization is owned by the host's `preHandler`.
+- **`@n2ns/chat-admin/server`**: `chatAdminRoutes({ db, preHandler, prefix?, enrichSessions?, enrichSession? })` exposing read-only `GET /sessions` and `GET /sessions/:id`. **`preHandler` is required** (passing `undefined`, an empty array, or a non-function throws at registration) because these endpoints return sensitive customer data including visitor IP addresses, contact details, and full conversation transcripts.
 - **`@n2ns/chat-admin/react`**: `ChatSessionList`, `ChatSessionDetail`, and `ChatTranscript` components with built-in `en` and `zh` strings plus `extraColumns` and `extraFacts` slots for site-specific fields.
 - **`@n2ns/chat-admin/styles.css`**: Overridable standalone styles using `--chat-admin-*` custom properties.
 

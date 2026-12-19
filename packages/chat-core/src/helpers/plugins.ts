@@ -117,12 +117,17 @@ export type BasicTurnPluginOptions = {
 
 // Creates a ready-to-use TurnPlugin with built-in en/zh texts so a site can start with just a system prompt.
 export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlugin {
+  if (options.tools?.length && !options.finalize) {
+    throw new Error(
+      "createBasicTurnPlugin: custom `tools` require a `finalize` handler to process tool calls (the default finalize ignores tool calls)",
+    );
+  }
   const locales = options.locales?.length ? [...options.locales] : ["en"];
   const detectLocale = options.languageOf ?? createScriptLanguageDetector(locales);
   const connecting = buildLocaleMap(locales, "connecting", options.text?.connecting);
   const askContact = buildLocaleMap(locales, "askContact", options.text?.askContact);
-  const detectAnnounced = options.detectAnnouncedHandoff ?? true;
   const handoffTool = options.handoffTool === false ? undefined : (options.handoffTool ?? TRANSFER_TO_HUMAN_TOOL);
+  const detectAnnounced = options.detectAnnouncedHandoff ?? handoffTool !== undefined;
 
   const resolveSettings = async (): Promise<CoreChatSettings> => {
     if (typeof options.settings === "function") return await options.settings();

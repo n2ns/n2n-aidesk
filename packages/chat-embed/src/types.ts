@@ -65,6 +65,7 @@ export type MountedChat = {
 
 export type N2nChatGlobal = {
   mount(options: ChatEmbedOptions): MountedChat;
+  readonly auto?: MountedChat;
 };
 
 declare global {

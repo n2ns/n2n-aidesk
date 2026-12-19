@@ -15,7 +15,8 @@ export type ChatAdminRoutesOptions<
 > = {
   db: ChatDb;
   prefix?: string;
-  preHandler?: preHandlerHookHandler | preHandlerHookHandler[];
+  // Required host authorization guard; routes expose customer IPs, contacts, and full transcripts.
+  preHandler: preHandlerHookHandler | preHandlerHookHandler[];
   enrichSessions?: (rows: AdminSessionSummary[], request: FastifyRequest) => Promise<TListRow[]> | TListRow[];
   enrichSession?: (session: AdminSessionDetail, request: FastifyRequest) => Promise<TDetail> | TDetail;
 };
@@ -44,9 +45,13 @@ export function chatAdminRoutes<
   TDetail extends AdminSessionDetail = AdminSessionDetail,
 >(options: ChatAdminRoutesOptions<TListRow, TDetail>): FastifyPluginAsync {
   const { db, prefix, preHandler, enrichSessions, enrichSession } = options;
+  const handlers = Array.isArray(preHandler) ? preHandler : [preHandler];
+  if (handlers.length === 0 || handlers.some((handler) => typeof handler !== "function")) {
+    throw new Error("chatAdminRoutes requires a preHandler function or non-empty array of preHandler functions");
+  }
 
   return async function registerChatAdminRoutes(app: FastifyInstance) {
-    const routeGuard = preHandler ? { preHandler } : {};
+    const routeGuard = { preHandler: handlers };
 
     app.get<{ Querystring: ListQuery }>(
       joinPath(prefix, "/sessions"),

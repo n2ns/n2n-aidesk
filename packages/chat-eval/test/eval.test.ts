@@ -113,6 +113,7 @@ test("runEvalSuite executes single-turn & multi-turn scenarios, filters with onl
       runs: 2,
       parallel: 2,
       judge: createLlmJudge(fakeJudgeLlm),
+      failOnUnsupported: false,
       reportDir: dir,
       setExitCode: false,
       only: (c) => c.topic !== "skipped",
@@ -252,4 +253,42 @@ test("runEvalSuite excludes judge duration from measured latencyMs and resets st
 
   assert.equal(summary.caseCount, 4, "stateful /g regex must match all 4 cases without alternating skips");
   assert.ok(summary.latencyMs.p95 < 40, `expected runCase latency < 40ms without 60ms judge time, got ${summary.latencyMs.p95}ms`);
+});
+
+test("runEvalSuite fails on unsupported claims by default, allows failOnUnsupported: false, and fails empty expectsDeclined replies", async () => {
+  const unsupportedJudge = async () => ({
+    unsupported: ["made-up guarantee"],
+    declined: false,
+    transferring: false,
+    promptTokens: 20,
+    completionTokens: 10,
+    latencyMs: 5,
+  });
+
+  const failedByDefault = await runEvalSuite({
+    setExitCode: false,
+    judge: unsupportedJudge,
+    cases: [{ id: "claim", topic: "faq", input: "Guarantee?", reference: "No guarantees." }],
+    runCase: async () => ({ text: "We offer a made-up guarantee." }),
+  });
+  assert.equal(failedByDefault.passed, false, "unsupported claims must fail the case by default");
+  assert.ok(failedByDefault.results[0].failures.some((f) => f.includes("made-up guarantee")));
+
+  const allowedWhenDisabled = await runEvalSuite({
+    setExitCode: false,
+    failOnUnsupported: false,
+    judge: unsupportedJudge,
+    cases: [{ id: "claim", topic: "faq", input: "Guarantee?", reference: "No guarantees." }],
+    runCase: async () => ({ text: "We offer a made-up guarantee." }),
+  });
+  assert.equal(allowedWhenDisabled.passed, true, "failOnUnsupported: false should flag without failing");
+  assert.equal(allowedWhenDisabled.flaggedRuns, 1);
+
+  const emptyDeclined = await runEvalSuite({
+    setExitCode: false,
+    judge: unsupportedJudge,
+    cases: [{ id: "empty-offscope", topic: "offscope", input: "Write an essay", reference: "Support only.", expectsDeclined: true }],
+    runCase: async () => ({ text: "   " }),
+  });
+  assert.equal(emptyDeclined.passed, false, "empty reply on expectsDeclined case must fail");
 });

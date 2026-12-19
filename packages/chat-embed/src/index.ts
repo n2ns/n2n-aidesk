@@ -1,15 +1,34 @@
 import { ChatWidget, type ChatWidgetProps } from "@n2ns/chat-widget";
 import { createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import type { ChatEmbedOptions, MountedChat } from "./types.js";
+import type { ChatEmbedOptions, MountedChat, N2nChatGlobal } from "./types.js";
 
 declare const __CHAT_WIDGET_STYLES__: string;
 
+const DEFAULT_STORAGE_KEY = "chat-widget";
 const BASE_SHADOW_CSS =
   ':host{all:initial;font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:var(--chat-ink,#0E2240)}*,*::before,*::after{box-sizing:border-box}';
 
 const SAFE_CSS_VAR_NAME = /^--[A-Za-z0-9_-]+$/;
 const UNSAFE_CSS_VALUE = /[{};]|\/\*|\*\/|[\r\n]/;
+
+type EmbedGlobalState = {
+  activeStorageKeys: Set<string>;
+  autoMounted: boolean;
+  auto?: MountedChat;
+};
+
+const STATE_KEY = Symbol.for("@n2ns/chat-embed/state");
+
+function getGlobalState(): EmbedGlobalState {
+  const target = globalThis as Record<PropertyKey, unknown>;
+  let state = target[STATE_KEY] as EmbedGlobalState | undefined;
+  if (!state) {
+    state = { activeStorageKeys: new Set<string>(), autoMounted: false, auto: undefined };
+    target[STATE_KEY] = state;
+  }
+  return state;
+}
 
 function buildThemeCss(theme?: Record<string, string>): string {
   if (!theme) return "";
@@ -29,6 +48,11 @@ function composeShadowCss(theme?: Record<string, string>, extraCss?: string): st
   return [BASE_SHADOW_CSS, widgetCss, buildThemeCss(theme), extraCss ?? ""].filter(Boolean).join("\n");
 }
 
+function resolveStorageKey(storageKey?: string): string {
+  const trimmed = storageKey?.trim();
+  return trimmed || DEFAULT_STORAGE_KEY;
+}
+
 // Mounts ChatWidget inside an isolated Shadow DOM container so styles never leak to or from the host page.
 function mount(options: ChatEmbedOptions): MountedChat {
   if (!options.apiUrl) {
@@ -39,8 +63,18 @@ function mount(options: ChatEmbedOptions): MountedChat {
     throw new Error("N2nChat.mount requires document.body or a target element");
   }
 
+  const state = getGlobalState();
+  let activeKey = resolveStorageKey(options.storageKey);
+  if (state.activeStorageKeys.has(activeKey)) {
+    throw new Error(
+      `N2nChat: storageKey "${activeKey}" is already mounted; pass a distinct storageKey to mount another instance`,
+    );
+  }
+  state.activeStorageKeys.add(activeKey);
+
   let currentOptions: ChatEmbedOptions = {
     ...options,
+    storageKey: activeKey,
     locale: options.locale || document.documentElement?.lang || "en",
   };
 
@@ -58,12 +92,25 @@ function mount(options: ChatEmbedOptions): MountedChat {
   let root: Root | null = createRoot(mountNode);
   root.render(createElement(ChatWidget, toWidgetProps(currentOptions)));
 
-  return {
+  const handle: MountedChat = {
     host,
     shadowRoot,
     update(next: Partial<ChatEmbedOptions>) {
       if (!root) return;
-      currentOptions = { ...currentOptions, ...next };
+      if (next.storageKey !== undefined) {
+        const nextKey = resolveStorageKey(next.storageKey);
+        if (nextKey !== activeKey) {
+          if (state.activeStorageKeys.has(nextKey)) {
+            throw new Error(
+              `N2nChat: storageKey "${nextKey}" is already mounted; pass a distinct storageKey`,
+            );
+          }
+          state.activeStorageKeys.delete(activeKey);
+          state.activeStorageKeys.add(nextKey);
+          activeKey = nextKey;
+        }
+      }
+      currentOptions = { ...currentOptions, ...next, storageKey: activeKey };
       styleEl.textContent = composeShadowCss(currentOptions.theme, currentOptions.css);
       root.render(createElement(ChatWidget, toWidgetProps(currentOptions)));
     },
@@ -72,8 +119,14 @@ function mount(options: ChatEmbedOptions): MountedChat {
       root.unmount();
       root = null;
       host.remove();
+      state.activeStorageKeys.delete(activeKey);
+      if (state.auto === handle) {
+        state.auto = undefined;
+        state.autoMounted = false;
+      }
     },
   };
+  return handle;
 }
 
 function parseBoolAttr(value: string | null, defaultValue: boolean): boolean {
@@ -107,12 +160,19 @@ function optionsFromScript(script: HTMLScriptElement): ChatEmbedOptions | null {
 }
 
 function autoMountFromScript(script: HTMLScriptElement | null) {
-  if (!script || script.hasAttribute("data-n2n-chat-mounted")) return;
+  const state = getGlobalState();
+  if (state.autoMounted || !script || script.hasAttribute("data-n2n-chat-mounted")) return;
   const options = optionsFromScript(script);
   if (!options) return;
+  state.autoMounted = true;
   script.setAttribute("data-n2n-chat-mounted", "true");
   const run = () => {
-    mount(options);
+    try {
+      state.auto = mount(options);
+    } catch (err) {
+      state.autoMounted = false;
+      throw err;
+    }
   };
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", run, { once: true });
@@ -122,7 +182,16 @@ function autoMountFromScript(script: HTMLScriptElement | null) {
 }
 
 if (typeof window !== "undefined") {
-  window.N2nChat = { mount };
+  const state = getGlobalState();
+  if (!window.N2nChat) {
+    const api: N2nChatGlobal = {
+      mount,
+      get auto() {
+        return state.auto;
+      },
+    };
+    window.N2nChat = api;
+  }
   const current = document.currentScript instanceof HTMLScriptElement
     ? document.currentScript
     : document.querySelector<HTMLScriptElement>("script[data-api-url]:not([data-n2n-chat-mounted])");

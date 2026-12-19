@@ -55,6 +55,13 @@ test("announcesHandoff distinguishes active transfers from offers and questions"
   assert.equal(announcesHandoff("If you need billing help, I can connect you to a human.", "en"), false);
   assert.equal(announcesHandoff("如果需要的话，我可以为您转接人工客服。", "zh"), false);
   assert.equal(announcesHandoff("需要我帮您转人工吗？", "zh"), false);
+
+  // Review #2 counterexamples: questions, conditionals, and negations must never trigger handoff.
+  assert.equal(announcesHandoff("Let me transfer you to a specialist. Is that okay?", "en"), false);
+  assert.equal(announcesHandoff("I will connect you with our team once you confirm.", "en"), false);
+  assert.equal(announcesHandoff("I am not transferring you to anyone.", "en"), false);
+  assert.equal(announcesHandoff("I am connecting you with a colleague, if that is OK", "en"), false);
+  assert.equal(announcesHandoff("您要我为您转接人工吗", "zh"), false);
 });
 
 test("stripHandoffAnnouncement removes transfer sentences while preserving lead text", () => {
@@ -391,23 +398,46 @@ test("createBasicTurnPlugin runs a full turn with only a system prompt and suppo
   assert.equal(savedMessages[0].role, "user");
   assert.equal(savedMessages[1].content, "Acme is open 9am-5pm.");
 
-  // Verify announced-handoff detection & custom overrides.
-  const custom = createBasicTurnPlugin({
+  // Review #3: supplying custom tools without finalize must throw at construction time.
+  assert.throws(
+    () =>
+      createBasicTurnPlugin({
+        system: "Support",
+        tools: [{ name: "lookup_order", description: "Look up an order", parameters: { type: "object", properties: {} } }],
+      }),
+    /finalize/i,
+  );
+
+  // Review #5: handoffTool: false disables announced-handoff detection unless detectAnnouncedHandoff: true is explicit.
+  const noHandoff = createBasicTurnPlugin({
     system: () => "Dynamic system",
     handoffTool: false,
     text: { connecting: { en: "Transferring now." } },
   });
-  const req = await custom.modelRequest({} as TurnInput, null);
+  const req = await noHandoff.modelRequest({} as TurnInput, null);
   assert.equal(req.system, "Dynamic system");
   assert.equal(req.tools, undefined);
   assert.equal(req.handoffTool, undefined);
 
-  const finalized = await custom.finalize(
+  const finalizedDisabled = await noHandoff.finalize(
     { language: "en" } as TurnInput,
     null,
     { text: "Connecting you to a colleague now.", handoff: false, calls: [] },
     1,
   );
-  assert.equal(finalized.handoff, true);
-  assert.equal(finalized.text, "Connecting you to a colleague now.");
+  assert.equal(finalizedDisabled.handoff, false);
+  assert.equal(finalizedDisabled.text, "Connecting you to a colleague now.");
+
+  const explicitDetect = createBasicTurnPlugin({
+    system: "Dynamic system",
+    handoffTool: false,
+    detectAnnouncedHandoff: true,
+  });
+  const finalizedExplicit = await explicitDetect.finalize(
+    { language: "en" } as TurnInput,
+    null,
+    { text: "Connecting you to a colleague now.", handoff: false, calls: [] },
+    1,
+  );
+  assert.equal(finalizedExplicit.handoff, true);
 });

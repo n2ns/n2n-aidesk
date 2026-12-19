@@ -18,9 +18,11 @@ Add one script tag with `data-api-url` (and optional `data-locale`, `data-assist
 ></script>
 ```
 
+The auto-mounted instance handle is exposed on `window.N2nChat.auto` so the host page can call `window.N2nChat.auto?.update({ hidden: false })` or `window.N2nChat.auto?.unmount()`. At most one auto-mounted instance is created per page; loading the script again is a no-op.
+
 ### Manual mount via `window.N2nChat.mount(options)`
 
-Omit `data-api-url` on the script tag and call `window.N2nChat.mount(options)` with the full `@n2ns/chat-widget` prop set plus optional `target`, `theme` (CSS custom properties), and `css`:
+Omit `data-api-url` on the script tag and call `window.N2nChat.mount(options)` with the full `@n2ns/chat-widget` prop set plus optional `target`, `theme` (CSS custom properties), and `css`. Each active mounted instance must use a distinct `storageKey` (default `"chat-widget"`); calling `mount()` with a `storageKey` already in use throws an error.
 
 ```html
 <script src="https://cdn.example.com/chat-embed.js"></script>
