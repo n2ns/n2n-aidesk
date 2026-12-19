@@ -1430,6 +1430,21 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
       await Promise.all(responses.map(r => r.body!.cancel()));
       assert.deepEqual(responses.map(r => r.status).sort(), [200, 200, 200, 429]);
     });
+    await t.test("chatRoutes maxStreamsPerSession sets the per-session SSE stream limit", async () => {
+      const id = randomUUID();
+      await ensureSession(id, "en", "127.0.0.1");
+      const limited = Fastify();
+      await limited.register(chatRoutes, { maxStreamsPerSession: 1 });
+      const limitedAddress = await limited.listen({ port: 0, host: "127.0.0.1" });
+      try {
+        const url = `${limitedAddress}/chat/${id}/events`;
+        const responses = await Promise.all(Array.from({ length: 2 }, () => fetch(url)));
+        await Promise.all(responses.map(r => r.body!.cancel()));
+        assert.deepEqual(responses.map(r => r.status).sort(), [200, 429]);
+      } finally {
+        await limited.close();
+      }
+    });
     await t.test("SSE disconnects a socket that never drains", async () => {
       const signal = AbortSignal.timeout(3000);
       await fetch(`${address}/chat/${histId}/events`, { headers: { "x-test-block": "1" }, signal }).catch(() => {});

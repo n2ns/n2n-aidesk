@@ -16,7 +16,7 @@ import type { ChatMessage } from "./types.js";
 const MAX_MESSAGES = 20;
 const MAX_HISTORY = 19;
 const MAX_CHARS = 1000;
-const MAX_STREAMS = 3;
+const DEFAULT_MAX_STREAMS = 3;
 const streamsBySession = new Map<string, number>();
 const DRAIN_TIMEOUT_MS = 1_000;
 const HEARTBEAT_MS = 25_000;
@@ -40,7 +40,13 @@ function markAction(reply: FastifyReply, action: string) {
   reply.header("Access-Control-Expose-Headers", "X-Chat-Action");
 }
 
-export async function chatRoutes(app: FastifyInstance) {
+export type ChatRoutesOptions = {
+  // open GET /chat/:sessionId/events streams allowed per session; more get HTTP 429 (default 3)
+  maxStreamsPerSession?: number;
+};
+
+export async function chatRoutes(app: FastifyInstance, options: ChatRoutesOptions = {}) {
+  const maxStreams = options.maxStreamsPerSession ?? DEFAULT_MAX_STREAMS;
   const locale = { enum: [...chatRuntime().turn.locales] };
   let closing = false;
   const instanceStreams = new Set<() => void>();
@@ -345,7 +351,7 @@ export async function chatRoutes(app: FastifyInstance) {
     }
     if (reply.raw.destroyed) return reply;
     const count = streamsBySession.get(id) ?? 0;
-    if (count >= MAX_STREAMS) {
+    if (count >= maxStreams) {
       unsubscribe();
       return reply.code(429).send({ error: "Too many open chat streams" });
     }
