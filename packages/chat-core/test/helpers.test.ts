@@ -80,6 +80,18 @@ test("announcesHandoff keeps true transfers when unrelated negation or follow-up
   // Negation modifying the transfer itself must still be false.
   assert.equal(announcesHandoff("I am not transferring you to a specialist.", "en"), false);
   assert.equal(announcesHandoff("我不会为您转接人工客服。", "zh"), false);
+
+  // Review round 1 edge cases: zh/en negation symmetry, plural targets, and follow-up confirmation questions.
+  assert.equal(announcesHandoff("我并没有正在为您转到人工客服。", "zh"), false);
+  assert.equal(announcesHandoff("目前没有正在帮您转专员。", "zh"), false);
+  assert.equal(announcesHandoff("I'm not currently connecting you to a specialist.", "en"), false);
+  assert.equal(announcesHandoff("I'm not yet transferring you to a colleague.", "en"), false);
+  assert.equal(announcesHandoff("I'm connecting you to one of our specialists.", "en"), true);
+  assert.equal(announcesHandoff("Connecting you with one of our colleagues now.", "en"), true);
+  assert.equal(announcesHandoff("I'm transferring you to our customer service representatives.", "en"), true);
+  assert.equal(announcesHandoff("Let me transfer you to a specialist. Would you like that?", "en"), false);
+  assert.equal(announcesHandoff("我先为您转接人工客服。请问可以吗？", "zh"), false);
+  assert.equal(announcesHandoff("我先为您转接人工客服。可以吗。", "zh"), false);
 });
 
 test("stripHandoffAnnouncement removes transfer sentences while preserving lead text", () => {
