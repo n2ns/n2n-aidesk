@@ -267,6 +267,60 @@ export interface HandoffPlugin {
 // A Fastify plugin, typed structurally so the core needs no Fastify dependency.
 export type ChatRoutes = (app: any, options?: any) => Promise<void>;
 
+export type ChannelCapabilities = {
+  // the core tells the channel when a session is handed to a person, when staff reply and when it goes back to AI,
+  // so the channel can post "customer left / is back / is not there" notices in the thread
+  presence: boolean;
+  // the customer is anonymous, so the core asks for contact details before a handoff
+  asksContactBeforeHandoff: boolean;
+};
+
+// Where a stored message goes: the session it belongs to (a channel finds its own address for it).
+export type DeliveryTarget = { sessionId: string };
+export type OutboundMessage = { id: number; content: string };
+// sentParts: parts of a long message already sent; onPart records progress so a resend continues after them.
+export type DeliveryProgress = { sentParts: number; onPart(sentParts: number): Promise<void> };
+
+// Thrown by CustomerChannel.deliver: permanent when the platform refused for good (any other error is retried).
+export class DeliveryError extends Error {
+  readonly permanent: boolean;
+  readonly retryAfterSeconds?: number;
+  constructor(message: string, options: { permanent: boolean; retryAfterSeconds?: number; cause?: unknown }) {
+    super(message, options.cause === undefined ? undefined : { cause: options.cause });
+    this.name = "DeliveryError";
+    this.permanent = options.permanent;
+    if (options.retryAfterSeconds !== undefined) this.retryAfterSeconds = options.retryAfterSeconds;
+  }
+}
+
+// Called by the core for sessions of a channel whose capabilities.presence is true.
+export interface ChannelPresence {
+  // the session was handed to a person (or reopened by a staff reply)
+  handedOver(sessionId: string): void;
+  // staff replied in human mode
+  agentReplied(sessionId: string): Promise<void>;
+  // the session went back to AI (closed by staff or handed back when idle); resolves once notices already being
+  // posted for it are done, so the core's own notice comes after them
+  handedBack(sessionId: string): Promise<void>;
+}
+
+// A platform where customers write: stored in chat_sessions.channel as its id ("web", "telegram", …).
+export interface CustomerChannel {
+  readonly id: string;
+  readonly capabilities: ChannelCapabilities;
+  // Sends one stored message to the customer.
+  // Throws DeliveryError { permanent: true } when the platform refused for good, any other error to retry.
+  deliver(target: DeliveryTarget, message: OutboundMessage, progress: DeliveryProgress): Promise<void>;
+  readonly presence?: ChannelPresence;
+  // registered by chat.fastify
+  readonly routes?: ChatRoutes;
+  // started by chat.start() and stopped by chat.stop()
+  start?(): Promise<void>;
+  stop?(): Promise<void>;
+  // deletes the channel's own records older than the retention horizon (called by the daily purge)
+  purge?(db: Pick<ChatDb, "query">, retentionDays: number): Promise<void>;
+}
+
 // The staff desk: where conversations handed to a person go. A thread is the channel's own id, kept as text in
 // chat_sessions.handoff_thread.
 // Delivery errors: a method that fails because the channel answered that nothing was posted (for example an

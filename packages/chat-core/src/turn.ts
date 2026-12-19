@@ -1,5 +1,5 @@
 import { extractCustomerContact } from "./contact.js";
-import type { ChatContext } from "./context.js";
+import { capabilitiesOf, type ChatContext } from "./context.js";
 import { isPendingHandoffActive, type Place, type Session } from "./store.js";
 import type { ChatLogger, ChatMessage, CoreChatSettings, StreamEvent, ToolCall, TurnInput, TurnResult } from "./types.js";
 
@@ -108,8 +108,9 @@ export function createTurns(ctx: ChatContext) {
     // Complete a paused website handoff once the customer replies to askContact (whether they gave contact info or declined).
     // Expire stale pending handoffs after idleMinutes so returning visitors start normal AI chat cleanly.
     // Store first so the handoff summary includes the reply exactly once.
-    if (session.pending_handoff && session.channel !== "telegram") {
-      if (!isPendingHandoffActive(session, settings.idleMinutes)) {
+    const asksContact = capabilitiesOf(ctx, session.channel).asksContactBeforeHandoff;
+    if (session.pending_handoff && asksContact) {
+      if (!isPendingHandoffActive(session, settings.idleMinutes, asksContact)) {
         await clearExpiredPendingHandoff(id, settings.idleMinutes).catch((e) => log.error(e));
       } else {
         const pending = session.pending_handoff;
@@ -356,7 +357,7 @@ export function createTurns(ctx: ChatContext) {
     // Handle self-initiated handoff (or contact deferral) before persisting the assistant message.
     if (wantsPerson && !signal.aborted && !superseded) {
       let deferForContact = false;
-      if (session.channel !== "telegram") {
+      if (capabilitiesOf(ctx, session.channel).asksContactBeforeHandoff) {
         const history = await listHandoffMessages(id).catch(() => []);
         const dbUserMessages = history.filter((m) => m.role === "user").map((m) => m.content);
         const contact = extractCustomerContact(

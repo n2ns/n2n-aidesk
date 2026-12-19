@@ -2,10 +2,9 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import Fastify from "fastify";
 import pg from "pg";
 import { createChat } from "../dist/index.js";
-import type { AgentChannel, ChatEvent, HandoffPlugin, LlmClient, TurnPlugin } from "../dist/types.js";
+import type { AgentChannel, ChatEvent, CustomerChannel, HandoffPlugin, LlmClient, TurnPlugin } from "../dist/types.js";
 
 const dbUrl = process.env.CHAT_CORE_TEST_DATABASE_URL;
 const SETTINGS = { ipDaily: 50, sessionDaily: 50, messageMinute: 50, handoffMinute: 50, idleMinutes: 30 };
@@ -84,79 +83,6 @@ async function withSchema(run: (pool: pg.Pool) => Promise<void>) {
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 
-test("createChat without Redis serves the web routes through chat.fastify and reports events after commit", { skip: !dbUrl }, async () => {
-  await withSchema(async (pool) => {
-    const events: ChatEvent[] = [];
-    const posts: string[] = [];
-    let seenStore: unknown;
-    const agent: AgentChannel = {
-      maxTitleLength: 80,
-      openThread: async () => "thread-1",
-      renameThread: async () => {},
-      post: async (_thread, text) => { posts.push(text); },
-      postLocation: async () => {},
-    };
-    const chat = createChat({
-      db: pool,
-      llm,
-      turn: turnPlugin({
-        beforeModel: async (turn) => {
-          seenStore = turn.store;
-          return { state: null };
-        },
-      }),
-      handoff: handoffPlugin,
-      agent: () => agent,
-      onEvent: (event) => {
-        events.push(event);
-        // a throwing handler is logged and never reaches the conversation
-        throw new Error("handler failed");
-      },
-      logger: { error: () => {}, warn: () => {} },
-    });
-    const app = Fastify();
-    await app.register(chat.fastify);
-    await app.ready();
-    try {
-      const sessionId = randomUUID();
-      const res = await app.inject({
-        method: "POST",
-        url: "/chat",
-        payload: { sessionId, locale: "en", messages: [{ role: "user", content: "Hi" }] },
-      });
-      assert.equal(res.statusCode, 200);
-      assert.equal(res.body, "Hello there");
-      assert.equal(seenStore, chat.store);
-      const handoffRes = await app.inject({ method: "POST", url: "/chat/handoff", payload: { sessionId, locale: "en" } });
-      assert.equal(handoffRes.statusCode, 200);
-      await settle();
-      const created = events.find((e) => e.type === "session_created");
-      assert.deepEqual(created, { type: "session_created", sessionId, channel: "web", locale: "en" });
-      const completed = events.find((e) => e.type === "turn_completed");
-      assert.ok(completed && completed.type === "turn_completed");
-      assert.equal(completed.status, "reply");
-      assert.equal(completed.promptTokens, 7);
-      assert.equal(completed.completionTokens, 3);
-      assert.ok(completed.latencyMs >= 0);
-      // no contact yet: the handoff button asked for it (user, reply, contact prompt)
-      assert.deepEqual(handoffRes.json(), { mode: "ai", prompt: "Your phone?" });
-      const { rows } = await pool.query("SELECT count(*)::int AS n FROM chat_messages WHERE session_id = $1", [sessionId]);
-      assert.equal(rows[0].n, 3);
-      // the next message starts the handoff, so the throwing handler did not break anything
-      const again = await app.inject({ method: "POST", url: "/chat", payload: { sessionId, locale: "en", messages: [{ role: "user", content: "+1 555 010 0123" }] } });
-      assert.equal(again.statusCode, 200);
-      assert.equal(again.body, "Connecting.");
-      await settle();
-      const started = events.find((e) => e.type === "handoff_started");
-      assert.ok(started && started.type === "handoff_started");
-      assert.equal(started.thread, "thread-1");
-      assert.equal(posts.length, 1);
-    } finally {
-      await app.close();
-    }
-  });
-});
-
 test("chat.start() purges by retentionDays and chat.stop() stops the timers", { skip: !dbUrl }, async () => {
   await withSchema(async (pool) => {
     const oldId = randomUUID();
@@ -175,5 +101,79 @@ test("chat.start() purges by retentionDays and chat.stop() stops the timers", { 
     assert.deepEqual(sessions.map((r) => r.id), [freshId]);
     assert.throws(() => createChat({ db: pool, llm, turn: turnPlugin(), retentionDays: 0 }), /retentionDays/);
     assert.throws(() => createChat({ db: pool, llm, turn: turnPlugin(), agent: () => ({}) as AgentChannel }), /handoff is required/);
+  });
+});
+
+function memoryAgent(posts: { thread: string; text: string }[]): AgentChannel {
+  let next = 1;
+  return {
+    maxTitleLength: 80,
+    openThread: async () => `thread-${next++}`,
+    renameThread: async () => {},
+    post: async (thread, text) => { posts.push({ thread, text }); },
+    postLocation: async () => {},
+  };
+}
+
+test("idle handback returns a Telegram-only human session to AI and tells the thread", { skip: !dbUrl }, async () => {
+  await withSchema(async (pool) => {
+    const id = randomUUID();
+    await pool.query(
+      "INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since, last_message_at) VALUES ($1, 'telegram', 'en', 'human', 'topic-7', now() - interval '2 hours', now() - interval '2 hours')",
+      [id],
+    );
+    const posts: { thread: string; text: string }[] = [];
+    const events: ChatEvent[] = [];
+    const chat = createChat({
+      db: pool, llm, turn: turnPlugin(), handoff: handoffPlugin, agent: () => memoryAgent(posts),
+      onEvent: (event) => { events.push(event); },
+    });
+    await chat.start();
+    await chat.stop();
+    const { rows } = await pool.query("SELECT mode FROM chat_sessions WHERE id = $1", [id]);
+    assert.equal(rows[0].mode, "ai");
+    assert.deepEqual(posts, [{ thread: "topic-7", text: "Idle 30" }]);
+    await settle();
+    assert.deepEqual(events.filter((e) => e.type === "handback_idle"), [{ type: "handback_idle", sessionId: id, idleMinutes: 30 }]);
+  });
+});
+
+test("inbound calls: a channel without contact prompts hands over at once, staff replies are delivered once per key and closing returns to AI", { skip: !dbUrl }, async () => {
+  await withSchema(async (pool) => {
+    const posts: { thread: string; text: string }[] = [];
+    const delivered: { sessionId: string; id: number; content: string }[] = [];
+    const app: CustomerChannel = {
+      id: "app",
+      capabilities: { presence: false, asksContactBeforeHandoff: false },
+      deliver: async (target, message) => { delivered.push({ sessionId: target.sessionId, id: message.id, content: message.content }); },
+    };
+    const chat = createChat({
+      db: pool, llm, turn: turnPlugin(), handoff: handoffPlugin, agent: () => memoryAgent(posts), customers: [() => app],
+    });
+    const sessionId = randomUUID();
+    const base = { channel: "app", sessionId, locale: "en", rateKey: "app:1", signal: new AbortController().signal };
+    const reply = await chat.customerMessage({ ...base, content: "Hi" });
+    assert.deepEqual(reply, { kind: "reply", text: "Hello there" });
+    // another channel's session is not found
+    assert.deepEqual(await chat.customerMessage({ ...base, channel: "web", content: "Hi" }), { kind: "error", statusCode: 404, error: "Unknown chat session" });
+
+    assert.deepEqual(await chat.requestHandoff({ channel: "app", sessionId, locale: "en", rateKey: "app:1", note: "Wants a person" }), { kind: "human" });
+    assert.equal(posts.length, 1);
+    assert.match(posts[0].text, /Wants a person/);
+    const thread = posts[0].thread;
+
+    const first = await chat.agentReply(thread, "Hello from staff", "staff-update-1");
+    assert.equal(first.kind, "stored");
+    assert.deepEqual(await chat.agentReply(thread, "Hello from staff", "staff-update-1"), { kind: "duplicate", sessionId });
+    assert.deepEqual(delivered.map((d) => d.content), ["Hello from staff"]);
+    assert.deepEqual(await chat.agentReply("no-such-thread", "Hi"), { kind: "unknown-thread" });
+
+    const forwarded = await chat.customerMessage({ ...base, content: "Thanks" });
+    assert.deepEqual(forwarded, { kind: "forwarded", mode: "human" });
+    assert.equal(posts.at(-1)?.text, "Customer: Thanks");
+
+    assert.deepEqual(await chat.closeHuman(thread), { kind: "closed", sessionId });
+    assert.deepEqual(await chat.closeHuman(thread), { kind: "not-human", sessionId });
+    assert.equal((await chat.store.getSession(sessionId))?.mode, "ai");
   });
 });

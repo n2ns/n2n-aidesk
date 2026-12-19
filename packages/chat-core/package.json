@@ -49,10 +49,6 @@
       "types": "./dist/llm.d.ts",
       "import": "./dist/llm.js"
     },
-    "./presence": {
-      "types": "./dist/presence.d.ts",
-      "import": "./dist/presence.js"
-    },
     "./queue": {
       "types": "./dist/queue.d.ts",
       "import": "./dist/queue.js"
@@ -60,10 +56,6 @@
     "./rate-limit": {
       "types": "./dist/rate-limit.d.ts",
       "import": "./dist/rate-limit.js"
-    },
-    "./routes": {
-      "types": "./dist/routes.d.ts",
-      "import": "./dist/routes.js"
     },
     "./store": {
       "types": "./dist/store.d.ts",
@@ -90,13 +82,11 @@
     "test": "node --test --test-force-exit \"test/*.test.ts\""
   },
   "peerDependencies": {
-    "fastify": "^5.0.0",
     "pg": "^8.0.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
     "@types/pg": "^8.23.1",
-    "fastify": "5.12.8",
     "pg": "^8.23.1",
     "typescript": "^7.0.2"
   }

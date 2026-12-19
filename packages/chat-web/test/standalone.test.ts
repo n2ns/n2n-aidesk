@@ -3,11 +3,11 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import pg from "pg";
-import { extractCustomerContact } from "../dist/contact.js";
+import { extractCustomerContact } from "@n2ns/chat-core/contact";
 import { forwardToAgent, handoff } from "./runtime-fixture.ts";
 import { agentReplied, returnIdle, startPresence, stopPresence, streamClosed, streamOpened, watch } from "./runtime-fixture.ts";
 import { admitChatRequest } from "./runtime-fixture.ts";
-import { chatRateIp } from "../dist/rate-limit.js";
+import { chatRateIp } from "@n2ns/chat-core/rate-limit";
 import { useFixture } from "./runtime-fixture.ts";
 import { ensureSession, getSession, listMessages, purgeChat } from "./runtime-fixture.ts";
 import { runAiTurn } from "./runtime-fixture.ts";
@@ -22,7 +22,7 @@ import type {
   Place,
   Role,
   TurnPlugin,
-} from "../dist/types.js";
+} from "@n2ns/chat-core/types";
 
 test("chat core compiled utilities run without database or host app", () => {
   assert.equal(chatRateIp("2001:db8:1234:5678::42"), "2001:db8:1234:5678::/64");
@@ -148,7 +148,7 @@ test("chat core runs standalone against core.sql with a minimal plugin, in-memor
   await admin.connect();
   await admin.query(`CREATE SCHEMA ${schema}`);
   const pool = new pg.Pool({ connectionString: url, options: `-c search_path=${schema}` });
-  const coreSql = readFileSync(new URL("../migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../migrations/0002_forward_rejected.sql", import.meta.url), "utf8");
+  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8");
   const settings: CoreChatSettings = {
     ipDaily: 20,
     sessionDaily: 20,

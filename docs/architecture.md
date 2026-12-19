@@ -14,7 +14,7 @@ This document is the design every package change follows until the first public 
 | Package | Role | Depends on |
 |---|---|---|
 | `@n2ns/chat-core` | Conversations, messages, AI turn orchestration, handoff state, per-session serialization, rate limits, delivery outbox, events, migrations and runner, `createChat()`; optional helpers under `@n2ns/chat-core/helpers`. Knows no platform and no HTTP framework. | peer `pg` |
-| `@n2ns/chat-web` | The web customer channel on the server: `POST /chat`, `POST /chat/handoff`, `GET /chat/:sessionId/messages`, `GET /chat/:sessionId/events` (SSE), web presence (left / back / not there / idle handback). | `@n2ns/chat-core`; peer `fastify` |
+| `@n2ns/chat-web` | The web customer channel on the server: `POST /chat`, `POST /chat/handoff`, `GET /chat/:sessionId/messages`, `GET /chat/:sessionId/events` (SSE), web presence notices (left / back / not there). | `@n2ns/chat-core`; peer `fastify` |
 | `@n2ns/chat-widget` | The React chat window for `@n2ns/chat-web`, with built-in `en` and `zh` texts. | peer `react`, `react-dom` |
 | `@n2ns/chat-embed` | One `<script>` file that mounts `@n2ns/chat-widget` in a Shadow DOM on any page, React bundled in. | build-time `@n2ns/chat-widget`, `react` |
 | `@n2ns/chat-telegram` | Telegram platform: `/bot` (Bot API client), `/agent` (support supergroup forum topics as the staff desk), `/customer` (private bot as a customer channel), `/webhook` (one Fastify route serving whichever of the two is enabled), `/alert` (operations alerts to a chat). | `@n2ns/chat-core`; peer `fastify` |
@@ -59,7 +59,7 @@ await app.register(chat.fastify); // registers every channel's routes and ties s
 ```
 
 - `ChatDb` is `{ query(text, values), connect(): Promise<{ query, release() }> }`; a `pg.Pool` satisfies it. `connect()` is used for advisory locks and `LISTEN`.
-- `chat.start()` starts the delivery worker, the presence sweep (when a channel needs it), the `LISTEN` connection and the daily purge. `chat.stop()` ends open SSE streams, waits for in-flight work, stops timers and releases connections; it does not close the pool or Redis, which the host owns.
+- `chat.start()` starts the delivery worker, the idle handback sweep, the channels' own jobs (such as web presence), the `LISTEN` connection and the daily purge. `chat.stop()` ends open SSE streams, waits for in-flight work, stops timers and releases connections; it does not close the pool or Redis, which the host owns.
 - Channel factories receive the `Chat` instance when `createChat` builds them; they register their routes through `chat.fastify`.
 - Storage belongs to the instance: `chat.store` holds the storage functions bound to its database (`addMessage`, `invalidateDraft`, `getSession`, `lastCompletedReply`, …, same signatures as before). Plugin hooks receive the same object as `turn.store` (and `HandoffPlugin.handoffLabel` as `context.store`) and never read a global; eval and operations scripts use `chat.store`.
 - There is no exported purge function: `chat.start()` runs the purge daily by `retentionDays`, and each channel factory declares the cleanup of its own records (`purge(db, retentionDays)`, for example the Telegram update tables).
@@ -70,14 +70,19 @@ await app.register(chat.fastify); // registers every channel's routes and ties s
 interface CustomerChannel {
   readonly id: string;               // stored in chat_sessions.channel: "web", "telegram", …
   readonly capabilities: {
-    presence: boolean;               // the core sends left/back/not-there notices and hands idle sessions back
+    presence: boolean;               // the core calls the channel's presence hooks, so it can post left/back/not-there notices
     asksContactBeforeHandoff: boolean; // the customer is anonymous, so the core asks for contact details first
   };
   // Sends one stored message to the customer; called only by the delivery worker.
   // Throws DeliveryError { permanent: true } when the platform refused for good, any other error to retry.
   // sentParts / onPart let a long message resume after a partial send.
   deliver(target: DeliveryTarget, message: OutboundMessage, progress: DeliveryProgress): Promise<void>;
+  // called by the core when capabilities.presence is true
+  readonly presence?: { handedOver(sessionId): void; agentReplied(sessionId): Promise<void>; handedBack(sessionId): Promise<void> };
   readonly routes?: FastifyPluginAsync;
+  start?(): Promise<void>;           // with chat.start() / chat.stop()
+  stop?(): Promise<void>;
+  purge?(db, retentionDays): Promise<void>; // the channel's own records, in the daily purge
 }
 
 interface AgentChannel {
@@ -90,7 +95,8 @@ interface AgentChannel {
 }
 ```
 
-- The six branches on `channel === "telegram"` in the core become capability checks.
+- The six branches on `channel === "telegram"` in the core become capability checks; a session whose channel the chat does not have gets no capabilities.
+- Idle handback is a rule for every channel and stays in the core: `chat.start()` runs a sweep every minute that gives human sessions of any channel, idle for `idleMinutes`, back to the AI and tells the thread (`handback_idle`). Only the left/back/not-there notices and the SSE stream counts belong to `chat-web`.
 - The web channel's `deliver` publishes the event (see Multiple processes); the message is already stored, so it never fails.
 - Inbound calls from channels go through `Chat`: `chat.customerMessage(…)` (a customer wrote), `chat.requestHandoff(…)`, `chat.agentReply(thread, text, idempotencyKey)`, `chat.closeHuman(thread)`. These run serialized per session.
 
@@ -137,7 +143,7 @@ The SSE stream limit per session (`maxStreamsPerSession`, default 3) counts per 
 
 ## Events
 
-`onEvent(event)` receives, after the change is committed: `session_created`, `turn_completed` (tokens, latency, status), `handoff_started`, `handoff_closed`, `handback_idle`, `agent_reply_delivered`, `delivery_failed`, `rate_limited`, `llm_error` (HTTP status). A throwing handler is logged and never affects the conversation. Hosts use it for notifications, webhooks and metrics.
+`onEvent(event)` receives, after the change is committed: `session_created`, `turn_completed` (tokens, latency, status), `handoff_started`, `handoff_closed`, `handback_idle` (from the core's idle sweep), `agent_reply_delivered`, `delivery_failed`, `rate_limited`, `llm_error` (HTTP status). A throwing handler is logged and never affects the conversation. Hosts use it for notifications, webhooks and metrics.
 
 ## Helpers (`@n2ns/chat-core/helpers`)
 

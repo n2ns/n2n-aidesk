@@ -1,13 +1,13 @@
 import type { LiveEvents } from "./events.js";
 import type { Handoffs } from "./handoff.js";
-import type { Presence } from "./presence.js";
+import type { IdleHandback } from "./idle.js";
+import type { Inbound } from "./inbound.js";
 import type { SessionQueue } from "./queue.js";
 import type { ChatRateLimiter } from "./rate-limit.js";
 import type { ChatStore } from "./store.js";
 import type { Turns } from "./turn.js";
-import type { WebRoutes } from "./routes.js";
 import type {
-  AgentChannel, ChatDb, ChatEventSink, ChatLogger, ChatRedis, HandoffPlugin, LlmClient, TurnPlugin,
+  AgentChannel, ChannelPresence, ChatDb, ChatEventSink, ChatLogger, ChatRedis, CustomerChannel, HandoffPlugin, LlmClient, TurnPlugin,
 } from "./types.js";
 
 // Everything one Chat instance holds. Modules receive it instead of reading a global runtime.
@@ -18,6 +18,7 @@ export type ChatContext = {
   turn: TurnPlugin;
   handoff: HandoffPlugin;
   agent?: AgentChannel;
+  customers: Map<string, CustomerChannel>;
   logger: ChatLogger;
   retentionDays: number;
   emit: ChatEventSink;
@@ -25,11 +26,29 @@ export type ChatContext = {
   live: LiveEvents;
   store: ChatStore;
   rateLimit: ChatRateLimiter;
-  presence: Presence;
+  idle: IdleHandback;
   handoffs: Handoffs;
   turns: Turns;
-  web: WebRoutes;
+  inbound: Inbound;
 };
+
+const NO_CAPABILITIES = { presence: false, asksContactBeforeHandoff: false } as const;
+
+// The customer channel that owns a session's channel id, if this chat has it.
+export function customerOf(ctx: ChatContext, channel: string | undefined): CustomerChannel | undefined {
+  return ctx.customers.get(channel ?? "");
+}
+
+// What the core may do for sessions of a channel; a channel this chat does not have gets no capabilities.
+export function capabilitiesOf(ctx: ChatContext, channel: string | undefined) {
+  return customerOf(ctx, channel)?.capabilities ?? NO_CAPABILITIES;
+}
+
+// The presence hooks of a session's channel, when its capabilities ask the core to call them.
+export function presenceOf(ctx: ChatContext, channel: string | undefined): ChannelPresence | undefined {
+  const customer = customerOf(ctx, channel);
+  return customer?.capabilities.presence ? customer.presence : undefined;
+}
 
 // The staff desk of a Chat; fails clearly when a site configured none.
 export function agentOf(ctx: ChatContext): AgentChannel {

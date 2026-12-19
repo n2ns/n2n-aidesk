@@ -1,0 +1,275 @@
+import { extractCustomerContact } from "./contact.js";
+import { capabilitiesOf, type ChatContext } from "./context.js";
+import { isNotDelivered } from "./handoff.js";
+import { isPendingHandoffActive, type Mode, type Place, type Session } from "./store.js";
+import type { ChatLogger, ChatMessage, LimitNotice, RateLimitRejection } from "./types.js";
+
+const MAX_HISTORY = 19;
+const MAX_CHARS = 1000;
+const NOT_PASSED_ON = "The message could not be passed on";
+// The message may have reached staff: a client resends it under a new clientMessageId.
+export const DELIVERY_UNKNOWN = "chat_delivery_unknown";
+
+export type CustomerMessageInput = {
+  // the customer channel id ("web", "telegram", …); a session of another channel is not found
+  channel: string;
+  sessionId: string;
+  // the site locale the customer's client uses
+  locale: string;
+  content: string;
+  place?: Place;
+  // one per message, reused only when resending the same message (see docs/protocol.md)
+  clientMessageId?: string;
+  // read-only hint for plugins that tighten validation; never sent to the model
+  clientPreviousReply?: string;
+  // the client's address for rate limits (an IP address, or a channel-specific key such as "tg:<chat id>")
+  rateKey: string;
+  // kept on the session when this message creates it
+  ip?: string;
+  signal: AbortSignal;
+  log?: ChatLogger;
+};
+
+export type CustomerMessageResult =
+  | { kind: "reply"; text: string; action?: string }
+  // the message went to staff (or had already, for a resent clientMessageId); mode is the session's mode
+  | { kind: "forwarded"; mode: Mode }
+  | { kind: "limited"; rejection: RateLimitRejection; notice: LimitNotice }
+  | { kind: "error"; statusCode: 404 | 409 | 502; error: string; code?: typeof DELIVERY_UNKNOWN }
+  // the client went away before the turn started
+  | { kind: "aborted" };
+
+export type HandoffRequestInput = {
+  channel: string;
+  sessionId: string;
+  locale: string;
+  rateKey: string;
+  ip?: string;
+  // shown to staff with the handoff summary
+  note?: string;
+  // the source line of the summary (defaults to the plugin's staff.source.button)
+  source?: string;
+  log?: ChatLogger;
+};
+
+export type HandoffRequestResult =
+  | { kind: "human" }
+  // the channel asks for contact details first: prompt is stored and shown; the next message starts the handoff
+  | { kind: "ask-contact"; prompt: string }
+  | { kind: "limited"; rejection: RateLimitRejection; notice: LimitNotice }
+  | { kind: "error"; statusCode: 404 | 502; error: string };
+
+export type Inbound = ReturnType<typeof createInbound>;
+
+// The calls channels make into a Chat when a customer or staff member acts. Each runs serialized per session.
+export function createInbound(ctx: ChatContext) {
+  const store = ctx.store;
+  const { runSerially } = ctx.queue;
+
+  async function admitted(
+    input: { channel: string; sessionId: string; rateKey: string },
+    action: "message" | "handoff",
+    countDaily: boolean,
+    language: string,
+    log: ChatLogger,
+  ) {
+    const settings = await ctx.turn.settings();
+    const rejection = await ctx.rateLimit.admit(
+      { ip: input.rateKey, session: input.sessionId, action, countDaily }, settings, ctx.turn.rateLimit, (m) => log.warn(m),
+    );
+    if (!rejection) return { settings };
+    ctx.emit({ type: "rate_limited", sessionId: input.sessionId, channel: input.channel, window: rejection.window });
+    return { settings, limited: { kind: "limited" as const, rejection, notice: ctx.turn.limitNotice(language, rejection, settings) } };
+  }
+
+  // A customer wrote: rate limits, storage, forwarding to staff in human mode, or one AI turn.
+  function customerMessage(input: CustomerMessageInput): Promise<CustomerMessageResult> {
+    const id = input.sessionId.toLowerCase();
+    const log = input.log ?? ctx.logger;
+    const { turn } = ctx;
+    return runSerially(id, async (): Promise<CustomerMessageResult> => {
+      if (input.signal.aborted) return { kind: "aborted" };
+      let session: Session | undefined = await store.getSession(id);
+      if (session && session.channel !== input.channel) return { kind: "error", statusCode: 404, error: "Unknown chat session" };
+      const { content, place } = input;
+      const language = turn.languageOf(content, input.locale);
+      const asksContact = capabilitiesOf(ctx, input.channel).asksContactBeforeHandoff;
+      const settings = await turn.settings();
+      const countDaily = session?.mode !== "human" && !isPendingHandoffActive(session, settings.idleMinutes, asksContact) &&
+        (turn.countsTowardDailyLimit?.({ content, place, language }) ?? true);
+      const { limited } = await admitted({ ...input, sessionId: id }, "message", countDaily, language, log);
+      if (limited) return limited;
+      if (!session || session.locale !== input.locale) {
+        session = await store.ensureSession(id, input.locale, input.ip ?? null, input.channel);
+        if (!session) return { kind: "error", statusCode: 404, error: "Unknown chat session" };
+      }
+      // what is kept (back office, the history sent to staff): the customer's words plus their place
+      const stored = turn.formatStored(content, place, input.locale);
+
+      const key = input.clientMessageId;
+      let rejectedId: number | undefined;
+      if (key) {
+        const prior = await store.priorForward(id, key);
+        if (prior?.delivered) return { kind: "forwarded", mode: session.mode };
+        if (prior && !prior.rejected) return { kind: "error", statusCode: 502, error: NOT_PASSED_ON, code: DELIVERY_UNKNOWN };
+        if (prior && session.mode === "human") rejectedId = prior.id;
+        else if (prior) await store.releaseForwardKey(prior.id);
+      }
+      if (session.mode === "human") return forwardHuman(session, id, stored, content, place, key, rejectedId, log);
+
+      const recent = place ? [] : await store.listRecentMessages(id, MAX_HISTORY);
+      const messages: ChatMessage[] = [
+        ...recent.map((m) => {
+          const role: ChatMessage["role"] = m.role === "user" ? "user" : "assistant";
+          const text = turn.historyContent ? turn.historyContent(m.content, role) : m.content;
+          return { role, content: text.slice(0, MAX_CHARS) };
+        }),
+        { role: "user", content },
+      ];
+      const result = await ctx.turns.runAiTurn({
+        session,
+        siteLocale: input.locale,
+        language,
+        messages,
+        clientPreviousReply: input.clientPreviousReply,
+        clientMessageId: key,
+        lastContent: content,
+        stored,
+        place,
+        settings,
+        signal: input.signal,
+        log,
+      });
+      if (result.kind === "error") {
+        // A keyed message stored during this turn but not confirmed may already have reached staff.
+        const unknown = result.statusCode === 502 && key !== undefined &&
+          await store.priorForward(id, key).then((prior) => prior !== undefined && !prior.delivered, () => true);
+        return { kind: "error", statusCode: result.statusCode, error: result.error, ...(unknown ? { code: DELIVERY_UNKNOWN } : {}) };
+      }
+      if (result.kind === "forwarded") return { kind: "forwarded", mode: "human" };
+      return result;
+    });
+  }
+
+  async function forwardHuman(
+    session: Session,
+    id: string,
+    stored: string,
+    content: string,
+    place: Place | undefined,
+    key: string | undefined,
+    rejectedId: number | undefined,
+    log: ChatLogger,
+  ): Promise<CustomerMessageResult> {
+    let messageId = rejectedId;
+    try {
+      messageId ??= await store.addMessage(id, "user", stored, undefined, false, undefined, key);
+    } catch (err) {
+      log.error(err);
+      return { kind: "error", statusCode: 502, error: NOT_PASSED_ON };
+    }
+    try {
+      // a rejected message that a later handoff summary already showed staff is not posted again
+      if (rejectedId === undefined || rejectedId > ctx.handoffs.handoffSummaryMaxMessageId(id)) {
+        await ctx.handoffs.forwardToAgent(session.handoff_thread, place ? { place } : { text: content });
+      }
+    } catch (err) {
+      log.error(err);
+      if (isNotDelivered(err)) {
+        try {
+          if (key) await store.rejectForward(messageId);
+          return { kind: "error", statusCode: 502, error: NOT_PASSED_ON };
+        } catch (markError) {
+          log.error(markError);
+        }
+      }
+      return { kind: "error", statusCode: 502, error: NOT_PASSED_ON, code: DELIVERY_UNKNOWN };
+    }
+    if (key) {
+      try {
+        await store.confirmForward(messageId);
+      } catch (err) {
+        log.error(err);
+        return { kind: "error", statusCode: 502, error: NOT_PASSED_ON, code: DELIVERY_UNKNOWN };
+      }
+    }
+    return { kind: "forwarded", mode: "human" };
+  }
+
+  // The customer asked for a person.
+  function requestHandoff(input: HandoffRequestInput): Promise<HandoffRequestResult> {
+    const id = input.sessionId.toLowerCase();
+    const log = input.log ?? ctx.logger;
+    const { turn } = ctx;
+    const lang = input.locale;
+    return runSerially(id, async (): Promise<HandoffRequestResult> => {
+      const existing = await store.getSession(id);
+      if (existing && existing.channel !== input.channel) return { kind: "error", statusCode: 404, error: "Unknown chat session" };
+      const { settings, limited } = await admitted({ ...input, sessionId: id }, "handoff", false, lang, log);
+      if (limited) return limited;
+      const session = await store.ensureSession(id, lang, input.ip ?? null, input.channel);
+      if (!session) return { kind: "error", statusCode: 404, error: "Unknown chat session" };
+      if (session.mode === "human") return { kind: "human" };
+      const asksContact = capabilitiesOf(ctx, input.channel).asksContactBeforeHandoff;
+      const activePending = isPendingHandoffActive(session, settings.idleMinutes, asksContact) ? session.pending_handoff : null;
+      if (!activePending && asksContact) {
+        const history = await store.listHandoffMessages(id);
+        const userMessages = history.filter((m) => m.role === "user").map((m) => m.content);
+        const contact = extractCustomerContact(userMessages, session.customer_contact, turn.contact);
+        if (contact) {
+          if (contact !== session.customer_contact) await store.setCustomerContact(id, contact);
+        } else {
+          const lastUser = userMessages.at(-1);
+          const askLang = lastUser ? turn.languageOf(lastUser, lang) : lang;
+          const claimed = await store.claimPendingHandoff(id, { locale: askLang, source: "button", createdAt: Date.now() }, settings.idleMinutes);
+          if (claimed) {
+            await store.addMessage(id, "assistant", turn.text.askContact[askLang], { status: "complete", model: "server" });
+            return { kind: "ask-contact", prompt: turn.text.askContact[askLang] };
+          }
+          const latest = await store.getSession(id);
+          if (latest?.mode === "human") return { kind: "human" };
+          if (isPendingHandoffActive(latest, settings.idleMinutes, asksContact) && latest?.pending_handoff) {
+            return { kind: "ask-contact", prompt: turn.text.askContact[latest.pending_handoff.locale] };
+          }
+        }
+      }
+      try {
+        await ctx.handoffs.handoff(
+          id,
+          input.note ?? activePending?.note,
+          undefined,
+          activePending?.label,
+          input.source ?? ctx.handoff.staff.source.button,
+        );
+      } catch (err) {
+        log.error(err);
+        return { kind: "error", statusCode: 502, error: "No agent could be reached" };
+      }
+      return { kind: "human" };
+    });
+  }
+
+  // Staff replied in a thread. idempotencyKey makes a redelivered reply a no-op (stored once per session).
+  async function agentReply(thread: string, text: string, idempotencyKey?: string) {
+    const sessionId = await store.sessionIdByThread(thread);
+    if (!sessionId) return { kind: "unknown-thread" as const };
+    return runSerially(sessionId, async () => {
+      const saved = await ctx.handoffs.recordAgentReply(sessionId, text, idempotencyKey);
+      if (!saved) return { kind: "unknown-thread" as const };
+      if (saved.duplicate) return { kind: "duplicate" as const, sessionId };
+      return { kind: "stored" as const, sessionId, messageId: saved.id, reopened: saved.reopened };
+    });
+  }
+
+  // Staff ended human support in a thread.
+  async function closeHuman(thread: string) {
+    const sessionId = await store.sessionIdByThread(thread);
+    if (!sessionId) return { kind: "unknown-thread" as const };
+    return runSerially(sessionId, async () => ({
+      kind: (await ctx.handoffs.closeHumanMode(sessionId)) ? "closed" as const : "not-human" as const,
+      sessionId,
+    }));
+  }
+
+  return { customerMessage, requestHandoff, agentReply, closeHuman };
+}

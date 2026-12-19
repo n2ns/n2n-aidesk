@@ -1,6 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 import type { FastifyInstance } from "fastify";
-import { chatContext } from "@n2ns/chat-core/internal";
+import { chatContext, presenceOf } from "@n2ns/chat-core/internal";
 import type { Place } from "@n2ns/chat-core/store";
 import { isPermanentTelegramError, type SendPartsOptions } from "./bot.js";
 import { TELEGRAM_AGENT } from "./channel.js";
@@ -143,7 +143,8 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
     sessionByThread, setCustomerTelegramUpdateKind,
   } = createTelegramStore(ctx.db, { bumpSessionEpoch: ctx.queue.bumpSessionEpoch, emit: ctx.emit });
   const publish = ctx.live.publish;
-  const { agentReplied, watch } = ctx.presence;
+  // presence notices for sessions of channels that want them (web conversations answered in the support group)
+  const presence = (channel: string | undefined) => presenceOf(ctx, channel);
   const { forwardToAgent, handoff, handoffSummaryMaxMessageId } = ctx.handoffs;
   const { runAiTurn } = ctx.turns;
   const { lastCompletedReply, listRecentMessages } = ctx.store;
@@ -280,14 +281,14 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
           } else {
             if (pending.reopened && liveMode === "human") {
               publish(session.id, { type: "mode", mode: "human" });
-              watch(session.id);
+              presence(session.channel)?.handedOver(session.id);
             }
             publish(session.id, { type: "message", id: pending.id, content: pending.content });
             await completeAgentTelegramUpdate(updateId);
             delivered = true;
             ctx.emit({ type: "agent_reply_delivered", sessionId: session.id, channel: session.channel ?? "web", messageId: pending.id });
             if (liveMode === "human") {
-              notices.push(pending.reopened ? () => sendToTopic(threadId, msgNotices.reopenedWeb) : () => agentReplied(session.id));
+              notices.push(pending.reopened ? () => sendToTopic(threadId, msgNotices.reopenedWeb) : async () => { await presence(session.channel)?.agentReplied(session.id); });
             }
           }
           if (delivered && isAnonymousAdmin && shouldRemindAnon(threadId)) {
@@ -435,7 +436,7 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
         let transitioned = false;
         let handoffFailed = false;
         try {
-          transitioned = await handoff(session.id);
+          transitioned = await handoff(session.id, undefined, undefined, undefined, ctx.handoff.staff.source.customerRequest);
         } catch (err) {
           log.error(err);
           handoffFailed = true;

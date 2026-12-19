@@ -1,10 +1,4 @@
-import { agentOf, type ChatContext } from "./context.js";
-
-// While a person answers a conversation (mode human), its handoff thread is told whether the customer still has
-// the website open, and a conversation nobody writes in for the configured interval goes back to the AI.
-// "Open" means an open event stream (GET /chat/:sessionId/events) from any tab. The open streams and the timers
-// are kept in this process, like the events themselves. What the thread was last told is in
-// chat_sessions.away_notice, so a restart neither repeats a notice nor forgets to say that the customer is back.
+import { agentOf, type ChatContext } from "@n2ns/chat-core/internal";
 
 const AWAY_AFTER_MS = 60_000; // loading another page or a short network drop is not leaving
 const SWEEP_MS = 60_000;
@@ -19,11 +13,14 @@ const NOTICE_SQL: Record<NoticeKind, { set: string; when: string }> = {
   hinted: { set: "'hinted'", when: "= 'left'" },
 };
 
-export type Presence = ReturnType<typeof createPresence>;
+export type WebPresence = ReturnType<typeof createWebPresence>;
 
-export function createPresence(ctx: ChatContext) {
-  const { bumpSessionEpoch, pinSessionEpoch, sessionEpoch } = ctx.queue;
-  const publish = ctx.live.publish;
+// Tells a handed-over conversation's thread whether the customer still has the website open: "left" a minute after
+// the last chat window (SSE stream) closed, "back" when one opens again, "not there" when staff reply to an absent
+// customer. What the thread was last told is in chat_sessions.away_notice, so a restart neither repeats a notice nor
+// forgets to say that the customer is back. Streams and timers are kept in this process.
+export function createWebPresence(ctx: ChatContext, channelId: string) {
+  const { pinSessionEpoch, sessionEpoch } = ctx.queue;
 
   function logError(err: unknown) {
     try {
@@ -41,7 +38,7 @@ export function createPresence(ctx: ChatContext) {
   let generation = 0;
 
   const last = new Map<string, Promise<void>>(); // per-session queue serializing away/back/hinted/idle posts and DB writes
-  let activeSweep: Promise<void> | undefined; // in-flight returnIdle() sweep
+  let activeSweep: Promise<void> | undefined; // in-flight retryPending() sweep
 
   function humanSinceClause(humanSince: string | null | undefined): { sql: string; params: string[] } {
     if (humanSince === undefined) return { sql: "", params: [] };
@@ -246,48 +243,15 @@ export function createPresence(ctx: ChatContext) {
     await notice(sessionId, "hinted", ctx.handoff.staff.presence.notThere);
   }
 
-  // Gives conversations in which neither side has written for the configured interval back to the AI,
-  // and retries any failed away/back posts or deferred away_notice DB writes.
-  function returnIdle(): Promise<void> {
+  // Retries away/back posts that failed and away_notice writes that failed after their post.
+  function retryPending(): Promise<void> {
     if (activeSweep) return activeSweep;
     const runGen = generation;
     const run = (async () => {
       try {
-        const { db, handoff: { staff }, turn } = ctx;
-        const channel = agentOf(ctx);
-        const { idleMinutes } = await turn.settings();
-        const { rows } = await db.query<{ id: string; thread: string | null }>(
-          `UPDATE chat_sessions SET mode = 'ai', human_since = NULL, away_notice = NULL, pending_handoff = NULL
-           WHERE mode = 'human' AND greatest(last_message_at, human_since) <= now() - make_interval(mins => $1)
-           RETURNING id, handoff_thread AS thread`, [idleMinutes],
-        );
-        const returnedIds = new Set<string>();
-        for (const s of rows) {
-          returnedIds.add(s.id);
-          clearTimeout(leaving.get(s.id));
-          leaving.delete(s.id);
-          deletePendingWrite(s.id);
-          deletePendingPost(s.id);
-          bumpSessionEpoch(s.id);
-          publish(s.id, { type: "mode", mode: "ai" });
-          ctx.emit({ type: "handback_idle", sessionId: s.id, idleMinutes });
-          if (s.thread) {
-            const thread = s.thread;
-            await enqueue(s.id, async () => {
-              deletePendingWrite(s.id);
-              deletePendingPost(s.id);
-              try {
-                await channel.post(thread, staff.presence.idle(idleMinutes));
-              } catch (err) {
-                logError(err);
-              }
-            });
-          }
-        }
-        if (runGen !== generation) return;
+        const { staff } = ctx.handoff;
         for (const sessionId of [...pendingWrite.keys()]) {
           if (runGen !== generation) break;
-          if (returnedIds.has(sessionId)) continue;
           await enqueue(sessionId, async () => {
             if (runGen !== generation) return;
             try {
@@ -299,7 +263,6 @@ export function createPresence(ctx: ChatContext) {
         }
         for (const [sessionId, pending] of [...pendingPost.entries()]) {
           if (runGen !== generation) break;
-          if (returnedIds.has(sessionId)) continue;
           if (pending.epoch !== sessionEpoch(sessionId)) {
             clearPendingPost(sessionId, pending.kind, pending.epoch);
             continue;
@@ -321,24 +284,35 @@ export function createPresence(ctx: ChatContext) {
     return run;
   }
 
-  // At start nobody is connected yet: every web/app conversation with a person gets its minute, which the browsers that
-  // are still there end by reconnecting. Telegram private chats have no SSE stream and are excluded from away notices.
+  // The session went back to AI: its timers and pending notices end, after the notices already being posted.
+  function handedBack(sessionId: string): Promise<void> {
+    clearTimeout(leaving.get(sessionId));
+    leaving.delete(sessionId);
+    deletePendingWrite(sessionId);
+    deletePendingPost(sessionId);
+    return enqueue(sessionId, async () => {
+      deletePendingWrite(sessionId);
+      deletePendingPost(sessionId);
+    });
+  }
+
+  // At start nobody is connected yet: every conversation of this channel with a person gets its minute, which the
+  // browsers that are still there end by reconnecting.
   async function start() {
     const runId = ++generation;
-    await returnIdle();
-    if (runId !== generation) return;
     const { rows } = await ctx.db.query<{ id: string }>(
-      "SELECT id FROM chat_sessions WHERE mode = 'human' AND away_notice IS NULL AND channel <> 'telegram'",
+      "SELECT id FROM chat_sessions WHERE mode = 'human' AND away_notice IS NULL AND channel = $1",
+      [channelId],
     );
     if (runId !== generation) return;
     for (const s of rows) watch(s.id);
     if (sweep) clearInterval(sweep);
     sweep = setInterval(() => {
-      if (!activeSweep) void returnIdle();
+      if (!activeSweep) void retryPending();
     }, SWEEP_MS);
   }
 
-  // Stops the periodic idle sweep, clears all pending away-notice timers, and waits for in-flight sends to finish.
+  // Stops the retry sweep, clears all pending away-notice timers, and waits for in-flight sends to finish.
   async function stop(): Promise<void> {
     const stoppedGeneration = ++generation;
     if (sweep) {
@@ -357,5 +331,5 @@ export function createPresence(ctx: ChatContext) {
     }
   }
 
-  return { streamOpened, streamClosed, watch, agentReplied, returnIdle, start, stop };
+  return { streamOpened, streamClosed, watch, agentReplied, handedBack, retryPending, start, stop };
 }

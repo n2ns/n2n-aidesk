@@ -2,6 +2,7 @@
 // plus the global-style Telegram settings the tests were written against.
 import { createChat } from "@n2ns/chat-core";
 import { chatContext } from "@n2ns/chat-core/internal";
+import { WEB_INTERNALS, webChannel } from "@n2ns/chat-web";
 import type { ChatDb } from "@n2ns/chat-core/types";
 import { telegramChannel as createTelegramChannel, TELEGRAM_AGENT } from "../dist/channel.js";
 import { resolveTelegramSettings, type ResolvedTelegramChatSettings, type TelegramChatSettings } from "../dist/settings.js";
@@ -34,12 +35,17 @@ export const chat = createChat({
   turn: delegate("turn") as any,
   handoff: delegate("handoff") as any,
   agent: () => delegate("channel") as any,
+  customers: [webChannel()],
 });
 export const ctx = chatContext(chat);
+const web = (ctx.customers.get("web") as any)[WEB_INTERNALS] as { presence: any };
 export const { subscribe } = ctx.live;
 export const { handoff } = ctx.handoffs;
-export const { streamClosed, streamOpened } = ctx.presence;
-export const stopPresence = ctx.presence.stop;
+export const { streamClosed, streamOpened } = web.presence;
+export async function stopPresence() {
+  await web.presence.stop();
+  await ctx.idle.stop();
+}
 export const { sessionEpoch } = ctx.queue;
 
 let registered: TelegramChatSettings | undefined;

@@ -1,5 +1,5 @@
 import { extractCustomerContact, stripContactFromLabel } from "./contact.js";
-import { agentOf, type ChatContext } from "./context.js";
+import { agentOf, capabilitiesOf, customerOf, presenceOf, type ChatContext } from "./context.js";
 import type { Channel, Place, StoredMessage } from "./store.js";
 
 // Passes a customer's message to the person answering the conversation (its handoff thread).
@@ -16,7 +16,6 @@ export function createHandoffs(ctx: ChatContext) {
     addAgentReply, closeHumanSession, getSession, listHandoffMessages, setCustomerContact, setMode, setThread,
   } = ctx.store;
   const publish = ctx.live.publish;
-  const { agentReplied, watch } = ctx.presence;
 
   async function forwardToAgent(thread: string | null, message: { text: string } | { place: Place }) {
     if (!thread) throw new Error("Cannot forward message: session has no handoff thread");
@@ -93,15 +92,15 @@ export function createHandoffs(ctx: ChatContext) {
     const channel = agentOf(ctx);
     const { handoff: plugin, turn } = ctx;
     const { staff } = plugin;
-    const isTelegram = session.channel === "telegram";
+    const asksContact = capabilitiesOf(ctx, session.channel).asksContactBeforeHandoff;
     const history = await listHandoffMessages(sessionId);
     const userTexts = [
       ...history.filter((m) => m.role === "user").map((m) => m.content),
       ...(pendingUserMessage ? [pendingUserMessage] : []),
     ];
-    const contact = isTelegram
-      ? null
-      : extractCustomerContact(userTexts, session.customer_contact, turn.contact);
+    const contact = asksContact
+      ? extractCustomerContact(userTexts, session.customer_contact, turn.contact)
+      : null;
     if (contact && contact !== session.customer_contact) {
       await setCustomerContact(sessionId, contact);
     }
@@ -126,12 +125,12 @@ export function createHandoffs(ctx: ChatContext) {
     ]);
     if (pendingUserMessage) lines.push(staff.customer(pendingUserMessage));
     if (pendingReply) lines.push(staff.historyLine("assistant", pendingReply));
-    const source = sourceOverride ?? (pendingReply ? staff.source.system : isTelegram ? staff.source.customerRequest : staff.source.button);
+    const source = sourceOverride ?? (pendingReply ? staff.source.system : staff.source.button);
     await channel.post(thread, formatHandoffBody(session.locale, source, label, note, lines, session.channel, contact));
     recordHandoffSummaryUpTo(sessionId, history.at(-1)?.id ?? 0);
     await setMode(sessionId, "human");
     publish(sessionId, { type: "mode", mode: "human" });
-    if (!isTelegram) watch(sessionId);
+    presenceOf(ctx, session.channel)?.handedOver(sessionId);
     ctx.emit({ type: "handoff_started", sessionId, channel: session.channel ?? "web", thread, source });
     return true;
   }
@@ -181,28 +180,39 @@ export function createHandoffs(ctx: ChatContext) {
     ].join("\n");
   }
 
-  // Records a human agent reply for custom handoff channels, atomically reopening the session to human mode if needed,
-  // publishing live web SSE events, and updating away-notice presence state.
-  // Throws if the session exists without a handoff_thread.
+  // Records a staff reply: atomically stores it (reopening the session to human mode if it was with the AI), then
+  // delivers it through the session's customer channel and updates presence. Throws if the session has no handoff thread.
   async function recordAgentReply(
     sessionId: string,
     content: string,
-  ): Promise<{ id: number; reopened: boolean } | null> {
+    idempotencyKey?: string,
+  ): Promise<{ id: number; reopened: boolean; duplicate?: false } | { duplicate: true } | null> {
     const id = sessionId.toLowerCase();
-    const saved = await addAgentReply(id, content);
+    const saved = await addAgentReply(id, content, idempotencyKey);
     if (!saved) return null;
+    if (saved.duplicate) return { duplicate: true };
     if (!saved.hasThread || saved.id === null) {
       throw new Error(`Cannot record agent reply: session ${id} has no handoff thread`);
     }
-    if (saved.channel !== "telegram") {
-      if (saved.reopened) {
-        publish(id, { type: "mode", mode: "human" });
-        watch(id);
-      }
-      publish(id, { type: "message", id: saved.id, content });
-      ctx.emit({ type: "agent_reply_delivered", sessionId: id, channel: saved.channel, messageId: saved.id });
-      if (!saved.reopened) await agentReplied(id);
+    const presence = presenceOf(ctx, saved.channel);
+    if (saved.reopened) {
+      publish(id, { type: "mode", mode: "human" });
+      presence?.handedOver(id);
     }
+    const customer = customerOf(ctx, saved.channel);
+    if (customer) {
+      try {
+        await customer.deliver({ sessionId: id }, { id: saved.id, content }, { sentParts: 0, onPart: async () => {} });
+        ctx.emit({ type: "agent_reply_delivered", sessionId: id, channel: saved.channel, messageId: saved.id });
+      } catch (err) {
+        ctx.logger.error(err);
+        ctx.emit({
+          type: "delivery_failed", sessionId: id, channel: saved.channel, messageId: saved.id,
+          error: String((err as Error)?.message ?? err).slice(0, 200),
+        });
+      }
+    }
+    if (!saved.reopened) await presence?.agentReplied(id);
     return { id: saved.id, reopened: saved.reopened };
   }
 
@@ -216,6 +226,8 @@ export function createHandoffs(ctx: ChatContext) {
       throw new Error(`Cannot close human mode: session ${id} has no handoff thread`);
     }
     if (result.closed) {
+      // the channel's pending notices end; nothing here waits for notices already being posted
+      void presenceOf(ctx, result.channel)?.handedBack(id).catch((err) => ctx.logger.error(err));
       publish(id, { type: "mode", mode: "ai" });
       ctx.emit({ type: "handoff_closed", sessionId: id });
     }

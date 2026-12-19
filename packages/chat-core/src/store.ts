@@ -1,7 +1,8 @@
 import type { ChatDb, ChatEventSink, Place } from "./types.js";
 
 export type { Place };
-export type Channel = "web" | "app" | "telegram";
+// the id of the customer channel that created the session ("web", "telegram", …)
+export type Channel = string;
 export type Mode = "ai" | "human";
 export type PendingHandoff = {
   locale: string;
@@ -29,12 +30,14 @@ export type StoredMessage = { id: number; role: "user" | "assistant" | "agent"; 
 
 const SESSION = "id, channel, locale, mode, handoff_thread, shared_location, pending_action->>'version' AS draft_version, customer_contact, pending_handoff, last_message_at";
 
+// asksContact: the session's channel asks for contact details before a handoff (only then a handoff can be pending)
 export function isPendingHandoffActive(
-  session: Pick<Session, "channel" | "pending_handoff" | "last_message_at"> | null | undefined,
+  session: Pick<Session, "pending_handoff" | "last_message_at"> | null | undefined,
   idleMinutes: number,
+  asksContact: boolean,
   now = Date.now(),
 ): boolean {
-  if (!session || session.channel === "telegram" || !session.pending_handoff) return false;
+  if (!session || !asksContact || !session.pending_handoff) return false;
   const createdAt = typeof session.pending_handoff.createdAt === "number"
     ? session.pending_handoff.createdAt
     : session.last_message_at
@@ -55,19 +58,25 @@ export function createStore(db: Queryable, hooks: { bumpSessionEpoch(sessionId: 
   // Creates a web session on its first message; the id comes from the client. The visitor's IP address is kept
   // from that first message only: a later message from another address does not change it.
   // Returns undefined without modifying the row if the id already belongs to a non-web channel.
-  async function ensureSession(id: string, locale: string, ip: string): Promise<Session | undefined> {
+  async function ensureSession(id: string, locale: string, ip: string | null, channel: Channel = "web"): Promise<Session | undefined> {
     const { rows } = await db.query<Session & { created: boolean }>(
-      `INSERT INTO chat_sessions (id, channel, locale, ip) VALUES ($1, 'web', $2, $3)
+      `INSERT INTO chat_sessions (id, channel, locale, ip) VALUES ($1, $4, $2, $3)
        ON CONFLICT (id) DO UPDATE SET locale = EXCLUDED.locale
-       WHERE chat_sessions.channel = 'web'
+       WHERE chat_sessions.channel = $4
        RETURNING ${SESSION}, (xmax = 0) AS created`,
-      [id, locale, ip],
+      [id, locale, ip, channel],
     );
     const row = rows[0];
     if (!row) return undefined;
     const { created, ...session } = row;
-    if (created) hooks.emit({ type: "session_created", sessionId: session.id, channel: "web", locale });
+    if (created) hooks.emit({ type: "session_created", sessionId: session.id, channel, locale });
     return session;
+  }
+
+  // The session a handoff thread belongs to.
+  async function sessionIdByThread(thread: string): Promise<string | undefined> {
+    const { rows } = await db.query<{ id: string }>("SELECT id FROM chat_sessions WHERE handoff_thread = $1", [thread]);
+    return rows[0]?.id;
   }
 
   async function getSession(id: string): Promise<Session | undefined> {
@@ -94,10 +103,10 @@ export function createStore(db: Queryable, hooks: { bumpSessionEpoch(sessionId: 
 
   // Atomically ends human mode if the session is currently in human mode and has a handoff thread.
   // Returns null if the session does not exist, or { closed, hasThread } otherwise.
-  async function closeHumanSession(id: string): Promise<{ closed: boolean; hasThread: boolean } | null> {
-    const { rows } = await db.query<{ closed: boolean; has_thread: boolean }>(
+  async function closeHumanSession(id: string): Promise<{ closed: boolean; hasThread: boolean; channel: Channel } | null> {
+    const { rows } = await db.query<{ closed: boolean; has_thread: boolean; channel: Channel }>(
       `WITH target AS (
-         SELECT id, mode, handoff_thread FROM chat_sessions WHERE id = $1 FOR UPDATE
+         SELECT id, mode, handoff_thread, channel FROM chat_sessions WHERE id = $1 FOR UPDATE
        ), u AS (
          UPDATE chat_sessions
          SET mode = 'ai', shared_location = NULL, pending_action = NULL, pending_handoff = NULL,
@@ -106,28 +115,32 @@ export function createStore(db: Queryable, hooks: { bumpSessionEpoch(sessionId: 
          RETURNING id
        )
        SELECT (EXISTS (SELECT 1 FROM u)) AS closed,
-              (target.handoff_thread IS NOT NULL) AS has_thread
+              (target.handoff_thread IS NOT NULL) AS has_thread,
+              target.channel
        FROM target`,
       [id],
     );
     const row = rows[0];
     if (!row) return null;
     if (row.closed) bumpSessionEpoch(id);
-    return { closed: row.closed, hasThread: row.has_thread };
+    return { closed: row.closed, hasThread: row.has_thread, channel: row.channel };
   }
 
   // Atomically appends an agent reply and reopens the session to human mode if it was in AI mode,
   // requiring the session to already have a handoff_thread.
+  // idempotencyKey (stored as client_message_id): a second reply with the same key stores nothing (duplicate).
   async function addAgentReply(
     sessionId: string,
     content: string,
-  ): Promise<{ id: number | null; channel: Channel; reopened: boolean; hasThread: boolean } | null> {
-    const { rows } = await db.query<{ id: string | null; channel: Channel; reopened: boolean; has_thread: boolean }>(
+    idempotencyKey?: string,
+  ): Promise<{ id: number | null; channel: Channel; reopened: boolean; hasThread: boolean; duplicate: boolean } | null> {
+    const { rows } = await db.query<{ id: string | null; channel: Channel; reopened: boolean; has_thread: boolean; duplicate: boolean }>(
       `WITH target AS (
          SELECT id, channel, mode, handoff_thread FROM chat_sessions WHERE id = $1 FOR UPDATE
        ), m AS (
-         INSERT INTO chat_messages (session_id, role, content)
-         SELECT id, 'agent', $2 FROM target WHERE handoff_thread IS NOT NULL
+         INSERT INTO chat_messages (session_id, role, content, client_message_id)
+         SELECT id, 'agent', $2, $3 FROM target WHERE handoff_thread IS NOT NULL
+         ON CONFLICT (session_id, client_message_id) WHERE client_message_id IS NOT NULL DO NOTHING
          RETURNING id
        ), s AS (
          UPDATE chat_sessions
@@ -144,14 +157,18 @@ export function createStore(db: Queryable, hooks: { bumpSessionEpoch(sessionId: 
        SELECT (SELECT id::bigint FROM m) AS id,
               target.channel,
               (target.mode = 'ai') AS reopened,
-              (target.handoff_thread IS NOT NULL) AS has_thread
+              (target.handoff_thread IS NOT NULL) AS has_thread,
+              ($3::text IS NOT NULL AND target.handoff_thread IS NOT NULL AND NOT EXISTS (SELECT 1 FROM m)) AS duplicate
        FROM target`,
-      [sessionId, content],
+      [sessionId, content, idempotencyKey ?? null],
     );
     const row = rows[0];
     if (!row) return null;
     if (row.id !== null && row.reopened) bumpSessionEpoch(sessionId);
-    return { id: row.id === null ? null : Number(row.id), channel: row.channel, reopened: row.reopened, hasThread: row.has_thread };
+    return {
+      id: row.id === null ? null : Number(row.id), channel: row.channel, reopened: row.id !== null && row.reopened,
+      hasThread: row.has_thread, duplicate: row.duplicate,
+    };
   }
 
   // Conditionally inserts an assistant reply only if the session is still in AI mode and last_message_id still matches
@@ -397,5 +414,5 @@ export function createStore(db: Queryable, hooks: { bumpSessionEpoch(sessionId: 
         AND NOT EXISTS (SELECT FROM chat_messages WHERE session_id = s.id)`, [retentionDays]);
   }
 
-  return { ensureSession, getSession, invalidateDraft, setMode, closeHumanSession, addAgentReply, addAssistantMessageIfAi, hasSessionMovedPast, setPendingHandoff, clearExpiredPendingHandoff, claimPendingHandoff, setCustomerContact, setThread, addMessage, priorForward, rejectForward, releaseForwardKey, bindForward, confirmForward, listHandoffMessages, listMessages, listRecentMessages, listPublicMessages, lastCompletedReply, agentMessagesAfter, purge };
+  return { ensureSession, sessionIdByThread, getSession, invalidateDraft, setMode, closeHumanSession, addAgentReply, addAssistantMessageIfAi, hasSessionMovedPast, setPendingHandoff, clearExpiredPendingHandoff, claimPendingHandoff, setCustomerContact, setThread, addMessage, priorForward, rejectForward, releaseForwardKey, bindForward, confirmForward, listHandoffMessages, listMessages, listRecentMessages, listPublicMessages, lastCompletedReply, agentMessagesAfter, purge };
 }

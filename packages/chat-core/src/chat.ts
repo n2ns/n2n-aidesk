@@ -2,14 +2,16 @@ import type { ChatContext } from "./context.js";
 import { createLiveEvents } from "./events.js";
 import { createHandoffs } from "./handoff.js";
 import { registerContext } from "./internal.js";
-import { createPresence } from "./presence.js";
+import { createIdleHandback } from "./idle.js";
+import {
+  createInbound, type CustomerMessageInput, type CustomerMessageResult, type HandoffRequestInput, type HandoffRequestResult,
+} from "./inbound.js";
 import { createSessionQueue } from "./queue.js";
 import { createRateLimiter } from "./rate-limit.js";
-import { createWebRoutes, type ChatRoutesOptions } from "./routes.js";
 import { createStore, type ChatStore } from "./store.js";
 import { createTurns } from "./turn.js";
 import type {
-  AgentChannel, ChatDb, ChatEvent, ChatEventSink, ChatLogger, ChatRedis, ChatRoutes, HandoffPlugin, LlmClient, TurnPlugin,
+  AgentChannel, ChatDb, ChatEvent, ChatEventSink, ChatLogger, ChatRedis, ChatRoutes, CustomerChannel, HandoffPlugin, LlmClient, TurnPlugin,
 } from "./types.js";
 
 const DAY_MS = 86_400_000;
@@ -25,8 +27,8 @@ export type ChatOptions = {
   handoff?: HandoffPlugin;
   // the staff desk, built once for this Chat
   agent?: (chat: Chat) => AgentChannel;
-  // options of the web routes registered by chat.fastify
-  web?: ChatRoutesOptions;
+  // the platforms customers write on, such as webChannel() from @n2ns/chat-web; ids must be unique
+  customers?: ((chat: Chat) => CustomerChannel)[];
   // purge horizon for conversations and channel records (default 365)
   retentionDays?: number;
   // defaults to console
@@ -38,9 +40,17 @@ export type ChatOptions = {
 export interface Chat {
   // the storage functions of this chat (also passed to plugin hooks as turn.store)
   readonly store: ChatStore;
-  // a Fastify plugin: registers the chat routes and ties start/stop to Fastify onReady/onClose
+  // a Fastify plugin: registers every channel's routes and ties start/stop to Fastify onReady/onClose
   readonly fastify: ChatRoutes;
-  // starts the presence sweep and the daily purge
+  // a customer wrote (serialized per session)
+  customerMessage(input: CustomerMessageInput): Promise<CustomerMessageResult>;
+  // the customer asked for a person (serialized per session)
+  requestHandoff(input: HandoffRequestInput): Promise<HandoffRequestResult>;
+  // staff replied in a thread; a repeated idempotencyKey stores nothing (serialized per session)
+  agentReply(thread: string, text: string, idempotencyKey?: string): ReturnType<ReturnType<typeof createInbound>["agentReply"]>;
+  // staff ended human support in a thread (serialized per session)
+  closeHuman(thread: string): ReturnType<ReturnType<typeof createInbound>["closeHuman"]>;
+  // starts the idle handback sweep, the channels and the daily purge
   start(): Promise<void>;
   // ends open SSE streams, waits for in-flight background work and stops timers; does not close the pool or Redis
   stop(): Promise<void>;
@@ -78,12 +88,12 @@ export function createChat(options: ChatOptions): Chat {
     live: createLiveEvents(),
     store: createStore(options.db, { bumpSessionEpoch: queue.bumpSessionEpoch, emit }),
     rateLimit: createRateLimiter(options.redis),
+    customers: new Map(),
   } as ChatContext;
-  ctx.presence = createPresence(ctx);
+  ctx.idle = createIdleHandback(ctx);
   ctx.handoffs = createHandoffs(ctx);
   ctx.turns = createTurns(ctx);
-  const web = createWebRoutes(ctx);
-  ctx.web = web;
+  ctx.inbound = createInbound(ctx);
 
   let purgeTimer: NodeJS.Timeout | undefined;
   let purging: Promise<void> | undefined;
@@ -91,7 +101,8 @@ export function createChat(options: ChatOptions): Chat {
 
   const runPurge = () => {
     if (purging) return purging;
-    const channelPurges = ctx.agent?.purge ? [ctx.agent.purge.bind(ctx.agent)] : [];
+    const channelPurges = [ctx.agent, ...ctx.customers.values()]
+      .flatMap((channel) => (channel?.purge ? [channel.purge.bind(channel)] : []));
     purging = ctx.store.purge(retentionDays, channelPurges)
       .catch((err) => logger.error(err))
       .finally(() => { purging = undefined; });
@@ -100,8 +111,12 @@ export function createChat(options: ChatOptions): Chat {
 
   const chat: Chat = {
     store: ctx.store,
+    customerMessage: (input) => ctx.inbound.customerMessage(input),
+    requestHandoff: (input) => ctx.inbound.requestHandoff(input),
+    agentReply: (thread, text, idempotencyKey) => ctx.inbound.agentReply(thread, text, idempotencyKey),
+    closeHuman: (thread) => ctx.inbound.closeHuman(thread),
     fastify: Object.assign(async (app: any) => {
-      await app.register(web.chatRoutes, options.web ?? {});
+      for (const customer of ctx.customers.values()) if (customer.routes) await app.register(customer.routes);
       if (ctx.agent?.routes) await app.register(ctx.agent.routes);
       app.addHook("onReady", async () => { await chat.start(); });
       app.addHook("onClose", async () => { await chat.stop(); });
@@ -109,25 +124,31 @@ export function createChat(options: ChatOptions): Chat {
     async start() {
       if (started) return;
       started = true;
-      if (ctx.agent) await ctx.presence.start();
+      await ctx.idle.start();
+      for (const customer of ctx.customers.values()) await customer.start?.();
       void runPurge();
       purgeTimer = setInterval(() => void runPurge(), DAY_MS);
       purgeTimer.unref?.();
     },
     async stop() {
       if (!started) {
-        web.closeStreams();
+        for (const customer of ctx.customers.values()) await customer.stop?.();
         return;
       }
       started = false;
-      web.closeStreams();
       if (purgeTimer) clearInterval(purgeTimer);
       purgeTimer = undefined;
-      await ctx.presence.stop();
+      for (const customer of ctx.customers.values()) await customer.stop?.();
+      await ctx.idle.stop();
       await purging;
     },
   };
-  ctx.agent = options.agent?.(chat);
   registerContext(chat, ctx);
+  ctx.agent = options.agent?.(chat);
+  for (const factory of options.customers ?? []) {
+    const customer = factory(chat);
+    if (ctx.customers.has(customer.id)) throw new Error(`createChat: two customer channels use the id "${customer.id}"`);
+    ctx.customers.set(customer.id, customer);
+  }
   return chat;
 }

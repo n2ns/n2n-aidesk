@@ -6,11 +6,11 @@ import Fastify from "fastify";
 import pg from "pg";
 import { publish, subscribe } from "./runtime-fixture.ts";
 import { closeHumanMode, forwardToAgent, handoff, recordAgentReply } from "./runtime-fixture.ts";
-import { createOpenAiClient } from "../dist/llm.js";
+import { createOpenAiClient } from "@n2ns/chat-core/llm";
 import { stopPresence } from "./runtime-fixture.ts";
 import { runSerially } from "./runtime-fixture.ts";
 import { chatRoutes, closeChatStreams } from "./runtime-fixture.ts";
-import { createChat } from "../dist/chat.js";
+import { createChat } from "@n2ns/chat-core";
 import { fixture, useFixture } from "./runtime-fixture.ts";
 import { agentMessagesAfter, listRecentMessages, addAssistantMessageIfAi, addMessage, ensureSession, getSession, listMessages, listPublicMessages, setCustomerContact, setMode, setThread } from "./runtime-fixture.ts";
 import { runAiTurn } from "./runtime-fixture.ts";
@@ -26,7 +26,7 @@ import type {
   Role,
   StreamEvent,
   TurnPlugin,
-} from "../dist/types.js";
+} from "@n2ns/chat-core/types";
 
 const dbUrl = process.env.CHAT_CORE_TEST_DATABASE_URL;
 
@@ -323,7 +323,7 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
   await admin.connect();
   await admin.query(`CREATE SCHEMA ${schema}`);
   const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
-  const coreSql = readFileSync(new URL("../migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../migrations/0002_forward_rejected.sql", import.meta.url), "utf8");
+  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8");
   const { channel, posts } = createMemoryChannel();
   const capturedRequests: ModelRequest[] = [];
   let finalizeCalls = 0;
