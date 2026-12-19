@@ -20,10 +20,38 @@ const QUESTION_OR_CONDITIONAL_ZH =
 const CONFIRMATION_QUESTION_ZH =
   /^(?:请问|您看|您觉得)?(?:可以|好|行|方便|行不|好不|可以不|没问题|是否可以)[^。！？]*(?:[?？]|[吗呢么][。！？!?]?)$/;
 
-const SENTENCE_SPLIT = /(?<=[。！？.!?;\n])/;
+export type HandoffPhrases = Record<string, readonly string[]>;
+
+const SENTENCE_SPLIT = /(?<=[。！？.!?;\n។])/;
 
 function baseLocale(locale?: string): string | undefined {
   return locale?.toLowerCase().split(/[-_]/)[0];
+}
+
+function customPhrasesFor(locale?: string, handoffPhrases?: HandoffPhrases): string[] {
+  if (!handoffPhrases) return [];
+  const raw: string[] = [];
+  if (locale) {
+    const exact = handoffPhrases[locale];
+    if (exact) raw.push(...exact);
+    const base = baseLocale(locale);
+    if (base && base !== locale && handoffPhrases[base]) {
+      raw.push(...handoffPhrases[base]);
+    }
+  } else {
+    for (const list of Object.values(handoffPhrases)) {
+      raw.push(...list);
+    }
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const phrase of raw) {
+    const cleaned = phrase.trim().toLowerCase();
+    if (!cleaned || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    out.push(cleaned);
+  }
+  return out;
 }
 
 function isConfirmationQuestion(sentence: string, lang?: string): boolean {
@@ -32,31 +60,46 @@ function isConfirmationQuestion(sentence: string, lang?: string): boolean {
   return CONFIRMATION_QUESTION_EN.test(sentence) || CONFIRMATION_QUESTION_ZH.test(sentence);
 }
 
-function matchesSentenceHandoff(sentence: string, lang?: string): boolean {
+function matchesCustomPhrase(trimmed: string, phrases: readonly string[], lang?: string): boolean {
+  if (phrases.length === 0) return false;
+  if (/[?？]/.test(trimmed)) return false;
+  if (lang === "en" && (NEGATED_EN.test(trimmed) || QUESTION_OR_CONDITIONAL_EN.test(trimmed))) return false;
+  if (lang === "zh" && (NEGATED_ZH.test(trimmed) || QUESTION_OR_CONDITIONAL_ZH.test(trimmed))) return false;
+  const lower = trimmed.toLowerCase();
+  return phrases.some((phrase) => lower.includes(phrase));
+}
+
+function matchesSentenceHandoff(sentence: string, lang?: string, customPhrases: readonly string[] = []): boolean {
   const trimmed = sentence.trim();
   if (!trimmed) return false;
   if (lang === "en") {
-    return ANNOUNCES_EN.test(trimmed) && !NEGATED_EN.test(trimmed) && !QUESTION_OR_CONDITIONAL_EN.test(trimmed);
+    if (ANNOUNCES_EN.test(trimmed) && !NEGATED_EN.test(trimmed) && !QUESTION_OR_CONDITIONAL_EN.test(trimmed)) return true;
+    return matchesCustomPhrase(trimmed, customPhrases, lang);
   }
   if (lang === "zh") {
-    return ANNOUNCES_ZH.test(trimmed) && !NEGATED_ZH.test(trimmed) && !QUESTION_OR_CONDITIONAL_ZH.test(trimmed);
+    if (ANNOUNCES_ZH.test(trimmed) && !NEGATED_ZH.test(trimmed) && !QUESTION_OR_CONDITIONAL_ZH.test(trimmed)) return true;
+    return matchesCustomPhrase(trimmed, customPhrases, lang);
   }
-  return (
+  if (
     (ANNOUNCES_EN.test(trimmed) && !NEGATED_EN.test(trimmed) && !QUESTION_OR_CONDITIONAL_EN.test(trimmed)) ||
     (ANNOUNCES_ZH.test(trimmed) && !NEGATED_ZH.test(trimmed) && !QUESTION_OR_CONDITIONAL_ZH.test(trimmed))
-  );
+  ) {
+    return true;
+  }
+  return matchesCustomPhrase(trimmed, customPhrases, lang);
 }
 
 // Returns true only when a reply unambiguously tells the customer they are being connected to a human now.
 // Questions, conditionals, and transfer negations in the same sentence (or a confirmation question right after) return false.
-export function announcesHandoff(text: string, locale?: string): boolean {
+export function announcesHandoff(text: string, locale?: string, handoffPhrases?: HandoffPhrases): boolean {
   const lang = baseLocale(locale);
+  const customPhrases = customPhrasesFor(locale, handoffPhrases);
   const sentences = text
     .split(SENTENCE_SPLIT)
     .map((sentence) => sentence.trim())
     .filter(Boolean);
   for (let i = 0; i < sentences.length; i++) {
-    if (!matchesSentenceHandoff(sentences[i], lang)) continue;
+    if (!matchesSentenceHandoff(sentences[i], lang, customPhrases)) continue;
     const next = sentences[i + 1];
     if (next && isConfirmationQuestion(next, lang)) continue;
     return true;
@@ -73,19 +116,21 @@ export function stripHandoffAnnouncement(
   text: string,
   locale?: string,
   extraAnnouncements: readonly string[] = [],
+  handoffPhrases?: HandoffPhrases,
 ): string {
   const lang = baseLocale(locale);
+  const customPhrases = customPhrasesFor(locale, handoffPhrases);
   const extras = new Set(extraAnnouncements.map(normalizeSentence).filter(Boolean));
   const keptLines: string[] = [];
   for (const rawLine of text.split("\n")) {
     const sentences = rawLine
-      .split(/(?<=[。！？!?])|(?<=\.)(?=\s|$)/)
+      .split(/(?<=[。！？!?។])|(?<=\.)(?=\s|$)/)
       .map((s) => s.trim())
       .filter((s) => {
         if (!s) return false;
         const normalized = normalizeSentence(s);
         if (normalized && extras.has(normalized)) return false;
-        return !matchesSentenceHandoff(s, lang);
+        return !matchesSentenceHandoff(s, lang, customPhrases);
       });
     if (sentences.length > 0) {
       const joiner =

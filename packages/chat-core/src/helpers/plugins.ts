@@ -16,13 +16,14 @@ import type {
   ToolCall,
   ToolCallContext,
   ToolProvider,
+  ToolResult,
   ToolSpec,
   TurnInput,
   TurnPlugin,
   TurnResult,
 } from "../types.js";
-import { announcesHandoff, stripHandoffAnnouncement } from "./handoff.js";
-import { createScriptLanguageDetector } from "./language.js";
+import { announcesHandoff, stripHandoffAnnouncement, type HandoffPhrases } from "./handoff.js";
+import { createScriptLanguageDetector, inLanguage, translateReply } from "./language.js";
 import { formatStoredLocation, stripStoredLocation } from "./location.js";
 
 export const TRANSFER_TO_HUMAN_TOOL: ToolSpec = {
@@ -172,6 +173,8 @@ export type BasicTurnPluginOptions = {
   handoffTool?: ToolSpec | false;
   // Treat replies announcing a transfer without calling transfer_to_human as handoffs (defaults to true, or false when handoffTool is false).
   detectAnnouncedHandoff?: boolean;
+  // Additional per-locale phrases that announce a handoff, merged with built-in en/zh matchers.
+  handoffPhrases?: HandoffPhrases;
   text?: {
     connecting?: Record<string, string>;
     askContact?: Record<string, string>;
@@ -281,10 +284,10 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
     call: ToolCall,
     turn: TurnInput,
     budgetSignal: AbortSignal,
-  ): Promise<string> {
+  ): Promise<{ text: string; hints?: Omit<ToolResult, "text"> }> {
     const spec = providerTools.get(call.name);
     if (!spec) {
-      return truncateToolError(`Error: tool "${call.name}" is not available`);
+      return { text: truncateToolError(`Error: tool "${call.name}" is not available`) };
     }
 
     let parsedArgs: unknown = {};
@@ -293,16 +296,16 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
         parsedArgs = JSON.parse(call.args);
       } catch (err) {
         const detail = logTruncatedError(turn.log, err);
-        return truncateToolError(`Error: invalid JSON arguments for tool "${call.name}": ${detail}`);
+        return { text: truncateToolError(`Error: invalid JSON arguments for tool "${call.name}": ${detail}`) };
       }
     }
     if (typeof parsedArgs !== "object" || parsedArgs === null || Array.isArray(parsedArgs)) {
-      return truncateToolError(`Error: invalid arguments for tool "${call.name}": expected a JSON object`);
+      return { text: truncateToolError(`Error: invalid arguments for tool "${call.name}": expected a JSON object`) };
     }
 
     const validationError = validateArgsAgainstSchema(spec.parameters, parsedArgs);
     if (validationError) {
-      return truncateToolError(`Error: invalid arguments for tool "${call.name}": ${validationError}`);
+      return { text: truncateToolError(`Error: invalid arguments for tool "${call.name}": ${validationError}`) };
     }
 
     const callSignal = AbortSignal.any([turn.signal, budgetSignal]);
@@ -315,14 +318,21 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
     };
     try {
       const result = await provider.call(call.name, parsedArgs, context, callSignal);
-      return result.text;
+      const { text, action, staffNote, handoffLabel, handoff } = result;
+      const hints: Omit<ToolResult, "text"> = {
+        ...(action !== undefined ? { action } : {}),
+        ...(staffNote !== undefined ? { staffNote } : {}),
+        ...(handoffLabel !== undefined ? { handoffLabel } : {}),
+        ...(handoff ? { handoff: true } : {}),
+      };
+      return { text, hints };
     } catch (err) {
       if (turn.signal.aborted) throw err;
       if (budgetSignal.aborted) {
-        return "Error: tool execution time limit exceeded";
+        return { text: "Error: tool execution time limit exceeded" };
       }
       const detail = logTruncatedError(turn.log, err);
-      return truncateToolError(`Error calling tool "${call.name}": ${detail}`);
+      return { text: truncateToolError(`Error calling tool "${call.name}": ${detail}`) };
     }
   }
 
@@ -339,7 +349,7 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
       askContact,
       withoutHandoffAnnouncement:
         options.text?.withoutHandoffAnnouncement ??
-        ((text, locale) => stripHandoffAnnouncement(text, locale, [connecting[locale] ?? ""])),
+        ((text, locale) => stripHandoffAnnouncement(text, locale, [connecting[locale] ?? ""], options.handoffPhrases)),
     },
     rateLimit: {
       prefix: options.rateLimit?.prefix ?? "n2n-chat:limit:",
@@ -372,6 +382,10 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
         let extraPrompt = 0;
         let extraCompletion = 0;
         let ranTools = false;
+        let mergedAction: string | undefined;
+        let mergedStaffNote: string | undefined;
+        let mergedHandoffLabel: string | undefined;
+        let hintHandoff = false;
 
         if (provider && !currentDraft.handoff && currentDraft.calls.length > 0) {
           const meta = turnMeta.get(turn) ?? (await buildBaseModelRequest(turn, state));
@@ -401,24 +415,32 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
 
               for (let i = 0; i < normalizedCalls.length; i++) {
                 const call = normalizedCalls[i];
-                let result: string;
+                let resultText: string;
                 if (i >= maxToolCallsPerRound) {
-                  result = `Error: exceeded maximum of ${maxToolCallsPerRound} tool calls in a single round`;
+                  resultText = `Error: exceeded maximum of ${maxToolCallsPerRound} tool calls in a single round`;
                 } else if (budgetAc.signal.aborted || Date.now() >= deadline) {
-                  result = "Error: tool execution time limit exceeded";
+                  resultText = "Error: tool execution time limit exceeded";
                 } else {
-                  result = await executeToolCall(provider, providerTools, call, turn, budgetAc.signal);
+                  const outcome = await executeToolCall(provider, providerTools, call, turn, budgetAc.signal);
+                  resultText = outcome.text;
+                  if (outcome.hints) {
+                    if (outcome.hints.action !== undefined) mergedAction = outcome.hints.action;
+                    if (outcome.hints.staffNote !== undefined) mergedStaffNote = outcome.hints.staffNote;
+                    if (outcome.hints.handoffLabel !== undefined) mergedHandoffLabel = outcome.hints.handoffLabel;
+                    if (outcome.hints.handoff) hintHandoff = true;
+                  }
                 }
                 messages.push({
                   role: "tool",
                   tool_call_id: call.id,
-                  content: result,
+                  content: resultText,
                 });
               }
 
-              // On the final allowed round or once the tool-phase budget expires, drop site tools so the model answers.
+              // On the final allowed round, after tool-phase timeout, or once a tool requests handoff,
+              // drop site tools so the model answers with the gathered tool results.
               const budgetExhausted = budgetAc.signal.aborted || Date.now() >= deadline;
-              const isFinalRound = round === maxToolRounds - 1 || budgetExhausted;
+              const isFinalRound = round === maxToolRounds - 1 || budgetExhausted || hintHandoff;
               const followUpReq: ModelRequest = isFinalRound
                 ? {
                     system: baseReq.system,
@@ -455,16 +477,62 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
           }
         }
 
-        const trimmed = currentDraft.text.trim();
-        const announced = detectAnnounced && !currentDraft.handoff && announcesHandoff(trimmed, turn.language);
-        const handoff = currentDraft.handoff || announced;
         const fallbackConnecting = connecting[turn.language] ?? connecting[locales[0]] ?? BASIC_TURN_TEXTS.en.connecting;
         const toolFallback = BASIC_TURN_TEXTS[builtinLocale(turn.language)].toolError;
-        const text = trimmed || (handoff ? fallbackConnecting : ranTools ? toolFallback : "");
+
+        let finalText = currentDraft.text.trim();
+        let translationFallbackHandoff = false;
+
+        if (
+          finalText &&
+          /\p{L}/u.test(finalText) &&
+          !inLanguage(finalText, turn.language) &&
+          turn.llm &&
+          !turn.signal?.aborted
+        ) {
+          try {
+            const translated = await translateReply(turn.llm, finalText, turn.language, turn.signal);
+            if (translated.usage) {
+              extraPrompt += translated.usage.prompt;
+              extraCompletion += translated.usage.completion;
+            }
+            const translatedText = translated.text.trim();
+            if (translatedText && inLanguage(translatedText, turn.language)) {
+              finalText = translatedText;
+            } else if (handoffTool) {
+              translationFallbackHandoff = true;
+              finalText = fallbackConnecting;
+              mergedAction = undefined;
+            } else if (translatedText) {
+              finalText = translatedText;
+            }
+          } catch (err) {
+            if (turn.signal?.aborted) throw err;
+            logTruncatedError(turn.log, err);
+            if (handoffTool) {
+              translationFallbackHandoff = true;
+              finalText = fallbackConnecting;
+              mergedAction = undefined;
+            }
+          }
+        }
+
+        const announced =
+          detectAnnounced &&
+          !currentDraft.handoff &&
+          !hintHandoff &&
+          !translationFallbackHandoff &&
+          announcesHandoff(finalText, turn.language, options.handoffPhrases);
+        const handoff = currentDraft.handoff || hintHandoff || translationFallbackHandoff || announced;
+        const text = finalText || (handoff ? fallbackConnecting : ranTools ? toolFallback : "");
         return {
           text,
           status: "complete",
           handoff,
+          ...(mergedAction ? { action: mergedAction } : {}),
+          ...(mergedStaffNote ? { staffNote: mergedStaffNote } : {}),
+          ...(mergedHandoffLabel ? { label: mergedHandoffLabel } : {}),
+          ...(handoff && mergedStaffNote ? { note: mergedStaffNote } : {}),
           ...(extraPrompt > 0 || extraCompletion > 0
             ? { usage: { prompt: extraPrompt, completion: extraCompletion } }
             : {}),

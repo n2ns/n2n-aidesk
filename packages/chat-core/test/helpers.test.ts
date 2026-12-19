@@ -1202,3 +1202,180 @@ test("independent review findings 2, 3, 4 in createBasicTurnPlugin", async () =>
   const loggedStr = hugeErrLogs[0] instanceof Error ? hugeErrLogs[0].message : String(hugeErrLogs[0]);
   assert.ok(loggedStr.length <= 300, `logged tool error must be <= 300 chars, got ${loggedStr.length}`);
 });
+
+test("createBasicTurnPlugin forwards ToolCallContext, merges ToolResult hints, auto-translates replies, and matches custom handoffPhrases", async () => {
+  // 1. Custom handoffPhrases merge with built-in en/zh in announcesHandoff and stripHandoffAnnouncement.
+  const kmPhrases = { km: ["កំពុងភ្ជាប់", "នឹងភ្ជាប់អ្នក"] };
+  assert.equal(announcesHandoff("កំពុងភ្ជាប់អ្នកទៅកាន់បុគ្គលិក។", "km", kmPhrases), true);
+  assert.equal(announcesHandoff("តើអ្នកចង់ឱ្យខ្ញុំកំពុងភ្ជាប់ទេ?", "km", kmPhrases), false);
+  assert.equal(announcesHandoff("Connecting you to a human agent now.", "en", kmPhrases), true);
+  assert.equal(
+    stripHandoffAnnouncement("យើងបានកត់ត្រាព័ត៌មានហើយ។ កំពុងភ្ជាប់អ្នកទៅកាន់បុគ្គលិក។", "km", [], kmPhrases),
+    "យើងបានកត់ត្រាព័ត៌មានហើយ។",
+  );
+
+  // 2. Context forwarding + hint merging (last wins for action/staffNote/handoffLabel; any true triggers handoff).
+  const receivedContexts: Array<{ sessionId: string; channel: string; locale: string; place?: unknown }> = [];
+  const hintProvider: ToolProvider = {
+    async list() {
+      return [
+        { name: "tool_a", description: "Tool A", parameters: { type: "object", properties: {} } },
+        { name: "tool_b", description: "Tool B", parameters: { type: "object", properties: {} } },
+      ];
+    },
+    async call(name, _args, context) {
+      receivedContexts.push(context);
+      if (name === "tool_a") {
+        return {
+          text: "result A",
+          action: "old-action",
+          staffNote: "Note A",
+          handoffLabel: "Building A",
+          handoff: true,
+        };
+      }
+      return {
+        text: "result B",
+        action: "confirm-installation",
+        staffNote: "Note B",
+      };
+    },
+  };
+
+  let followUpTools: unknown = "unset";
+  const hintLlm: LlmClient = {
+    model: "fake-hint-model",
+    async stream(req) {
+      followUpTools = req.tools;
+      return (async function* (): AsyncGenerator<StreamEvent> {
+        yield { type: "text", text: "Please confirm the summary." };
+        yield { type: "usage", prompt: 10, completion: 5 };
+      })();
+    },
+    async json() {
+      return { content: "{}", promptTokens: 0, completionTokens: 0 };
+    },
+  };
+
+  const hintPlugin = createBasicTurnPlugin({
+    system: "Support",
+    locales: ["en", "km", "zh"],
+    toolProvider: hintProvider,
+    handoffPhrases: kmPhrases,
+    text: { connecting: { km: "កំពុងភ្ជាប់អ្នកទៅកាន់បុគ្គលិក។" } },
+  });
+
+  const sharedPlace = { latitude: 11.5564, longitude: 104.9282, accuracy: 20 };
+  const hintTurn = {
+    session: {
+      id: "sess-ctx-1",
+      channel: "web",
+      locale: "en",
+      mode: "ai" as const,
+      handoff_thread: null,
+      shared_location: sharedPlace,
+      draft_version: null,
+    },
+    llm: hintLlm,
+    siteLocale: "en",
+    language: "en",
+    messages: [{ role: "user" as const, content: "Prepare my order" }],
+    lastContent: "Prepare my order",
+    stored: "Prepare my order",
+    previous: null,
+    settings: await hintPlugin.settings(),
+    signal: new AbortController().signal,
+    log: { error: () => {}, warn: () => {} },
+  } as unknown as TurnInput;
+
+  await hintPlugin.modelRequest(hintTurn, null);
+  const hintFinal = await hintPlugin.finalize(
+    hintTurn,
+    null,
+    {
+      text: "",
+      handoff: false,
+      calls: [
+        { id: "c1", name: "tool_a", args: "{}" },
+        { id: "c2", name: "tool_b", args: "{}" },
+      ],
+    },
+    1,
+  );
+
+  assert.equal(receivedContexts.length, 2);
+  assert.deepEqual(receivedContexts[0], {
+    sessionId: "sess-ctx-1",
+    channel: "web",
+    locale: "en",
+    place: sharedPlace,
+  });
+  assert.equal(hintFinal.action, "confirm-installation");
+  assert.equal(hintFinal.staffNote, "Note B");
+  assert.equal(hintFinal.note, "Note B");
+  assert.equal(hintFinal.label, "Building A");
+  assert.equal(hintFinal.handoff, true);
+  assert.deepEqual(
+    (followUpTools as Array<{ name: string }>).map((t) => t.name),
+    ["transfer_to_human"],
+    "site tools must be dropped once a tool requests handoff",
+  );
+
+  // 3. Auto-translation: English draft for a Khmer turn is translated and verified; failed re-check falls back to handoff.
+  let translateMode: "ok" | "still-wrong" = "ok";
+  const translateLlm: LlmClient = {
+    model: "fake-translate",
+    async stream() {
+      return (async function* (): AsyncGenerator<StreamEvent> {
+        if (translateMode === "ok") {
+          yield { type: "text", text: "សេវាអ៊ីនធឺណិតមាននៅទីនេះ។" };
+        } else {
+          yield { type: "text", text: "Still in English unfortunately." };
+        }
+        yield { type: "usage", prompt: 15, completion: 8 };
+      })();
+    },
+    async json() {
+      return { content: "{}", promptTokens: 0, completionTokens: 0 };
+    },
+  };
+
+  const kmTurn = {
+    ...hintTurn,
+    llm: translateLlm,
+    language: "km",
+  } as unknown as TurnInput;
+
+  const translatedOk = await hintPlugin.finalize(
+    kmTurn,
+    null,
+    { text: "Internet service is available here.", handoff: false, calls: [] },
+    2,
+  );
+  assert.equal(translatedOk.text, "សេវាអ៊ីនធឺណិតមាននៅទីនេះ។");
+  assert.equal(translatedOk.handoff, false);
+  assert.deepEqual(translatedOk.usage, { prompt: 15, completion: 8 });
+
+  translateMode = "still-wrong";
+  const translatedFailed = await hintPlugin.finalize(
+    kmTurn,
+    null,
+    { text: "Internet service is available here.", handoff: false, calls: [] },
+    3,
+  );
+  assert.equal(translatedFailed.handoff, true);
+  assert.equal(translatedFailed.text, "កំពុងភ្ជាប់អ្នកទៅកាន់បុគ្គលិក។");
+
+  // 4. Khmer announced handoff detected via handoffPhrases and stripped by withoutHandoffAnnouncement.
+  const kmAnnounced = await hintPlugin.finalize(
+    kmTurn,
+    null,
+    { text: "យើងបានកត់ត្រាព័ត៌មានហើយ។ កំពុងភ្ជាប់អ្នកទៅកាន់បុគ្គលិក។", handoff: false, calls: [] },
+    4,
+  );
+  assert.equal(kmAnnounced.handoff, true);
+  assert.equal(
+    hintPlugin.text.withoutHandoffAnnouncement(kmAnnounced.text, "km"),
+    "យើងបានកត់ត្រាព័ត៌មានហើយ។",
+  );
+});

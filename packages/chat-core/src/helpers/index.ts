@@ -1,5 +1,5 @@
 export { createCooldownAlert, type CooldownAlertOptions } from "./alert.js";
-export { announcesHandoff, stripHandoffAnnouncement } from "./handoff.js";
+export { announcesHandoff, stripHandoffAnnouncement, type HandoffPhrases } from "./handoff.js";
 export {
   createScriptLanguageDetector,
   inLanguage,
