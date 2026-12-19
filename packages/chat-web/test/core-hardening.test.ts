@@ -150,7 +150,8 @@ test("runSerially enforces FIFO order per session (case-insensitive) while allow
     order.push("b1-end");
   });
 
-  await Promise.resolve();
+  // each session's work starts once its lock is taken
+  for (let i = 0; i < 30 && order.length < 2; i++) await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(order, ["a1-start", "b1-start"]);
   gateOther.resolve();
   await pOther;
@@ -323,7 +324,7 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
   await admin.connect();
   await admin.query(`CREATE SCHEMA ${schema}`);
   const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
-  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8");
+  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0004_web_streams.sql", import.meta.url), "utf8");
   const { channel, posts } = createMemoryChannel();
   const capturedRequests: ModelRequest[] = [];
   let finalizeCalls = 0;

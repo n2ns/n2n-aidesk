@@ -72,7 +72,7 @@ async function withSchema(run: (pool: pg.Pool) => Promise<void>) {
   await admin.query(`CREATE SCHEMA ${schema}`);
   const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
   try {
-    for (const file of ["0001_core.sql", "0002_forward_rejected.sql", "0003_deliveries.sql"]) {
+    for (const file of ["0001_core.sql", "0002_forward_rejected.sql", "0003_deliveries.sql", "0004_web_streams.sql"]) {
       await pool.query(readFileSync(new URL(`../../chat-core/migrations/${file}`, import.meta.url), "utf8"));
     }
     await run(pool);

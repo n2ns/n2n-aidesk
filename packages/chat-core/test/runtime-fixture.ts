@@ -15,8 +15,18 @@ const delegate = (key: keyof Runtime) => new Proxy({}, {
 });
 const db = {
   query: (text: string, values?: unknown[]) => fixture.db.query(text, values),
-  connect: () => fixture.db.connect(),
+  connect: () => connectTo(fixture.db),
 } as ChatDb;
+
+// Fake databases of the unit tests have no connect(): hand out a client that runs on them and holds no real lock.
+function connectTo(target: any) {
+  if (typeof target?.connect === "function") return target.connect();
+  return Promise.resolve({
+    query: async (text: string, values?: unknown[]) =>
+      /pg_(try_)?advisory_(un)?lock/.test(text) ? { rows: [{ ok: true, unlocked: true }], rowCount: 1 } : target.query(text, values),
+    release() {},
+  });
+}
 
 export const chat = createChat({
   db,

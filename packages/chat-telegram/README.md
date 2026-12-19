@@ -22,7 +22,7 @@ Apply the `@n2ns/chat-core` migrations first (`0001` to `0003`), then this packa
 ## Deployment Requirements
 
 - **Non-empty webhook secret, support group ID, and valid bot**: `telegramWebhook(chat, settings)` validates when it is created that `bot` implements all required methods (`call`, `createTopic`, `editTopic`, `sendToTopic`, `sendToChat`, `sendLocationToTopic`), and that `webhookSecret` and `supportChatId` are non-empty strings. Configure Telegram's `setWebhook` with the exact same `secret_token`.
-- **Single-process deployment only**: Per-chat turn serialization, per-topic serialization, and reminder cooldowns are kept in the memory of the webhook created for a chat. Running multiple API processes against the same bot and database is not supported.
+- **Multiple processes**: every update is stored and handled once whichever process receives it (the stored update is leased while it is handled), and staff replies are serialized per session through the core. Within a process, updates of one private chat or one topic are handled one after another; reminder cooldowns are kept per process.
 - **Complete `botTexts` for every configured locale**: `botTexts` must provide non-empty strings for all five keys (`welcome`, `unsupported`, `unavailable`, `humanActive`, `myLocation`) across every locale configured in `turn.locales`. `telegramWebhook(chat, settings)` checks the coverage against the chat's `turn.locales` and throws if any locale is missing.
 
 ## Integration

@@ -132,7 +132,8 @@ test("startPresence keeps the existing sweep interval when a later start fails o
 
     const updatesBeforeTick = idleUpdates;
     t.mock.timers.tick(60_000);
-    await Promise.resolve();
+    // the sweep runs under its job lock; let it take the lock and run (setImmediate is not faked)
+    for (let i = 0; i < 30 && idleUpdates === updatesBeforeTick; i++) await new Promise((resolve) => setImmediate(resolve));
     assert.equal(idleUpdates, updatesBeforeTick + 1);
   } finally {
     await stopPresence();
@@ -148,7 +149,7 @@ test("chat core runs standalone against core.sql with a minimal plugin, in-memor
   await admin.connect();
   await admin.query(`CREATE SCHEMA ${schema}`);
   const pool = new pg.Pool({ connectionString: url, options: `-c search_path=${schema}` });
-  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8");
+  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0004_web_streams.sql", import.meta.url), "utf8");
   const settings: CoreChatSettings = {
     ipDaily: 20,
     sessionDaily: 20,

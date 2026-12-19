@@ -1,4 +1,5 @@
 import { agentOf, presenceOf, type ChatContext } from "./context.js";
+import { withJobLock } from "./locks.js";
 
 const SWEEP_MS = 60_000;
 
@@ -22,6 +23,22 @@ export function createIdleHandback(ctx: ChatContext) {
     if (activeSweep) return activeSweep;
     const run = (async () => {
       try {
+        // one process at a time hands sessions back
+        await withJobLock(ctx.db, "idle-handback", ctx.logger, sweepOnce);
+      } catch (err) {
+        logError(err);
+      }
+    })();
+    activeSweep = run;
+    void run.finally(() => {
+      if (activeSweep === run) activeSweep = undefined;
+    });
+    return run;
+  }
+
+  async function sweepOnce() {
+    {
+      {
         const { idleMinutes } = await ctx.turn.settings();
         const { rows } = await ctx.db.query<{ id: string; thread: string | null; channel: string }>(
           `UPDATE chat_sessions SET mode = 'ai', human_since = NULL, away_notice = NULL, pending_handoff = NULL
@@ -41,15 +58,8 @@ export function createIdleHandback(ctx: ChatContext) {
             }
           }
         }
-      } catch (err) {
-        logError(err);
       }
-    })();
-    activeSweep = run;
-    void run.finally(() => {
-      if (activeSweep === run) activeSweep = undefined;
-    });
-    return run;
+    }
   }
 
   async function start() {

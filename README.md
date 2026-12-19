@@ -42,7 +42,7 @@ npm i @n2ns/chat-widget react react-dom
 ## Integration Overview
 
 1. **Initialize PostgreSQL migrations**:
-   - For new databases, run all numbered SQL files in `@n2ns/chat-core`'s `migrations/` (`node_modules/@n2ns/chat-core/migrations/`) in ascending numeric order (`0001_core.sql`: `chat_sessions`, `chat_messages`; `0002_forward_rejected.sql`; `0003_deliveries.sql`: the delivery outbox). Packages do not ship a migration runner; the host application's migration tool executes and tracks applied files.
+   - For new databases, run all numbered SQL files in `@n2ns/chat-core`'s `migrations/` (`node_modules/@n2ns/chat-core/migrations/`) in ascending numeric order (`0001_core.sql`: `chat_sessions`, `chat_messages`; `0002_forward_rejected.sql`; `0003_deliveries.sql`: the delivery outbox; `0004_web_streams.sql`: open web windows per process). Packages do not ship a migration runner; the host application's migration tool executes and tracks applied files.
    - If using Telegram, run `node_modules/@n2ns/chat-telegram/migrations/` next, in order (`0001_telegram.sql`: `chat_telegram_customers`, `chat_telegram_agent_updates`, `chat_telegram_closes`, `chat_telegram_rejections`, `chat_telegram_customer_updates`; `0002_inbound_outbox.sql`: `chat_telegram_inbound` and the move of pending staff deliveries to the outbox).
 2. **Create the chat once per site**:
    - Call `createChat({ db, redis, llm, turn, handoff, agent, retentionDays, logger, onEvent })` from `@n2ns/chat-core` (see [`packages/chat-core/examples/minimal.ts`](./packages/chat-core/examples/minimal.ts) in this repository for a complete, typechecked example; `examples/` is not included in the npm tarball):
@@ -57,7 +57,7 @@ npm i @n2ns/chat-widget react react-dom
 3. **Configure Fastify**:
    - Register `@fastify/cors`, `@fastify/rate-limit`, and set `trustProxy` when behind a reverse proxy.
    - `await app.register(chat.fastify)`: every channel's routes (the web routes: [protocol](./docs/protocol.md)), started on `onReady` (idle handback sweep, channel jobs such as web presence, daily purge) and stopped on `onClose`. Optionally `await app.register(telegramWebhook(chat, settings))` from `@n2ns/chat-telegram/webhook`.
-   - Run a single API process per site (queues, SSE pub/sub, active stream tracking, and presence timers are in the memory of the `Chat`).
+   - Run as many API processes as needed against one database: sessions are serialized with PostgreSQL advisory locks, SSE streams get changes from other processes through `NOTIFY`, and background jobs run in one process at a time. Size the `pg.Pool` for the concurrent AI turns (each holds a connection while the model answers; see the `@n2ns/chat-core` README).
    - Treat the web UUIDv4 `sessionId` as a bearer credential: all web routes reject non-web channels with `404`, and host access logs should avoid recording raw session IDs in URL paths.
 4. **Mount the web widget**:
    - Render `<ChatWidget />` from `@n2ns/chat-widget` and import `@n2ns/chat-widget/styles.css`.

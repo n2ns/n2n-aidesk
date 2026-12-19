@@ -584,7 +584,7 @@ const testDbUrl = process.env.CHAT_TELEGRAM_TEST_DATABASE_URL;
 
 test("private delivery retries, mid-processing recovery, concurrent duplicates, and agent idempotency against PostgreSQL migrations", { skip: !testDbUrl }, async () => {
   const pool = new pg.Pool({ connectionString: testDbUrl });
-  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8");
+  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0004_web_streams.sql", import.meta.url), "utf8");
   const mig0001 = readFileSync(new URL("../migrations/0001_telegram.sql", import.meta.url), "utf8") + readFileSync(new URL("../migrations/0002_inbound_outbox.sql", import.meta.url), "utf8");
 
   const coreSettings: CoreChatSettings = {
@@ -1114,7 +1114,7 @@ test("multi-part long replies and forwards persist sent_parts so retries deliver
   await admin.connect();
   await admin.query(`CREATE SCHEMA ${schema}`);
   const scopedPool = new pg.Pool({ connectionString: testDbUrl, options: `-c search_path=${schema}` });
-  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8");
+  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0004_web_streams.sql", import.meta.url), "utf8");
   const mig0001 = readFileSync(new URL("../migrations/0001_telegram.sql", import.meta.url), "utf8") + readFileSync(new URL("../migrations/0002_inbound_outbox.sql", import.meta.url), "utf8");
 
   const part1 = "a".repeat(3000);
@@ -1392,7 +1392,7 @@ test("defects 1, 2, and 5: atomic user message binding, /human handoff stage rec
   await admin.connect();
   await admin.query(`CREATE SCHEMA ${schema}`);
   const scopedPool = new pg.Pool({ connectionString: testDbUrl, options: `-c search_path=${schema}` });
-  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8");
+  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0004_web_streams.sql", import.meta.url), "utf8");
   const mig0001 = readFileSync(new URL("../migrations/0001_telegram.sql", import.meta.url), "utf8") + readFileSync(new URL("../migrations/0002_inbound_outbox.sql", import.meta.url), "utf8");
 
   let failNextUserBinding = false;
@@ -1690,7 +1690,7 @@ test("re-review defects 1-4: handoff completion, lost note delivery, web recover
   await admin.connect();
   await admin.query(`CREATE SCHEMA ${schema}`);
   const scopedPool = new pg.Pool({ connectionString: testDbUrl, options: `-c search_path=${schema}` });
-  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8");
+  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0004_web_streams.sql", import.meta.url), "utf8");
   const mig0001 = readFileSync(new URL("../migrations/0001_telegram.sql", import.meta.url), "utf8") + readFileSync(new URL("../migrations/0002_inbound_outbox.sql", import.meta.url), "utf8");
 
   let failNextReplySave = false;
@@ -2054,7 +2054,7 @@ test("re-review round 2 defects 1-3: permanent vs transient errors, handoff dedu
   await admin.connect();
   await admin.query(`CREATE SCHEMA ${schema}`);
   const scopedPool = new pg.Pool({ connectionString: testDbUrl, options: `-c search_path=${schema}` });
-  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8");
+  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0004_web_streams.sql", import.meta.url), "utf8");
   const mig0001 = readFileSync(new URL("../migrations/0001_telegram.sql", import.meta.url), "utf8") + readFileSync(new URL("../migrations/0002_inbound_outbox.sql", import.meta.url), "utf8");
 
   let nextTopicId = 900;
@@ -2473,7 +2473,7 @@ test("re-review round 3 defects 1-2: 401/404 retryability and concurrent failure
   await admin.connect();
   await admin.query(`CREATE SCHEMA ${schema}`);
   const scopedPool = new pg.Pool({ connectionString: testDbUrl, options: `-c search_path=${schema}` });
-  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8");
+  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0004_web_streams.sql", import.meta.url), "utf8");
   const mig0001 = readFileSync(new URL("../migrations/0001_telegram.sql", import.meta.url), "utf8") + readFileSync(new URL("../migrations/0002_inbound_outbox.sql", import.meta.url), "utf8");
 
   let nextTopicId = 970;

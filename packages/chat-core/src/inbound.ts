@@ -1,6 +1,7 @@
 import { extractCustomerContact } from "./contact.js";
 import { capabilitiesOf, type ChatContext } from "./context.js";
 import { isNotDelivered } from "./handoff.js";
+import { SessionLockTimeout } from "./locks.js";
 import { isPendingHandoffActive, type Mode, type Place, type Session } from "./store.js";
 import type { ChatLogger, ChatMessage, LimitNotice, RateLimitRejection } from "./types.js";
 
@@ -59,12 +60,34 @@ export type HandoffRequestResult =
   | { kind: "limited"; rejection: RateLimitRejection; notice: LimitNotice }
   | { kind: "error"; statusCode: 404 | 502; error: string };
 
+export type AgentReplyResult =
+  | { kind: "stored"; sessionId: string; messageId: number; reopened: boolean }
+  // the same idempotency key was stored before
+  | { kind: "duplicate"; sessionId: string }
+  | { kind: "unknown-thread" }
+  // the session's serialized work did not finish in time (see sessionLockTimeoutMs)
+  | { kind: "busy"; sessionId: string };
+
+export type CloseHumanResult =
+  | { kind: "closed" | "not-human" | "busy"; sessionId: string }
+  | { kind: "unknown-thread" };
+
 export type Inbound = ReturnType<typeof createInbound>;
 
 // The calls channels make into a Chat when a customer or staff member acts. Each runs serialized per session.
 export function createInbound(ctx: ChatContext) {
   const store = ctx.store;
-  const { runSerially } = ctx.queue;
+  // serialized per session; work that held the session lock too long answers 502 instead of throwing
+  const runSerially = async <T>(sessionId: string, fn: () => Promise<T>, busy: T): Promise<T> => {
+    try {
+      return await ctx.queue.runSerially(sessionId, fn);
+    } catch (err) {
+      if (!(err instanceof SessionLockTimeout)) throw err;
+      ctx.logger.error(err);
+      return busy;
+    }
+  };
+  const BUSY = { kind: "error" as const, statusCode: 502 as const, error: "The session is busy" };
 
   async function admitted(
     input: { channel: string; sessionId: string; rateKey: string },
@@ -148,7 +171,7 @@ export function createInbound(ctx: ChatContext) {
       }
       if (result.kind === "forwarded") return { kind: "forwarded", mode: "human" };
       return result;
-    });
+    }, BUSY);
   }
 
   async function forwardHuman(
@@ -246,29 +269,29 @@ export function createInbound(ctx: ChatContext) {
         return { kind: "error", statusCode: 502, error: "No agent could be reached" };
       }
       return { kind: "human" };
-    });
+    }, BUSY);
   }
 
   // Staff replied in a thread. idempotencyKey makes a redelivered reply a no-op (stored once per session).
-  async function agentReply(thread: string, text: string, idempotencyKey?: string) {
+  async function agentReply(thread: string, text: string, idempotencyKey?: string): Promise<AgentReplyResult> {
     const sessionId = await store.sessionIdByThread(thread);
     if (!sessionId) return { kind: "unknown-thread" as const };
-    return runSerially(sessionId, async () => {
+    return runSerially<AgentReplyResult>(sessionId, async () => {
       const saved = await ctx.handoffs.recordAgentReply(sessionId, text, idempotencyKey);
       if (!saved) return { kind: "unknown-thread" as const };
       if (saved.duplicate) return { kind: "duplicate" as const, sessionId };
       return { kind: "stored" as const, sessionId, messageId: saved.id, reopened: saved.reopened };
-    });
+    }, { kind: "busy" as const, sessionId });
   }
 
   // Staff ended human support in a thread.
-  async function closeHuman(thread: string) {
+  async function closeHuman(thread: string): Promise<CloseHumanResult> {
     const sessionId = await store.sessionIdByThread(thread);
     if (!sessionId) return { kind: "unknown-thread" as const };
-    return runSerially(sessionId, async () => ({
+    return runSerially<CloseHumanResult>(sessionId, async () => ({
       kind: (await ctx.handoffs.closeHumanMode(sessionId)) ? "closed" as const : "not-human" as const,
       sessionId,
-    }));
+    }), { kind: "busy" as const, sessionId });
   }
 
   return { customerMessage, requestHandoff, agentReply, closeHuman };

@@ -127,14 +127,16 @@ All coordination uses PostgreSQL:
 
 | Concern | Mechanism |
 |---|---|
-| Per-session serialization | an in-process queue per session, plus `pg_advisory_xact_lock(hashtextextended('n2n-chat:' \|\| session_id, 0))` held for the turn's transaction |
-| New message → open SSE streams | `NOTIFY n2n_chat, '<session_id>:<message_id>'`; each process `LISTEN`s on one connection and its streams read the new rows from the database |
+| Per-session serialization | an in-process queue per session first, then a connection from `db.connect()` holding `pg_advisory_lock(hashtextextended('n2n-chat:' \|\| session_id, 0))`; every query of the serialized work runs on that connection in autocommit (writes are visible at once, a failure keeps what was stored); the lock is released in `finally`, and a failed or empty unlock destroys the connection (`release(true)`); past `sessionLockTimeoutMs` (default 120 s) the connection is destroyed, which releases the lock, and the request answers 502 |
+| New message → open SSE streams | `NOTIFY n2n_chat, '<session_id>:<message_id>'` (a mode change: `'<session_id>:mode'`); each process `LISTEN`s on one connection and its streams read the new rows from the database; a process delivers its own changes to its streams directly and skips their echo |
 | Delivery and purge jobs | `FOR UPDATE SKIP LOCKED` / `pg_try_advisory_lock` so one process does each job at a time |
-| Web presence | `chat_web_streams(session_id, process_id, streams, seen_at)`, refreshed every 15 s by each process; a customer is away when no row is newer than 45 s; the sweep runs under `pg_try_advisory_lock` |
+| Web presence | `chat_web_streams(session_id, process_id, streams, seen_at)`, refreshed every 15 s by each process; a customer is away when no row is newer than 45 s; each notice of a session is checked, posted and recorded under the session's presence lock (`pg_advisory_lock` on `'n2n-chat:presence:' \|\| session_id`); the sweep for sessions whose windows vanished runs under `pg_try_advisory_lock` |
 | Rate limits | Redis when configured (shared); otherwise per-process counters |
 | Telegram update idempotency | existing database tables |
 
 The SSE stream limit per session (`maxStreamsPerSession`, default 3) counts per process.
+
+An AI turn holds its session connection while it waits for the model, so concurrent turns are limited by the pool size: size the pool for the expected concurrent turns plus a few connections for the `LISTEN` connection, background jobs and plain queries (for example `max: 20` for up to about 15 concurrent turns). Requests beyond that wait for a connection; they never deadlock.
 
 ## Database
 

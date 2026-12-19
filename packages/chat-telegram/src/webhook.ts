@@ -226,6 +226,7 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
         if (await agentUpdateSeen(updateId)) return;
         // stored with its delivery row in one statement; the core outbox sends it to the customer
         const stored = await (chat as Chat).agentReply(String(threadId), text, `telegram:${updateId}`);
+        if (stored.kind === "busy") throw new Error("The session is busy; the update is retried");
         if (stored.kind !== "stored") return;
         await recordAgentUpdate(updateId, stored.messageId, stored.reopened);
         if (stored.reopened) {

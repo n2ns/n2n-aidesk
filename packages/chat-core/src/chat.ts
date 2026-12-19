@@ -1,11 +1,12 @@
 import type { ChatContext } from "./context.js";
 import { createLiveEvents } from "./events.js";
+import { routedDb, withJobLock, withSessionLock } from "./locks.js";
 import { createOutbox } from "./outbox.js";
 import { createHandoffs } from "./handoff.js";
 import { registerContext } from "./internal.js";
 import { createIdleHandback } from "./idle.js";
 import {
-  createInbound, type CustomerMessageInput, type CustomerMessageResult, type HandoffRequestInput, type HandoffRequestResult,
+  createInbound, type AgentReplyResult, type CloseHumanResult, type CustomerMessageInput, type CustomerMessageResult, type HandoffRequestInput, type HandoffRequestResult,
 } from "./inbound.js";
 import { createSessionQueue } from "./queue.js";
 import { createRateLimiter } from "./rate-limit.js";
@@ -32,6 +33,9 @@ export type ChatOptions = {
   customers?: ((chat: Chat) => CustomerChannel)[];
   // purge horizon for conversations and channel records (default 365)
   retentionDays?: number;
+  // longest time one session's serialized work (one AI turn with its checks) may hold the session lock; past it the
+  // lock and its connection are released and the request answers 502 (default 120000)
+  sessionLockTimeoutMs?: number;
   // defaults to console
   logger?: ChatLogger;
   // called after each reported change is committed; a throwing handler is logged and never affects the conversation
@@ -48,9 +52,9 @@ export interface Chat {
   // the customer asked for a person (serialized per session)
   requestHandoff(input: HandoffRequestInput): Promise<HandoffRequestResult>;
   // staff replied in a thread; a repeated idempotencyKey stores nothing (serialized per session)
-  agentReply(thread: string, text: string, idempotencyKey?: string): ReturnType<ReturnType<typeof createInbound>["agentReply"]>;
+  agentReply(thread: string, text: string, idempotencyKey?: string): Promise<AgentReplyResult>;
   // staff ended human support in a thread (serialized per session)
-  closeHuman(thread: string): ReturnType<ReturnType<typeof createInbound>["closeHuman"]>;
+  closeHuman(thread: string): Promise<CloseHumanResult>;
   // starts the idle handback sweep, the channels and the daily purge
   start(): Promise<void>;
   // ends open SSE streams, waits for in-flight background work and stops timers; does not close the pool or Redis
@@ -75,9 +79,11 @@ export function createChat(options: ChatOptions): Chat {
         }
       });
   };
-  const queue = createSessionQueue();
+  const lockTimeout = options.sessionLockTimeoutMs ?? 120_000;
+  const db = routedDb(options.db);
+  const queue = createSessionQueue((sessionId, fn) => withSessionLock(options.db, sessionId, lockTimeout, logger, fn));
   const ctx = {
-    db: options.db,
+    db,
     redis: options.redis,
     llm: options.llm,
     turn: options.turn,
@@ -86,8 +92,8 @@ export function createChat(options: ChatOptions): Chat {
     retentionDays,
     emit,
     queue,
-    live: createLiveEvents(),
-    store: createStore(options.db, { bumpSessionEpoch: queue.bumpSessionEpoch, emit }),
+    live: createLiveEvents(db, logger),
+    store: createStore(db, { bumpSessionEpoch: queue.bumpSessionEpoch, emit }),
     rateLimit: createRateLimiter(options.redis),
     customers: new Map(),
   } as ChatContext;
@@ -105,8 +111,8 @@ export function createChat(options: ChatOptions): Chat {
     if (purging) return purging;
     const channelPurges = [ctx.agent, ...ctx.customers.values()]
       .flatMap((channel) => (channel?.purge ? [channel.purge.bind(channel)] : []));
-    purging = ctx.store.purge(retentionDays, channelPurges)
-      .catch((err) => logger.error(err))
+    purging = withJobLock(options.db, "purge", logger, () => ctx.store.purge(retentionDays, channelPurges))
+      .then(() => {}, (err) => logger.error(err))
       .finally(() => { purging = undefined; });
     return purging;
   };
@@ -126,6 +132,7 @@ export function createChat(options: ChatOptions): Chat {
     async start() {
       if (started) return;
       started = true;
+      await ctx.live.listen();
       await ctx.idle.start();
       ctx.outbox.start();
       for (const customer of ctx.customers.values()) await customer.start?.();
@@ -144,6 +151,7 @@ export function createChat(options: ChatOptions): Chat {
       await ctx.outbox.stop();
       for (const customer of ctx.customers.values()) await customer.stop?.();
       await ctx.idle.stop();
+      await ctx.live.unlisten();
       await purging;
     },
   };

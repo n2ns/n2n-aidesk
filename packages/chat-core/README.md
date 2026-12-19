@@ -14,7 +14,7 @@ The package ships compiled ESM (`.js` and `.d.ts` in `dist/`) and its SQL migrat
 
 ## Database Migrations
 
-SQL files live in [`migrations/`](./migrations): [`migrations/0001_core.sql`](./migrations/0001_core.sql) (`chat_sessions` and `chat_messages`), [`migrations/0002_forward_rejected.sql`](./migrations/0002_forward_rejected.sql) (`chat_messages.forward_rejected_at`, used by human-mode delivery retries) and [`migrations/0003_deliveries.sql`](./migrations/0003_deliveries.sql) (`chat_deliveries`, the delivery outbox). Existing databases apply the newer files on top of the ones they have.
+SQL files live in [`migrations/`](./migrations): [`migrations/0001_core.sql`](./migrations/0001_core.sql) (`chat_sessions` and `chat_messages`), [`migrations/0002_forward_rejected.sql`](./migrations/0002_forward_rejected.sql) (`chat_messages.forward_rejected_at`, used by human-mode delivery retries), [`migrations/0003_deliveries.sql`](./migrations/0003_deliveries.sql) (`chat_deliveries`, the delivery outbox) and [`migrations/0004_web_streams.sql`](./migrations/0004_web_streams.sql) (`chat_web_streams`, open web chat windows per process). Existing databases apply the newer files on top of the ones they have.
 
 - **New databases**: apply every file in `migrations/` in ascending numeric order.
 - **No built-in runner**: this package does not ship a migration runner. Your host application's migration tool is responsible for executing and tracking which migration files have been applied.
@@ -34,14 +34,16 @@ SQL files live in [`migrations/`](./migrations): [`migrations/0001_core.sql`](./
    - `agent` (optional): a factory `(chat) => AgentChannel` for the staff desk (`openThread`, `renameThread`, `post`, `postLocation`, optional `routes` and `purge`), such as `telegramChannel({ bot })` from `@n2ns/chat-telegram/channel`. A method that fails because the channel answered that nothing was posted (for example an API error response that rejected the request) throws an error with `notDelivered: true`; any other error, including one after part of the content was posted, counts as an unknown outcome. `isNotDelivered(err)` from `@n2ns/chat-core` reads the flag.
    - `customers` (optional): factories `(chat) => CustomerChannel` for the platforms customers write on, such as `webChannel()` from `@n2ns/chat-web`.
    - `retentionDays` (optional, default 365): the purge horizon.
+   - `sessionLockTimeoutMs` (optional, default 120000): how long one session's serialized work may hold its lock (see Multiple processes).
    - `logger` (optional, default `console`): `{ error, warn }`.
    - `onEvent` (optional): receives events after the change they report is committed (see Events).
 3. **Register the routes**: with Fastify, `await app.register(chat.fastify)` registers every channel's routes (for the web channel see its README) and starts the chat on Fastify `onReady` and stops it on `onClose`. Without Fastify, call `await chat.start()` and `await chat.stop()` yourself.
 4. **Background jobs** (run by `chat.start()`):
-   - The idle handback sweep runs every minute: human sessions of any channel in which neither side wrote for `idleMinutes` go back to the AI and their thread is told (`staff.presence.idle`).
+   - The `LISTEN n2n_chat` connection that brings changes made by other processes to this process's SSE streams.
+   - The idle handback sweep runs every minute (in one process at a time): human sessions of any channel in which neither side wrote for `idleMinutes` go back to the AI and their thread is told (`staff.presence.idle`).
    - The delivery outbox worker sends staff replies to customers (see Delivery Outbox).
    - Channels start their own jobs (for example the web channel's presence notices).
-   - The purge runs at start and then daily: it clears `shared_location` older than `retentionDays`, deletes older `chat_messages`, deletes empty `chat_sessions` inactive for that long, and runs every channel's `purge` (for example the Telegram update records).
+   - The purge runs at start and then daily (in one process at a time): it clears `shared_location` older than `retentionDays`, deletes older `chat_messages`, deletes empty `chat_sessions` inactive for that long, and runs every channel's `purge` (for example the Telegram update records).
 
 ## Events
 
@@ -64,7 +66,8 @@ Every staff reply is written together with a row in `chat_deliveries` (one state
 
 ## Runtime Behavior and Limits
 
-- **Single process only**: per-session serialization, live events and timers live in the memory of the `Chat`. Run a single API process per site.
+- **Multiple processes**: any number of API processes may run one site against one PostgreSQL database. Work on a session is serialized by an in-process queue and then a session lock (`pg_advisory_lock` on a connection from `db.connect()`, every query of the work running on it); changes reach SSE streams of other processes through `NOTIFY n2n_chat`; background jobs (idle handback, purge) run in one process at a time under `pg_try_advisory_lock`, and the outbox takes rows with `FOR UPDATE SKIP LOCKED`. Rate limits are shared only through Redis.
+- **Pool size**: an AI turn holds its session connection while it waits for the model, so concurrent turns are limited by the pool: size `pg.Pool` `max` for the expected concurrent turns plus about 5 (the `LISTEN` connection, background jobs, plain queries), for example `max: 20` for up to about 15 concurrent turns. Requests beyond that wait for a connection; they do not deadlock. `createChat({ sessionLockTimeoutMs })` (default 120000) bounds how long one session's work may hold its lock; past it the connection is destroyed (which releases the lock) and the request answers 502 (`The session is busy`).
 - **Customer messages** (`chat.customerMessage`): stored before they are forwarded in human mode. A `clientMessageId` makes retries safe: a delivered message is not forwarded again, a message the agent channel definitely did not post (`notDelivered: true`) is forwarded again without a second row, and an unknown outcome answers `code: "chat_delivery_unknown"` so the client resends under a new ID. The web protocol spells this out in `docs/protocol.md`.
 - **Daily limits**: AI-mode messages including location shares count against the client and session daily limits; human-mode messages and replies to an active contact prompt only use the minute allowance. `TurnPlugin.countsTowardDailyLimit({ content, place, language })` (optional) can keep a turn out of the daily limits; without it every such turn counts.
 - **Message IDs**: PostgreSQL stores bigint IDs. The JavaScript API returns numbers, so IDs must remain within the safe integer range.
@@ -135,7 +138,7 @@ Optional pure functions and plugin factories so a host site can start with just 
 - `@n2ns/chat-core`: `createChat`, `createOpenAiClient`, `isNotDelivered`, `DeliveryError`, `DELIVERY_UNKNOWN` and the public types
 - `@n2ns/chat-core/contact`, `events`, `handoff`, `helpers`, `llm`, `queue`, `rate-limit`, `store`, `turn`, `types`
 - `@n2ns/chat-core/internal`: the internals of a `Chat`, for n2n-chat channel packages only (not a public API)
-- `@n2ns/chat-core/migrations/0001_core.sql`, `0002_forward_rejected.sql`, `0003_deliveries.sql`
+- `@n2ns/chat-core/migrations/0001_core.sql`, `0002_forward_rejected.sql`, `0003_deliveries.sql`, `0004_web_streams.sql`
 
 ## Testing
 
