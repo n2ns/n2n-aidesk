@@ -71,12 +71,12 @@ test("stopPresence cancels both the idle sweep interval and pending leaving time
   try {
     await startPresence({ error: () => {} });
     watch("session-b");
-    const queriesAtStart = dbQueries;
     await stopPresence();
+    const queriesAfterStop = dbQueries;
 
     t.mock.timers.tick(180_000);
     await Promise.resolve();
-    assert.equal(dbQueries, queriesAtStart);
+    assert.equal(dbQueries, queriesAfterStop);
     assert.equal(posts, 0);
   } finally {
     await stopPresence();

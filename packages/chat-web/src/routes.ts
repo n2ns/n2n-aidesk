@@ -252,7 +252,7 @@ export function createWebRoutes(chat: Chat, ctx: ChatContext, presence: WebPrese
         if (pending && pending.length >= AGENT_PAGE_SIZE) reply.raw.destroy();
         else if (pending) pending.push(event);
         else send(event);
-      });
+      }, () => lastSeen);
       reply.raw.once("close", unsubscribe);
       let session;
       try {

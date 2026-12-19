@@ -218,3 +218,245 @@ test("two chat processes on one database: SSE across processes, serialized sessi
     });
   });
 });
+
+test("H2: concurrent agentReply on a pool of size 2 does not deadlock", { skip: !dbUrl, timeout: 5_000 }, async () => {
+  const schema = `h2_${randomUUID().replace(/-/g, "")}`;
+  const admin = new pg.Pool({ connectionString: dbUrl });
+  await admin.query(`CREATE SCHEMA ${schema}`);
+  const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}`, max: 2 });
+  try {
+    for (const name of ["0001_core.sql", "0002_forward_rejected.sql", "0003_deliveries.sql", "0004_web_streams.sql"]) {
+      await pool.query(readFileSync(new URL(`../../chat-core/migrations/${name}`, import.meta.url), "utf8"));
+    }
+    const posts: { thread: string; text: string }[] = [];
+    const agent: AgentChannel = {
+      maxTitleLength: 80,
+      openThread: async () => `t-${randomUUID().slice(0, 6)}`,
+      renameThread: async () => {},
+      post: async (thread, text) => { posts.push({ thread, text }); },
+      postLocation: async () => {},
+    };
+    const llm: LlmClient = {
+      model: "fake",
+      stream: async () => (async function* () { yield { type: "text" as const, text: "hi" }; })(),
+      json: async () => ({ content: "{}", promptTokens: 0, completionTokens: 0 }),
+    };
+    const chat = createChat({
+      db: pool, llm, turn: turnPlugin(), handoff: handoffPlugin, agent: () => agent,
+      customers: [webChannel()], logger: { error: () => {}, warn: () => {} },
+    });
+    const s1 = randomUUID();
+    const s2 = randomUUID();
+    await pool.query(
+      `INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since, away_notice)
+       VALUES ($1, 'web', 'en', 'human', 'th-1', now() - interval '5 minutes', 'left'),
+              ($2, 'web', 'en', 'human', 'th-2', now() - interval '5 minutes', 'left')`,
+      [s1, s2],
+    );
+    await chat.start();
+    const [r1, r2] = await Promise.all([
+      chat.agentReply("th-1", "Hello 1", "k1"),
+      chat.agentReply("th-2", "Hello 2", "k2"),
+    ]);
+    assert.equal(r1.kind, "stored");
+    assert.equal(r2.kind, "stored");
+    assert.equal(posts.filter((p) => p.text === "Not there.").length, 2);
+    await chat.stop();
+  } finally {
+    await pool.end();
+    await admin.query(`DROP SCHEMA ${schema} CASCADE`);
+    await admin.end();
+  }
+});
+
+test("M2 & L1: recordStreams order, stop cleanup & sweepAbsent wait, in-lock othersWatching, and dead-process row cleanup", { skip: !dbUrl, timeout: 10_000 }, async () => {
+  const schema = `m2_${randomUUID().replace(/-/g, "")}`;
+  const admin = new pg.Pool({ connectionString: dbUrl });
+  await admin.query(`CREATE SCHEMA ${schema}`);
+  const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
+  try {
+    for (const name of ["0001_core.sql", "0002_forward_rejected.sql", "0003_deliveries.sql", "0004_web_streams.sql"]) {
+      await pool.query(readFileSync(new URL(`../../chat-core/migrations/${name}`, import.meta.url), "utf8"));
+    }
+    const insertDelay = Promise.withResolvers<void>();
+    let delayNextInsert = false;
+    let failNextInsert = false;
+    const wrappedPool = {
+      query: async (text: string, values?: unknown[]) => {
+        if (text.includes("INSERT INTO chat_web_streams")) {
+          if (failNextInsert) {
+            failNextInsert = false;
+            throw new Error("transient insert failure");
+          }
+          if (delayNextInsert) {
+            delayNextInsert = false;
+            await insertDelay.promise;
+          }
+        }
+        return pool.query(text, values);
+      },
+      connect: () => pool.connect(),
+    };
+    const posts: { thread: string; text: string }[] = [];
+    let postGate: Promise<void> | undefined;
+    let onPostEnter: (() => void) | undefined;
+    const agent: AgentChannel = {
+      maxTitleLength: 80,
+      openThread: async () => "t1",
+      renameThread: async () => {},
+      post: async (thread, text) => {
+        if (postGate) {
+          const gate = postGate;
+          postGate = undefined;
+          onPostEnter?.();
+          onPostEnter = undefined;
+          await gate;
+        }
+        posts.push({ thread, text });
+      },
+      postLocation: async () => {},
+    };
+    const llm: LlmClient = {
+      model: "fake",
+      stream: async () => (async function* () { yield { type: "text" as const, text: "hi" }; })(),
+      json: async () => ({ content: "{}", promptTokens: 0, completionTokens: 0 }),
+    };
+    const chat = createChat({
+      db: wrappedPool as any, llm, turn: turnPlugin(), handoff: handoffPlugin, agent: () => agent,
+      customers: [webChannel()], logger: { error: () => {}, warn: () => {} },
+    });
+    const presence = (chatContext(chat).customers.get("web") as any)[WEB_INTERNALS].presence;
+
+    // 1. Out-of-order open/close must not leave a ghost row in chat_web_streams
+    const sGhost = randomUUID();
+    await pool.query("INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since) VALUES ($1, 'web', 'en', 'human', 'th-ghost', now() - interval '5 minutes')", [sGhost]);
+    delayNextInsert = true;
+    presence.streamOpened(sGhost);
+    presence.streamClosed(sGhost);
+    insertDelay.resolve();
+    await new Promise((r) => setTimeout(r, 80));
+    const { rows: ghostRows } = await pool.query("SELECT * FROM chat_web_streams WHERE session_id = $1", [sGhost]);
+    assert.equal(ghostRows.length, 0, "rapid open+close must not leave a ghost row in chat_web_streams");
+
+    // 2. Failed initial INSERT is recovered by heartbeat refresh
+    const sRecover = randomUUID();
+    await pool.query("INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since) VALUES ($1, 'web', 'en', 'human', 'th-rec', now() - interval '5 minutes')", [sRecover]);
+    failNextInsert = true;
+    presence.streamOpened(sRecover);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal((await pool.query("SELECT * FROM chat_web_streams WHERE session_id = $1", [sRecover])).rows.length, 0);
+    assert.equal(typeof presence.refreshStreams, "function", "presence exposes refreshStreams for heartbeat upsert");
+    await presence.refreshStreams();
+    assert.equal((await pool.query("SELECT * FROM chat_web_streams WHERE session_id = $1", [sRecover])).rows.length, 1, "heartbeat must upsert missing row");
+
+    // 3. othersWatching must be checked INSIDE the presence lock
+    const sLock = randomUUID();
+    await pool.query("INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since) VALUES ($1, 'web', 'en', 'human', 'th-lock', now() - interval '5 minutes')", [sLock]);
+    const peerClient = await pool.connect();
+    await peerClient.query("SELECT pg_advisory_lock(hashtextextended($1, 0))", [`n2n-chat:presence:${sLock}`]);
+    posts.length = 0;
+    const sweepPromise = presence.sweepAbsent();
+    await new Promise((r) => setTimeout(r, 80));
+    // While this process waits for the presence lock, another process opens a window for sLock
+    await pool.query("INSERT INTO chat_web_streams (session_id, process_id, streams, seen_at) VALUES ($1, $2, 1, now())", [sLock, randomUUID()]);
+    await peerClient.query("SELECT pg_advisory_unlock(hashtextextended($1, 0))", [`n2n-chat:presence:${sLock}`]);
+    peerClient.release();
+    await sweepPromise;
+    assert.equal(posts.filter((p) => p.thread === "th-lock").length, 0, "must recheck othersWatching inside presence lock and skip left notice");
+
+    // 4. L1: sweepAbsent cleans up expired chat_web_streams rows from dead processes
+    const deadProc = randomUUID();
+    await pool.query("INSERT INTO chat_web_streams (session_id, process_id, streams, seen_at) VALUES ($1, $2, 1, now() - interval '2 minutes')", [sGhost, deadProc]);
+    await presence.sweepAbsent();
+    const { rows: deadRows } = await pool.query("SELECT * FROM chat_web_streams WHERE process_id = $1", [deadProc]);
+    assert.equal(deadRows.length, 0, "sweepAbsent must delete expired rows from dead processes");
+
+    // 5. stop() deletes this process's rows unconditionally AND waits for an in-flight sweepAbsent()
+    presence.streamClosed(sRecover);
+    await pool.query("INSERT INTO chat_web_streams (session_id, process_id, streams, seen_at) VALUES ($1, $2, 1, now()) ON CONFLICT DO NOTHING", [sRecover, presence.processId]);
+    const sWait = randomUUID();
+    await pool.query("INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since) VALUES ($1, 'web', 'en', 'human', 'th-wait', now() - interval '5 minutes')", [sWait]);
+    const gate = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    postGate = gate.promise;
+    onPostEnter = () => entered.resolve();
+    let sweepFinished = false;
+    const inFlightSweep = presence.sweepAbsent().then(() => { sweepFinished = true; });
+    await entered.promise;
+    let stopFinished = false;
+    const stopPromise = chat.stop().then(() => { stopFinished = true; });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(stopFinished, false, "stop() must wait for an in-flight sweepAbsent() to finish");
+    gate.resolve();
+    await Promise.all([inFlightSweep, stopPromise]);
+    assert.equal(sweepFinished, true);
+    assert.equal(stopFinished, true);
+    const { rows: ownRows } = await pool.query("SELECT * FROM chat_web_streams WHERE process_id = $1", [presence.processId]);
+    assert.equal(ownRows.length, 0, "stop() must delete this process's chat_web_streams rows unconditionally");
+  } finally {
+    await pool.end();
+    await admin.query(`DROP SCHEMA ${schema} CASCADE`);
+    await admin.end();
+  }
+});
+
+test("review-fix 4: refreshStreams does not resurrect a session closed while heartbeat is in flight", { skip: !dbUrl, timeout: 5_000 }, async () => {
+  const schema = `rf4_${randomUUID().replace(/-/g, "")}`;
+  const admin = new pg.Pool({ connectionString: dbUrl });
+  await admin.query(`CREATE SCHEMA ${schema}`);
+  const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
+  try {
+    for (const name of ["0001_core.sql", "0002_forward_rejected.sql", "0003_deliveries.sql", "0004_web_streams.sql"]) {
+      await pool.query(readFileSync(new URL(`../../chat-core/migrations/${name}`, import.meta.url), "utf8"));
+    }
+    const pauseRefresh = Promise.withResolvers<void>();
+    const refreshEntered = Promise.withResolvers<void>();
+    let interceptNextRefresh = false;
+    const wrappedPool = {
+      query: async (text: string, values?: unknown[]) => {
+        if (interceptNextRefresh && text.includes("INSERT INTO chat_web_streams")) {
+          interceptNextRefresh = false;
+          refreshEntered.resolve();
+          await pauseRefresh.promise;
+        }
+        return pool.query(text, values);
+      },
+      connect: () => pool.connect(),
+    };
+    const agent: AgentChannel = {
+      maxTitleLength: 80, openThread: async () => "t1", renameThread: async () => {},
+      post: async () => {}, postLocation: async () => {},
+    };
+    const llm: LlmClient = {
+      model: "fake",
+      stream: async () => (async function* () {})(),
+      json: async () => ({ content: "{}", promptTokens: 0, completionTokens: 0 }),
+    };
+    const chat = createChat({
+      db: wrappedPool as any, llm, turn: turnPlugin(), handoff: handoffPlugin, agent: () => agent,
+      customers: [webChannel()], logger: { error: () => {}, warn: () => {} },
+    });
+    const presence = (chatContext(chat).customers.get("web") as any)[WEB_INTERNALS].presence;
+    const s = randomUUID();
+    await pool.query("INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since) VALUES ($1, 'web', 'en', 'human', 'th-rf4', now())", [s]);
+    presence.streamOpened(s);
+    await new Promise((r) => setTimeout(r, 40));
+
+    interceptNextRefresh = true;
+    const refreshPromise = presence.refreshStreams();
+    await refreshEntered.promise;
+    // Customer closes stream while heartbeat refresh is in flight
+    presence.streamClosed(s);
+    await new Promise((r) => setTimeout(r, 40));
+    pauseRefresh.resolve();
+    await refreshPromise;
+    await new Promise((r) => setTimeout(r, 40));
+    const { rows } = await pool.query("SELECT * FROM chat_web_streams WHERE session_id = $1", [s]);
+    assert.equal(rows.length, 0, "in-flight refreshStreams must not resurrect a closed session row");
+    await chat.stop();
+  } finally {
+    await pool.end();
+    await admin.query(`DROP SCHEMA ${schema} CASCADE`);
+    await admin.end();
+  }
+});
