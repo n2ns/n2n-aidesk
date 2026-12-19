@@ -2,6 +2,7 @@ import type { ChatContext } from "./context.js";
 import { CORE_MIGRATIONS, openDatabase, type ChatDatabase } from "./db.js";
 import { createLiveEvents } from "./events.js";
 import { limitModelRequests } from "./model-limit.js";
+import { createSiteEvents, type SiteEvents, type SiteEventsOptions } from "./site-events.js";
 import { withTimeLimit } from "./time-limit.js";
 import { createOutbox } from "./outbox.js";
 import { createHandoffs } from "./handoff.js";
@@ -47,6 +48,8 @@ export type ChatOptions = {
   sessionLockTimeoutMs?: number;
   // defaults to console
   logger?: ChatLogger;
+  // sends the site session_started, handoff_started and handoff_closed events, signed with secret (see site-events.ts)
+  siteEvents?: SiteEventsOptions;
   // called after each reported change is committed; a throwing handler is logged and never affects the conversation
   onEvent?: (event: ChatEvent) => void | Promise<void>;
 };
@@ -80,7 +83,9 @@ export function createChat(options: ChatOptions): Chat {
   }
   const logger = options.logger ?? console;
   const onEvent = options.onEvent;
+  let siteEvents: SiteEvents | undefined;
   const emit: ChatEventSink = (event) => {
+    siteEvents?.record(event);
     if (!onEvent) return;
     void Promise.resolve()
       .then(() => onEvent(event))
@@ -100,6 +105,7 @@ export function createChat(options: ChatOptions): Chat {
     db.close();
     throw err;
   }
+  if (options.siteEvents) siteEvents = createSiteEvents(db, options.siteEvents, logger);
   const queue = createSessionQueue((sessionId, fn) => withTimeLimit(`The work on session ${sessionId}`, lockTimeout, fn));
   const ctx = {
     db: db as ChatDatabase,
@@ -152,6 +158,7 @@ export function createChat(options: ChatOptions): Chat {
       started = true;
       await ctx.idle.start();
       ctx.outbox.start();
+      siteEvents?.start();
       for (const customer of ctx.customers.values()) await customer.start?.();
       void runPurge();
       purgeTimer = setInterval(() => void runPurge(), DAY_MS);
@@ -169,6 +176,7 @@ export function createChat(options: ChatOptions): Chat {
       await ctx.outbox.stop();
       for (const customer of ctx.customers.values()) await customer.stop?.();
       await ctx.idle.stop();
+      await siteEvents?.stop();
       await purging;
       db.close();
     },

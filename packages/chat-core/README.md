@@ -16,7 +16,7 @@ The package ships compiled ESM (`.js` and `.d.ts` in `dist/`) and its SQL migrat
 
 Everything is stored in one SQLite file (Node's `node:sqlite`, WAL mode), given as `createChat({ databasePath })`; no database server is needed. Every storage function is one short transaction, and no transaction stays open while the model or a channel is awaited. Timestamps are stored as milliseconds since the Unix epoch and JSON values as text.
 
-`createChat` creates and upgrades the schema. SQL files live in [`migrations/`](./migrations): [`migrations/0001_core.sql`](./migrations/0001_core.sql) (`chat_sessions` and `chat_messages`), [`migrations/0002_forward_rejected.sql`](./migrations/0002_forward_rejected.sql) (`chat_messages.forward_rejected_at`, used by human-mode delivery retries), and [`migrations/0003_deliveries.sql`](./migrations/0003_deliveries.sql) (`chat_deliveries`, the delivery outbox). The files of the core and of the channel packages passed as `createChat({ migrations })` (for example `TELEGRAM_MIGRATIONS` from `@n2ns/chat-telegram/migrations`, `0004` and `0005`) share one numbering; `PRAGMA user_version` records the last file applied, and each newer file is applied in its own transaction. Pass every channel package's migrations the program can use, whether or not its channel is configured, so the numbering stays complete. Files are never edited after a release; changes come as new files numbered after the last one.
+`createChat` creates and upgrades the schema. SQL files live in [`migrations/`](./migrations): [`migrations/0001_core.sql`](./migrations/0001_core.sql) (`chat_sessions` and `chat_messages`), [`migrations/0002_forward_rejected.sql`](./migrations/0002_forward_rejected.sql) (`chat_messages.forward_rejected_at`, used by human-mode delivery retries), [`migrations/0003_deliveries.sql`](./migrations/0003_deliveries.sql) (`chat_deliveries`, the delivery outbox) and [`migrations/0006_site_events.sql`](./migrations/0006_site_events.sql) (`chat_site_events`, the events sent to the site). The files of the core and of the channel packages passed as `createChat({ migrations })` (for example `TELEGRAM_MIGRATIONS` from `@n2ns/chat-telegram/migrations`, `0004` and `0005`) share one numbering; `PRAGMA user_version` records the last file applied, and each newer file is applied in its own transaction. Pass every channel package's migrations the program can use, whether or not its channel is configured, so the numbering stays complete. Files are never edited after a release; changes come as new files numbered after the last one.
 
 ## Integration
 
@@ -35,6 +35,7 @@ Everything is stored in one SQLite file (Node's `node:sqlite`, WAL mode), given 
    - `maxConcurrentModelRequests` (optional, default 4): the most model requests (streams and JSON requests, those of plugin hooks through `turn.llm` included) running at once; the others wait their turn, first come first served. A stream holds its place until it ends or is closed.
    - `sessionLockTimeoutMs` (optional, default 120000): how long one session's serialized work may take (see Runtime Behavior and Limits).
    - `logger` (optional, default `console`): `{ error, warn }`.
+   - `siteEvents` (optional): `{ url, secret }` to send the site events (see Site Events).
    - `onEvent` (optional): receives events after the change they report is committed (see Events).
 2. **Register the routes**: with Fastify, `await app.register(chat.fastify)` registers every channel's routes (for the web channel see its README) and starts the chat on Fastify `onReady` and stops it on `onClose`. Without Fastify, call `await chat.start()` and `await chat.stop()` yourself.
 3. **Background jobs** (run by `chat.start()`):
@@ -53,6 +54,14 @@ Everything is stored in one SQLite file (Node's `node:sqlite`, WAL mode), given 
 - `agent_reply_delivered` (`sessionId`, `channel`, `messageId`), `delivery_failed` (`sessionId`, `channel`, `messageId`, `error`)
 - `rate_limited` (`sessionId`, `channel`, `window`), `llm_error` (`sessionId`, `status` when the provider answered with an HTTP error)
 - `inbound_failed` (`channel`, `updateId`, `error`): a channel gave up on an inbound update it stored but could not handle (for example the Telegram webhook after 24 hours of retries)
+
+## Site Events
+
+With `createChat({ siteEvents: { url, secret } })`, the site gets a JSON `POST` for `session_started` (with `locale`), `handoff_started` (with `thread` and `source`) and `handoff_closed` (with `reason`: `staff` for `/close` and the like, `idle` with `idleMinutes` for an idle handback). Every body has `id` (unique, for deduplication), `type`, `sessionId`, `channel` and `at` (ISO time).
+
+- Each event is stored in `chat_site_events` first and sent by a background task, one after another in the order they happened; a restart continues with the events not yet sent.
+- The `X-N2n-Signature` header is `t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<body>" with the secret>` (`signSiteEvent` from `@n2ns/chat-core` computes it); the site should recompute it and reject a `t` older than 5 minutes.
+- Any answer other than 2xx, or no answer within 15 seconds, is retried from 2 seconds doubling to 5 minutes; an event still failing after 24 hours is given up (`status = 'failed'`, logged). The events are purged with the conversations after `retentionDays`.
 
 ## Delivery Outbox
 
@@ -135,7 +144,7 @@ Optional pure functions and plugin factories so a host site can start with just 
 - `@n2ns/chat-core`: `createChat`, `createOpenAiClient`, `isNotDelivered`, `DeliveryError`, `DELIVERY_UNKNOWN`, `HANDOFF_UNAVAILABLE` and the public types
 - `@n2ns/chat-core/contact`, `events`, `helpers`, `llm`, `queue`, `rate-limit`, `store`, `types`
 - `@n2ns/chat-core/internal`: the internals of a `Chat` (`chatContext`, `withTimeLimit`), the contract between the core and the n2n-chat channel packages only. It is not a public API: it may change in any release without notice or compatibility guarantees, so hosts and third-party code must not use it.
-- `@n2ns/chat-core/migrations/0001_core.sql`, `0002_forward_rejected.sql`, `0003_deliveries.sql`
+- `@n2ns/chat-core/migrations/0001_core.sql`, `0002_forward_rejected.sql`, `0003_deliveries.sql`, `0006_site_events.sql`
 
 ## Testing
 

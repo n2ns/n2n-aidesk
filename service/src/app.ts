@@ -87,6 +87,7 @@ export async function createService(config: ServiceConfig, overrides: ServiceOve
     ...(agent ? { agent, handoff: createDefaultHandoffPlugin({ locale: telegram!.staffLanguage }) } : {}),
     customers,
     maxConcurrentModelRequests: config.maxConcurrentModelRequests,
+    ...(config.site?.eventsUrl ? { siteEvents: { url: config.site.eventsUrl, secret: config.site.secret } } : {}),
     logger,
   });
 

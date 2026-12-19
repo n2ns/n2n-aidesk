@@ -68,7 +68,8 @@
       "types": "./dist/internal.d.ts",
       "import": "./dist/internal.js"
     },
-    "./migrations/0003_deliveries.sql": "./migrations/0003_deliveries.sql"
+    "./migrations/0003_deliveries.sql": "./migrations/0003_deliveries.sql",
+    "./migrations/0006_site_events.sql": "./migrations/0006_site_events.sql"
   },
   "scripts": {
     "build": "tsc",

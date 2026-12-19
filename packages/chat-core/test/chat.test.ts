@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createHmac } from "node:crypto";
+import { createServer } from "node:http";
 import { test } from "node:test";
 import { CORE_MIGRATIONS, openDatabase, type OpenedDatabase } from "../dist/db.js";
 import { createChat } from "../dist/index.js";
@@ -387,6 +389,58 @@ test("a shared location is stored with the customer's message and reaches the mo
     assert.equal(db.get<{ content: string }>("SELECT content FROM chat_messages WHERE session_id = ? AND role = 'user'", sessionId)!.content, "I am here [11.5564,104.9282]");
     assert.deepEqual(JSON.parse(db.get<{ shared_location: string }>("SELECT shared_location FROM chat_sessions WHERE id = ?", sessionId)!.shared_location), place);
     await chat.stop();
+  });
+});
+
+test("site events are stored, signed and sent in order, and a failed one is retried", { timeout: 20_000 }, async () => {
+  await withSchema(async (db) => {
+    const received: { body: string; signature: string }[] = [];
+    let failNext = true;
+    const server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => { body += chunk; });
+      req.on("end", () => {
+        if (failNext) {
+          failNext = false;
+          res.writeHead(500).end();
+          return;
+        }
+        received.push({ body, signature: String(req.headers["x-n2n-signature"]) });
+        res.writeHead(204).end();
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as { port: number };
+    const posts: { thread: string; text: string }[] = [];
+    const app: CustomerChannel = { id: "app", capabilities: { presence: false, asksContactBeforeHandoff: false }, deliver: async () => {} };
+    const chat = createChat({
+      databasePath: db.path, llm, turn: turnPlugin(), handoff: handoffPlugin, agent: () => memoryAgent(posts), customers: [() => app],
+      siteEvents: { url: `http://127.0.0.1:${port}/events`, secret: "site-secret" },
+    });
+    try {
+      await chat.start();
+      const sessionId = randomUUID();
+      await chat.customerMessage({ channel: "app", sessionId, locale: "en", content: "Hi", rateKey: "e", signal: new AbortController().signal });
+      await chat.requestHandoff({ channel: "app", sessionId, locale: "en", rateKey: "e" });
+      await chat.closeHuman(posts[0].thread);
+      await waitFor(() => received.length === 3, 15_000);
+      const bodies = received.map((r) => JSON.parse(r.body));
+      assert.deepEqual(bodies.map((b) => b.type), ["session_started", "handoff_started", "handoff_closed"], "in order, the first after its retry");
+      assert.ok(bodies.every((b) => b.sessionId === sessionId && b.channel === "app" && typeof b.id === "string" && typeof b.at === "string"));
+      assert.equal(bodies[0].locale, "en");
+      assert.equal(bodies[1].thread, posts[0].thread);
+      assert.equal(bodies[2].reason, "staff");
+      for (const { body, signature } of received) {
+        const match = /^t=(\d+),v1=([0-9a-f]{64})$/.exec(signature);
+        assert.ok(match, signature);
+        assert.ok(Math.abs(Date.now() / 1000 - Number(match[1])) < 60, "the timestamp is current");
+        assert.equal(match[2], createHmac("sha256", "site-secret").update(`${match[1]}.${body}`).digest("hex"));
+      }
+      assert.deepEqual(db.all<{ status: string }>("SELECT status FROM chat_site_events ORDER BY id").map((r) => r.status), ["sent", "sent", "sent"]);
+    } finally {
+      await chat.stop();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });
 

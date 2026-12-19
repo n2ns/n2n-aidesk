@@ -17,3 +17,7 @@ With `adminToken` in the configuration, the site's admin pages can read conversa
 
 - `GET /admin/sessions?locale=&mode=ai|human&q=&limit=50&offset=0`: `{ total, items }`, newest activity first; each item has `id`, `channel`, `locale`, `mode`, `createdAt`, `lastMessageAt`, `messageCount`. `q` matches any message text literally; `limit` is at most 200.
 - `GET /admin/sessions/:id`: the conversation with all its messages (`role`, `content`, `status`, `model`, token counts, `staffNote`, `createdAt`) and `tokens: { prompt, completion }`; 404 for an unknown id.
+
+## Events
+
+With `site.eventsUrl` in the configuration, the service sends the site `session_started`, `handoff_started` and `handoff_closed` events, signed with `site.secret` (header `X-N2n-Signature`), retried with backoff; see "Site Events" in the `@n2ns/chat-core` README for the bodies and the signature.

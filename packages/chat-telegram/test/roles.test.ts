@@ -134,11 +134,11 @@ test("createChat applies the core and Telegram migration files once, in order", 
   };
   const first = make();
   const db = chatContext(first).db;
-  // 0001-0003 of the core, then 0004-0005 of Telegram (whose tables reference the core's)
-  assert.equal(db.get<{ user_version: number }>("PRAGMA user_version")!.user_version, 5);
+  // 0001-0003 of the core, 0004-0005 of Telegram (whose tables reference the core's), then the core's 0006
+  assert.equal(db.get<{ user_version: number }>("PRAGMA user_version")!.user_version, 6);
   const tables = () => chatContext(first).db.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'chat_%' ORDER BY name").map((r) => r.name);
   assert.deepEqual(tables(), [
-    "chat_deliveries", "chat_messages", "chat_sessions", "chat_telegram_agent_updates", "chat_telegram_closes", "chat_telegram_customer_updates",
+    "chat_deliveries", "chat_messages", "chat_sessions", "chat_site_events", "chat_telegram_agent_updates", "chat_telegram_closes", "chat_telegram_customer_updates",
     "chat_telegram_customers", "chat_telegram_inbound", "chat_telegram_rejections",
   ]);
   const id = randomUUID();
@@ -148,7 +148,7 @@ test("createChat applies the core and Telegram migration files once, in order", 
   const second = make();
   try {
     const again = chatContext(second).db;
-    assert.equal(again.get<{ user_version: number }>("PRAGMA user_version")!.user_version, 5);
+    assert.equal(again.get<{ user_version: number }>("PRAGMA user_version")!.user_version, 6);
     assert.deepEqual({ ...again.get<{ id: string }>("SELECT id FROM chat_sessions")! }, { id });
   } finally {
     await second.stop();

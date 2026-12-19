@@ -14,7 +14,7 @@ The package ships compiled ESM (`.js` and `.d.ts` in `dist/`) and its SQL migrat
 
 ## Database Migrations
 
-The SQLite files of this package continue the numbering of `@n2ns/chat-core` (`0001` to `0003`). Pass `TELEGRAM_MIGRATIONS` from `@n2ns/chat-telegram/migrations` as `createChat({ migrations: [TELEGRAM_MIGRATIONS] })`, whether or not a Telegram role is configured; `createChat` applies the files it has not applied yet:
+The SQLite files of this package share one numbering with those of `@n2ns/chat-core` (`0001` to `0003`, then this package's `0004` and `0005`, then the core's `0006`). Pass `TELEGRAM_MIGRATIONS` from `@n2ns/chat-telegram/migrations` as `createChat({ migrations: [TELEGRAM_MIGRATIONS] })`, whether or not a Telegram role is configured; `createChat` applies the files it has not applied yet:
 
 - [`migrations/0004_telegram.sql`](./migrations/0004_telegram.sql): `chat_telegram_customers`, `chat_telegram_agent_updates` (which update became which staff reply), `chat_telegram_closes`, `chat_telegram_rejections` and `chat_telegram_customer_updates` (`status`, `kind`, `reply`, `sent_parts`, `user_message_id`).
 - [`migrations/0005_telegram_inbound.sql`](./migrations/0005_telegram_inbound.sql): `chat_telegram_inbound` (every webhook update, stored before it is handled).
