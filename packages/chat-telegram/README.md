@@ -24,7 +24,7 @@ The package ships compiled ESM (`.js` and `.d.ts` in `dist/`) and its SQL migrat
 - **Bot and secret**: `createTelegramBot({ token, chatId, timeoutMs })` from `@n2ns/chat-telegram/bot` (`chatId` is the support group, needed for forum topics only); every Bot API call has a per-request timeout (default `DEFAULT_TELEGRAM_TIMEOUT_MS`, 10,000 ms; a positive integer up to `2147483647`). Configure Telegram's `setWebhook` with the same `secret_token` as the webhook's `secret`.
 - **Support group**: a supergroup with Forum Topics enabled, where the bot may create and edit topics.
 - **Bot texts for every site locale**: the customer role has built-in `en` and `zh` texts (`welcome`, `unsupported`, `unavailable`, `humanActive`, `myLocation`); every other locale of `turn.locales` needs the site's own texts, or creating the chat throws.
-- **Multiple processes**: every update is stored and handled once whichever process receives it (the stored update is leased while it is handled). A private customer's updates, staff replies and `/close` of the same session run in the session's serialized work of the core. Reminder cooldowns are kept per process.
+- **Multiple processes**: every update is stored and handled once whichever process receives it (the stored update is leased while it is handled). The updates of one private chat run one at a time across processes (its first message, which creates the session, included), and a known customer's updates, staff replies and `/close` of the same session run in the session's serialized work of the core. Reminder cooldowns are kept per process.
 
 ## Integration
 
@@ -81,7 +81,7 @@ Inbound private customer updates are tracked in `chat_telegram_customer_updates`
     - `kind = 'forward'`: atomically stores and binds the user message if `user_message_id` is still null, resumes forwarding remaining parts from `sent_parts`, then marks `'done'`.
     - `kind IS NULL` (failed before deciding a path): handled as a first-time update.
 - **At-least-once delivery (not exactly-once)**: if the process crashes or a database write fails right after a Telegram send succeeds (before `sent_parts` or `status = 'done'` is persisted), the retry may send a chunk twice.
-- **Concurrent updates of one chat**: updates of the same private chat are handled one after another in a process.
+- **Concurrent updates of one chat**: updates of the same private chat are handled one after another, also across processes (a lock per Telegram chat, taken before the session's).
 
 ### Support Group Staff Replies
 

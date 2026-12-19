@@ -170,3 +170,37 @@ test("item 1: NUL characters outside message.text are stored and the update is h
   assert.equal(groupPhoto.statusCode, 200);
   assert.equal(s.sent.at(-1)?.text, TELEGRAM_NOTICES.en.humanNonText);
 });
+
+test("item 2: the first message and a concurrent retry of it in another process create one session and one AI answer", { skip: !dbUrl, timeout: 20_000 }, async (t) => {
+  let llmCalls = 0;
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const s = await setup(t, {
+    llm: {
+      model: "fake",
+      async stream(request) {
+        llmCalls++;
+        started.resolve();
+        await release.promise;
+        const last = request.messages.at(-1)?.content ?? "";
+        return (async function* () { yield { type: "text" as const, text: `AI(${last})` }; })();
+      },
+      async json() { return { content: "{}", promptTokens: 0, completionTokens: 0 }; },
+    },
+  });
+  const other = await s.start(s.newPool());
+  const update = s.privateMessage(2001, 601, { text: "first" });
+  const first = s.post(update);
+  await started.promise;
+  // the first handling's lease runs out while it waits for the model: another process takes the update
+  await s.pool.query("UPDATE chat_telegram_inbound SET locked_until = now() - interval '1 second', next_attempt_at = now()");
+  const retry = other.post(update);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  release.resolve();
+  assert.equal((await first).statusCode, 200);
+  assert.equal((await retry).statusCode, 200);
+  const { rows } = await s.pool.query("SELECT session_id FROM chat_telegram_customers WHERE telegram_chat_id = 601");
+  assert.equal(rows.length, 1);
+  assert.equal(llmCalls, 1);
+  assert.deepEqual(s.sent.filter((m) => m.chatId === 601).map((m) => m.text), ["AI(first)"]);
+});

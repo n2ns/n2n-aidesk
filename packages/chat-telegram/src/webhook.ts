@@ -269,12 +269,18 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
     for (const sendNotice of notices) await sendNotice().catch((err) => log.error(err));
   }
 
-  // A private update of a known customer runs in the session's serialized work, like staff replies and web messages
-  // of the same session; a first message has no session that anything else could touch yet.
+  // The private updates of one Telegram chat run one at a time across processes (the chat's own lock, taken first, so
+  // a first message that creates the session is serialized too), and a known customer's update also in the session's
+  // serialized work, like staff replies and web messages of the same session.
   async function handlePrivateCustomer(msg: TelegramMessage, updateId: number, log: ChatLogger) {
-    const known = await getSessionByTelegramChat(msg.chat.id);
-    if (!known) return handlePrivateCustomerSerialized(msg, updateId, log);
-    return ctx.queue.runSerially(known.id, (lockSignal) => handlePrivateCustomerSerialized(msg, updateId, log, lockSignal));
+    return ctx.queue.runSerially(`telegram-chat:${msg.chat.id}`, async (chatSignal) => {
+      const known = await getSessionByTelegramChat(msg.chat.id);
+      if (!known) return handlePrivateCustomerSerialized(msg, updateId, log, chatSignal);
+      return ctx.queue.runSerially(known.id, (sessionSignal) => {
+        const signals = [chatSignal, sessionSignal].filter((signal): signal is AbortSignal => signal !== undefined);
+        return handlePrivateCustomerSerialized(msg, updateId, log, signals.length > 0 ? AbortSignal.any(signals) : undefined);
+      });
+    });
   }
 
   async function handlePrivateCustomerSerialized(msg: TelegramMessage, updateId: number, log: ChatLogger, lockSignal?: AbortSignal) {
