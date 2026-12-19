@@ -676,3 +676,64 @@ test("independent review findings 1, 2, 4, 5, 6 in chat-tools", async () => {
     await srv.close();
   }
 });
+
+test("MCP does not reset shared connection on non-transport SDK/parse errors", async () => {
+  const secret = "parse-err-secret";
+  let initializeCount = 0;
+
+  const srv = await startServer(async (req, res) => {
+    if (!verifyBearer(req, secret)) {
+      res.writeHead(401, { "content-type": "text/plain" });
+      res.end("unauthorized");
+      return;
+    }
+    if (req.url === "/mcp" && req.method === "POST") {
+      const body = (await readJsonBody(req)) as { id?: number | string; method?: string; params?: { name?: string } };
+      if (body?.method === "initialize") {
+        initializeCount++;
+      }
+      if (body?.method === "tools/call" && body.params?.name === "malformed_result_tool") {
+        // Return a 200 JSON-RPC response whose result fails SDK schema parsing (ordinary Error, not transport failure).
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: "not-an-array" } }));
+        return;
+      }
+
+      const mcpServer = new Server({ name: "parse-err-mcp", version: "1.0.0" }, { capabilities: { tools: {} } });
+      mcpServer.setRequestHandler(ListToolsRequestSchema, async () => ({
+        tools: [
+          { name: "malformed_result_tool", description: "Bad result", inputSchema: { type: "object", properties: {} } },
+          { name: "ok_tool", description: "Good tool", inputSchema: { type: "object", properties: {} } },
+        ],
+      }));
+      mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
+        if (request.params.name === "ok_tool") {
+          return { content: [{ type: "text", text: "still-connected" }] };
+        }
+        throw new Error(`unexpected ${request.params.name}`);
+      });
+
+      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+      await mcpServer.connect(transport);
+      await transport.handleRequest(req, res, body);
+      return;
+    }
+    res.writeHead(405);
+    res.end();
+  });
+
+  const provider = createMcpToolProvider({ url: `${srv.baseUrl}/mcp`, secret, timeoutMs: 5000 });
+  try {
+    const signal = new AbortController().signal;
+    await provider.list(signal);
+    assert.equal(initializeCount, 1);
+
+    await assert.rejects(() => provider.call("malformed_result_tool", {}, signal));
+    const reply = await provider.call("ok_tool", {}, signal);
+    assert.equal(reply, "still-connected");
+    assert.equal(initializeCount, 1, "non-transport parse error must not reset the shared MCP connection");
+  } finally {
+    await provider.close();
+    await srv.close();
+  }
+});

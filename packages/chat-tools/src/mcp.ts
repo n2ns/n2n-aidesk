@@ -18,6 +18,35 @@ import {
 const MAX_LIST_PAGES = 50;
 const MAX_LIST_TOOLS = 500;
 
+const NETWORK_ERROR_CODES = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ETIMEDOUT",
+  "EPIPE",
+  "ENOTFOUND",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "EAI_AGAIN",
+  "ECONNABORTED",
+  "ERR_SOCKET_CLOSED",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_SOCKET",
+  "UND_ERR_CLOSED",
+  "UND_ERR_DESTROYED",
+]);
+
+function hasNetworkCause(err: unknown, depth = 0): boolean {
+  if (depth > 3 || !err || typeof err !== "object") return false;
+  const rec = err as { code?: unknown; cause?: unknown; message?: unknown };
+  if (typeof rec.code === "string" && NETWORK_ERROR_CODES.has(rec.code)) return true;
+  if (err instanceof TypeError && typeof rec.message === "string" && /fetch failed|network|socket/i.test(rec.message)) {
+    return true;
+  }
+  return rec.cause !== undefined && hasNetworkCause(rec.cause, depth + 1);
+}
+
 export type McpToolProviderOptions = {
   url: string;
   secret: string;
@@ -118,7 +147,7 @@ export function createMcpToolProvider(options: McpToolProviderOptions): McpToolP
       const status = err.code;
       return status === 401 || status === 403 || status === 404 || (status !== undefined && status >= 500);
     }
-    return true;
+    return hasNetworkCause(err);
   }
 
   async function markConnectionStale(target: Connection): Promise<void> {
