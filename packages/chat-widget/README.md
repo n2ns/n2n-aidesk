@@ -1,6 +1,6 @@
 # `@n2ns/chat-widget`
 
-Standalone React chat widget targeting the HTTP and SSE endpoints exposed by `@n2ns/chat-core` (`POST /chat`, `POST /chat/handoff`, `GET /chat/:sessionId/messages`, `GET /chat/:sessionId/events`). Ships with built-in `en` and `zh` string presets and overridable CSS custom properties, without depending on any specific frontend framework or i18n library.
+Standalone React chat widget targeting the HTTP and SSE endpoints exposed by `@n2ns/chat-web` (`POST /chat`, `POST /chat/handoff`, `GET /chat/:sessionId/messages`, `GET /chat/:sessionId/events`). Ships with built-in `en` and `zh` string presets and overridable CSS custom properties, without depending on any specific frontend framework or i18n library.
 
 ## Installation
 
@@ -31,13 +31,13 @@ export function SupportChat() {
 | --- | --- | --- |
 | `apiUrl` | Yes | Base URL of the chat API (the widget calls `/chat`, `/chat/handoff`, `/chat/:id/messages`, `/chat/:id/events`) |
 | `locale` | Yes | Active UI locale code sent with each request; also selects the built-in string preset (`zh` for `zh` / `zh-*`, `en` otherwise) |
-| `strings` | No | Partial or full `ChatStrings` override (`Partial<ChatStrings>`) merged over the built-in preset for `locale`: `open`, `openUnread(count)`, `close`, `title`, `sub`, `subHuman`, `greeting`, `placeholder`, `send`, `typing`, `error`, `note`, `human`, `humanJoined`, `humanEnded`, `agent`, `humanError`, and location strings (`sendLocation`, `myLocation`, `locating`, `locationDenied`, `locationTimeout`, `locationUnavailable`, `locationUnsupported`) |
+| `strings` | No | Partial or full `ChatStrings` override (`Partial<ChatStrings>`) merged over the built-in preset for `locale`: `open`, `openUnread(count)`, `close`, `title`, `sub`, `subHuman`, `greeting`, `placeholder`, `send`, `typing`, `error`, `note`, `human`, `humanJoined`, `humanEnded`, `agent`, `humanError`, `humanUnavailable`, and location strings (`sendLocation`, `myLocation`, `locating`, `locationDenied`, `locationTimeout`, `locationUnavailable`, `locationUnsupported`) |
 | `assistantName` | No | Assistant display name interpolated into the built-in preset strings (`title`, `greeting`, `error`, `note`, `humanEnded`); defaults to `"Online Support"` (`en`) or `"在线客服"` (`zh`) |
 | `storageKey` | No | Browser storage key (also used for cross-tab locking), defaults to `"chat-widget"`. Each widget instance on the same origin must pass its own distinct `storageKey` so separate widgets do not share or overwrite each other's session state |
 | `onEvent` | No | Analytics callback `(event, data?) => void`. See **Analytics Events** below |
-| `contact` | No | Fallback contact info shown on errors: `{ phone?, telHref? }`. When `phone` is set, the built-in `error` and `humanError` presets include it as a clickable link. `telHref` accepts only `tel:`, `https:`, `http:`, and `mailto:` URLs (case-insensitive) and falls back to the sanitized `tel:` link otherwise |
+| `contact` | No | Fallback contact info shown on errors: `{ phone?, telHref? }`. When `phone` is set, the built-in `error`, `humanError`, and `humanUnavailable` presets include it as a clickable link. `telHref` accepts only `tel:`, `https:`, `http:`, and `mailto:` URLs (case-insensitive) and falls back to the sanitized `tel:` link otherwise |
 | `enableLocation` | No | Whether to render the "share location" button (defaults to `false`) |
-| `enableHandoff` | No | Whether to render the "human agent" button in AI mode (defaults to `true`) |
+| `enableHandoff` | No | Whether to render the "human agent" button in AI mode (defaults to `true`). Set to `false` on AI-only sites without a configured `agent` channel. If the button is left enabled and `POST /chat/handoff` responds `409` with `code: "chat_handoff_unavailable"`, the widget shows `strings.humanUnavailable` and hides the button for the current session |
 | `hidden` | No | When `true`, hides the floating launcher, header launcher (`children(null)`), and chat panel while keeping `children` mounted (defaults to `false`) |
 | `actions` | No | Map of extra action buttons triggered by the `X-Chat-Action` response header: `Record<string, ChatActionConfig>` (`label`, `message?`, `className?`, `storageFlag?`) |
 | `icons` | No | Custom icon overrides `{ chat?, pin?, send?, close? }` |
@@ -79,7 +79,7 @@ npm run build -w packages/chat-widget
 npm test -w packages/chat-widget
 ```
 
-`test/render.test.mjs` checks server-side rendering, built-in `en`/`zh` presets, `enableHandoff`, `hidden`, and contact URL sanitization; `test/interaction.test.mjs` mounts the built widget in a `happy-dom` document with a fake `fetch` and `EventSource` and covers sending, retries with `clientMessageId`, SSE mode and agent messages, the human button, `hidden` / `enableHandoff` behavior, and cross-tab updates.
+`test/render.test.ts` checks server-side rendering, built-in `en`/`zh` presets, `enableHandoff`, `hidden`, and contact URL sanitization; `test/interaction.test.ts` mounts the built widget in a `happy-dom` document with a fake `fetch` and `EventSource` and covers sending, retries with `clientMessageId`, SSE mode and agent messages, the human button, `409 chat_handoff_unavailable`, `hidden` / `enableHandoff` behavior, and cross-tab updates.
 
 ## License
 

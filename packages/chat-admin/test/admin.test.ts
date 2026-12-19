@@ -9,7 +9,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { ChatDb } from "@n2ns/chat-core/types";
 import { getSession, listSessions, type AdminMessageRow, type AdminSessionDetail, type AdminSessionSummary } from "../dist/queries.js";
-import { ChatSessionDetail, ChatSessionList, ChatTranscript } from "../dist/react/index.js";
+import { ChatSessionDetail, ChatSessionList, ChatTranscript, formatAdminTime } from "../dist/react/index.js";
 import { chatAdminRoutes } from "../dist/server.js";
 
 const require = createRequire(import.meta.url);
@@ -18,6 +18,9 @@ const testDatabaseUrl = process.env.CHAT_ADMIN_TEST_DATABASE_URL ?? process.env.
 test("getSession returns null without querying DB when id is not a UUID", async () => {
   let called = false;
   const db: ChatDb = {
+    async connect() {
+      throw new Error("unexpected connect");
+    },
     async query() {
       called = true;
       return { rows: [], rowCount: 0 };
@@ -28,7 +31,14 @@ test("getSession returns null without querying DB when id is not a UUID", async 
 });
 
 test("chatAdminRoutes rejects missing, empty, or non-function preHandler", async () => {
-  const db: ChatDb = { async query() { return { rows: [], rowCount: 0 }; } };
+  const db: ChatDb = {
+    async connect() {
+      throw new Error("unexpected connect");
+    },
+    async query() {
+      return { rows: [], rowCount: 0 };
+    },
+  };
 
   for (const invalid of [undefined, [], [null], "not-a-fn"]) {
     assert.throws(
@@ -45,6 +55,9 @@ test("chatAdminRoutes enforces host preHandler, serves GET /sessions and GET /se
   const last = new Date("2026-01-10T08:05:00Z");
 
   const db: ChatDb = {
+    async connect() {
+      throw new Error("unexpected connect");
+    },
     async query(sql) {
       if (sql.includes("count(*)::int AS total")) {
         return { rows: [{ total: 1 } as never], rowCount: 1 };
@@ -294,6 +307,14 @@ test("React admin components render en/zh built-in strings, host slots, and map 
 
   const emptyTranscriptHtml = renderToStaticMarkup(createElement(ChatTranscript, { messages: [], locale: "zh" }));
   assert.ok(emptyTranscriptHtml.includes("该对话暂无消息"));
+});
+
+test("formatAdminTime normalizes underscore locales and falls back to en on invalid tags", () => {
+  const sample = "2026-01-10T08:00:00Z";
+  assert.equal(formatAdminTime(sample, "en_US"), formatAdminTime(sample, "en-US"));
+  assert.equal(formatAdminTime(sample, "zh_CN"), formatAdminTime(sample, "zh-CN"));
+  assert.equal(formatAdminTime(sample, "not a valid locale!!!"), formatAdminTime(sample, "en"));
+  assert.equal(formatAdminTime(sample, ""), formatAdminTime(sample, "en"));
 });
 
 test(

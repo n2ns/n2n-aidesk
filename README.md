@@ -17,7 +17,7 @@ n2n-chat provides online AI customer support for websites.
 | --- | --- | --- | --- |
 | `@n2ns/chat-core` | [`packages/chat-core`](./packages/chat-core) | `createChat()`: session and message storage, OpenAI-compatible LLM client, single-turn AI orchestration, human handoff, per-session serialization across processes, idle handback, rate limits (Redis or in-process), the delivery outbox, events, the migration runner, the customer and agent channel interfaces, optional `helpers`, and `migrations/` (`0001` to `0004`) | Peer: `pg` (`^8.0.0`) |
 | `@n2ns/chat-web` | [`packages/chat-web`](./packages/chat-web) | The web customer channel: `POST /chat`, `POST /chat/handoff`, `GET /chat/:sessionId/messages`, the SSE stream `GET /chat/:sessionId/events` ([protocol](./docs/protocol.md)), and web presence notices (left / back / not there) | `@n2ns/chat-core` (`^0.1.0`); Peer: `fastify` (`^5.0.0`) |
-| `@n2ns/chat-telegram` | [`packages/chat-telegram`](./packages/chat-telegram) | Telegram roles: the support supergroup's forum topics as the staff desk (`/agent`), private chats with the bot as a customer channel (`/customer`), one webhook for both (`/webhook`), operations alerts (`/alert`), the Bot API client (`/bot`), built-in `en`/`zh` texts, and `migrations/` (`0001_telegram.sql`, `0002_inbound_outbox.sql`) | `@n2ns/chat-core` (`^0.1.0`); Peer: `fastify` (`^5.0.0`), `pg` (`^8.0.0`) |
+| `@n2ns/chat-telegram` | [`packages/chat-telegram`](./packages/chat-telegram) | Telegram roles: the support supergroup's forum topics as the staff desk (`/agent`), private chats with the bot as a customer channel (`/customer`), one webhook for both (`/webhook`), operations alerts (`/alert`), the Bot API client (`/bot`), built-in `en`/`zh` texts, and `migrations/` (`0001_telegram.sql`, `0002_inbound_outbox.sql`, `0003_drop_agent_delivery_columns.sql`) | `@n2ns/chat-core` (`^0.1.0`); Peer: `fastify` (`^5.0.0`) |
 | `@n2ns/chat-widget` | [`packages/chat-widget`](./packages/chat-widget) | Framework-agnostic React chat widget (`ChatWidget`) with built-in `en`/`zh` texts and overridable CSS variables (`styles.css`) targeting the `@n2ns/chat-web` routes | Peer: `react` (`^19.0.0`), `react-dom` (`^19.0.0`) |
 | `@n2ns/chat-embed` | [`packages/chat-embed`](./packages/chat-embed) | One `<script>` file that mounts the widget in a Shadow DOM on any page, React bundled in | none at runtime |
 | `@n2ns/chat-admin` | [`packages/chat-admin`](./packages/chat-admin) | Conversation records: SQL reads (`/queries`), read-only Fastify routes guarded by the host (`/server`), React list, detail and transcript components (`/react`) | `@n2ns/chat-core` (`^0.1.0`); Peer: `fastify`, `react` (each only for its subpath) |
@@ -32,11 +32,12 @@ Install the packages from npm. Node.js 24 or later is required on the server.
 ```bash
 # Server: storage and AI turns (PostgreSQL) and the web channel's routes (Fastify)
 npm i @n2ns/chat-core @n2ns/chat-web fastify pg @fastify/cors @fastify/rate-limit
+npm i -D @types/pg # for TypeScript projects
 
 # Optional: Telegram support-group handoff channel and private customer bot
 npm i @n2ns/chat-telegram
 
-# Browser: React chat widget
+# Browser: React chat widget (or use @n2ns/chat-embed for a standalone script / non-React bundler)
 npm i @n2ns/chat-widget react react-dom
 ```
 
@@ -89,13 +90,41 @@ import "@n2ns/chat-widget/styles.css";
 <ChatWidget apiUrl="https://api.example.com" locale="en" assistantName="Example Support" />;
 ```
 
-or add one script tag to any page:
+or add one script tag to any page (or `npm i @n2ns/chat-embed` and `import { mount } from "@n2ns/chat-embed"`):
 
 ```html
-<script src="https://cdn.example.com/chat-embed.js" data-api-url="https://api.example.com" data-locale="en" defer></script>
+<script src="https://cdn.jsdelivr.net/npm/@n2ns/chat-embed@0.1.0/dist/chat-embed.js" data-api-url="https://api.example.com" data-locale="en" defer></script>
 ```
 
 Set the bot's webhook to `https://api.example.com/telegram/webhook` with the same `secret_token`. Staff answer in the forum topic the handoff opens and send `/close` to give the conversation back to the AI. To let Telegram users chat with the bot as customers, add `telegramCustomer({ bot, webhook })` from `@n2ns/chat-telegram/customer` to `customers` (pass the same `webhook` object to both roles).
+
+### Pure AI site (no human handoff)
+
+If your site only needs AI answers without a staff desk:
+
+- On the server, omit `agent` and `handoff` in `createChat(...)`, and pass `handoffTool: false` to `createBasicTurnPlugin(...)` (this removes the `transfer_to_human` tool and disables announced-handoff detection).
+- In the browser, pass `enableHandoff={false}` on `<ChatWidget />` (or `data-enable-handoff="false"` / `enableHandoff: false` with `@n2ns/chat-embed`).
+
+```ts
+const chat = createChat({
+  db,
+  llm: createOpenAiClient({ baseUrl: "https://api.openai.com/v1", apiKey: env.OPENAI_API_KEY!, model: "gpt-4o-mini", maxTokens: 800 }),
+  turn: createBasicTurnPlugin({
+    locales: ["en", "zh"],
+    system: "You answer questions about Example Ltd. …",
+    handoffTool: false,
+  }),
+  customers: [webChannel()],
+});
+```
+
+```tsx
+<ChatWidget apiUrl="https://api.example.com" locale="en" assistantName="Example Support" enableHandoff={false} />
+```
+
+If a client still calls `POST /chat/handoff` when no `agent` is configured, the server replies with `409` (`code: "chat_handoff_unavailable"`), and `ChatWidget` shows `strings.humanUnavailable` and hides the handoff button for that session.
+
+For a complete runnable local demo using a fake `LlmClient` (no API keys required), `@n2ns/chat-web`, and `@n2ns/chat-embed`, see [`examples/`](./examples).
 
 ## Package Relationships
 
@@ -107,7 +136,7 @@ Set the bot's webhook to `https://api.example.com/telegram/webhook` with the sam
 
 ## Integration Overview
 
-1. **Initialize PostgreSQL**: after creating the chat, `await chat.migrate()` applies the SQL files of `@n2ns/chat-core` and of the channel packages it uses (recorded in `n2n_chat_migrations`, safe when several processes start together). A host with its own migration tool applies the same files instead, in the same order: `node_modules/@n2ns/chat-core/migrations/` (`0001_core.sql` … `0004_web_streams.sql`), then for Telegram `node_modules/@n2ns/chat-telegram/migrations/` (`0001_telegram.sql`, `0002_inbound_outbox.sql`).
+1. **Initialize PostgreSQL**: after creating the chat, `await chat.migrate()` applies the SQL files of `@n2ns/chat-core` and of the channel packages it uses (recorded in `n2n_chat_migrations`, safe when several processes start together). A host with its own migration tool applies the same files instead, in the same order: `node_modules/@n2ns/chat-core/migrations/` (`0001_core.sql` … `0004_web_streams.sql`), then for Telegram `node_modules/@n2ns/chat-telegram/migrations/` (`0001_telegram.sql`, `0002_inbound_outbox.sql`, `0003_drop_agent_delivery_columns.sql`). When upgrading an existing Telegram deployment to `0003_drop_agent_delivery_columns.sql`, upgrade the code of all processes first before running `0003`; because `chat.migrate()` applies all pending migrations at once, during a rolling deployment either stop the old processes first or apply migrations with the host's own migration tool.
 2. **Create the chat once per site**:
    - Call `createChat({ db, redis, llm, turn, handoff, agent, customers, retentionDays, sessionLockTimeoutMs, logger, onEvent })` from `@n2ns/chat-core` (see [`packages/chat-core/examples/minimal.ts`](./packages/chat-core/examples/minimal.ts) in this repository for a complete, typechecked example; `examples/` is not included in the npm tarball):
      - `db` (`ChatDb`): a `pg.Pool` (`query` and `connect`).
@@ -143,10 +172,11 @@ Requires Node.js 24 or later. Run everything from the repository root:
 ```bash
 npm ci
 npm run build      # all 7 packages in dependency order
-npm run typecheck  # chat-core (including examples), chat-embed, chat-admin, chat-eval
+npm run typecheck  # all 7 packages (including tests) and examples
 npm test           # unit tests of every package; database tests are skipped
 
-# Full integration tests, each against its own empty PostgreSQL database
+# Full integration tests against 3 empty PostgreSQL databases
+# (chat-core and chat-web share CHAT_CORE_TEST_DATABASE_URL sequentially)
 createdb n2n_chat_core_test
 createdb n2n_chat_telegram_test
 createdb n2n_chat_admin_test
@@ -161,11 +191,11 @@ dropdb n2n_chat_admin_test
 
 A single package runs with `-w`, for example `npm test -w packages/chat-core`. Verify a package's tarball contents with `npm pack --dry-run -w packages/<name>`.
 
-The CI workflow (`.github/workflows/ci.yml`) runs the same build and both integration suites against a PostgreSQL service on every push to `main` and every pull request.
+The CI workflow (`.github/workflows/ci.yml`) runs the same build, typecheck, and all PostgreSQL integration suites against a PostgreSQL service on every push to `main` and every pull request.
 
 ## Releasing
 
-All packages share one version. Pushing a tag `v<version>` runs `.github/workflows/publish.yml`: it checks that the tag matches every package's version (and that the packages built on `@n2ns/chat-core` depend on `^<version>` of it, and `@n2ns/chat-embed` on that of `@n2ns/chat-widget`), builds and tests with the integration suites, then publishes `@n2ns/chat-core`, `@n2ns/chat-web`, `@n2ns/chat-telegram`, `@n2ns/chat-widget`, `@n2ns/chat-embed`, `@n2ns/chat-admin` and `@n2ns/chat-eval` in that order through npm Trusted Publishing. A rerun skips package versions that are already on npm.
+All packages share one version. Pushing a tag `v<version>` runs `.github/workflows/publish.yml`: it checks that the tag matches every package's version (and that the packages built on `@n2ns/chat-core` depend on `^<version>` of it, `@n2ns/chat-embed` on that of `@n2ns/chat-widget`, and `@n2ns/chat-telegram` on that of `@n2ns/chat-web`), builds and tests with the integration suites, then publishes `@n2ns/chat-core`, `@n2ns/chat-web`, `@n2ns/chat-telegram`, `@n2ns/chat-widget`, `@n2ns/chat-embed`, `@n2ns/chat-admin` and `@n2ns/chat-eval` in that order through npm Trusted Publishing. A rerun skips package versions that are already on npm.
 
 ## License
 

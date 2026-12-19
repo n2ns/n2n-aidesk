@@ -1,6 +1,7 @@
 {
   "name": "@n2ns/chat-core",
   "version": "0.1.0",
+  "description": "Site-agnostic AI customer support chat core with human handoff, PostgreSQL storage, rate limits, and channel interfaces.",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",

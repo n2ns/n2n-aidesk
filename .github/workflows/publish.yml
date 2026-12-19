@@ -60,6 +60,11 @@ jobs:
             echo "::error::@n2ns/chat-embed depends on @n2ns/chat-widget $embed_range, not ^${GITHUB_REF_NAME#v}"
             exit 1
           fi
+          telegram_web_range=$(node -p "require('./packages/chat-telegram/package.json').devDependencies['@n2ns/chat-web']")
+          if [ "$telegram_web_range" != "^${GITHUB_REF_NAME#v}" ]; then
+            echo "::error::@n2ns/chat-telegram devDependencies @n2ns/chat-web is $telegram_web_range, not ^${GITHUB_REF_NAME#v}"
+            exit 1
+          fi
 
       - name: Upgrade npm for Trusted Publishing
         run: npm install -g npm@latest
@@ -68,7 +73,8 @@ jobs:
       - run: npm run build
       - run: npm run typecheck
 
-      # Each integration suite needs its own empty database.
+      # Create 3 empty test databases: chat_core_test (shared sequentially by chat-core and chat-web),
+      # chat_telegram_test (chat-telegram), and chat_admin_test (chat-admin).
       - name: Create test databases
         env:
           PGHOST: localhost

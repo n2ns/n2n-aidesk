@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ChatMessage } from "@n2ns/chat-core/types";
@@ -148,6 +149,7 @@ export async function runEvalSuite(options: EvalSuiteOptions): Promise<EvalSuite
     while (cursor < jobs.length) {
       const job = jobs[cursor++];
       const { evalCase, caseId, run } = job;
+      const hasExplicitTurns = Boolean(evalCase.turns && evalCase.turns.length > 0);
       const turns = normalizeTurns(evalCase);
       const history: ChatMessage[] = [];
       const turnResults: EvalTurnResult[] = [];
@@ -173,7 +175,7 @@ export async function runEvalSuite(options: EvalSuiteOptions): Promise<EvalSuite
           runLatencyMs = performance.now() - started;
           const turnChecks = [
             ...(turn.checks ?? []),
-            ...(evalCase.turns && turnIndex === turns.length - 1 ? (evalCase.checks ?? []) : []),
+            ...(hasExplicitTurns && turnIndex === turns.length - 1 ? (evalCase.checks ?? []) : []),
           ];
           const context = { locale: evalCase.locale, topic: evalCase.topic, input: turn.input };
           for (const check of turnChecks) {
@@ -289,12 +291,27 @@ export async function runEvalSuite(options: EvalSuiteOptions): Promise<EvalSuite
 
   if (options.reportDir) {
     mkdirSync(options.reportDir, { recursive: true });
-    const stamp = timestamp.replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
-    const mdPath = join(options.reportDir, `eval-${stamp}.md`);
-    const jsonPath = join(options.reportDir, `eval-${stamp}.json`);
+    const stamp = timestamp.replace(/[-:]/g, "").replace("T", "-").replace(".", "").slice(0, 18);
+    let mdPath = "";
+    let jsonPath = "";
+    const mdContent = formatMarkdownReport(summary);
+    for (let attempt = 0; attempt < 16; attempt++) {
+      const suffix = randomBytes(3).toString("hex");
+      const candidateMd = join(options.reportDir, `eval-${stamp}-${suffix}.md`);
+      const candidateJson = join(options.reportDir, `eval-${stamp}-${suffix}.json`);
+      try {
+        summary.reports = { markdown: candidateMd, json: candidateJson };
+        writeFileSync(candidateMd, mdContent, { flag: "wx" });
+        writeFileSync(candidateJson, formatJsonReport(summary), { flag: "wx" });
+        mdPath = candidateMd;
+        jsonPath = candidateJson;
+        break;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "EEXIST" && attempt < 15) continue;
+        throw err;
+      }
+    }
     summary.reports = { markdown: mdPath, json: jsonPath };
-    writeFileSync(mdPath, formatMarkdownReport(summary));
-    writeFileSync(jsonPath, formatJsonReport(summary));
   }
 
   if (!summary.passed && options.setExitCode !== false) {

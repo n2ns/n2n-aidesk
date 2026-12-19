@@ -30,6 +30,7 @@ export type ChatEmbedStrings = {
   humanEnded: string;
   agent: string;
   humanError: string;
+  humanUnavailable?: string;
   sendLocation?: string;
   myLocation?: string;
   locating?: string;

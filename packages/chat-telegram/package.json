@@ -1,6 +1,7 @@
 {
   "name": "@n2ns/chat-telegram",
   "version": "0.1.0",
+  "description": "Telegram staff-desk (forum topics), customer bot, shared webhook, and alert channels for n2n-chat.",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",

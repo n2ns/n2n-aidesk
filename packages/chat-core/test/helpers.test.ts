@@ -14,7 +14,7 @@ import {
   TRANSFER_TO_HUMAN_TOOL,
   translateReply,
 } from "../dist/helpers/index.js";
-import type { AgentChannel, ChatDb, ChatRedis, LlmClient, StreamEvent, TurnInput } from "../dist/types.js";
+import type { AgentChannel, ChatDb, ChatRedis, ChatStore, LlmClient, StreamEvent, TurnInput } from "../dist/types.js";
 import { runAiTurn, useFixture } from "./runtime-fixture.ts";
 
 test("TRANSFER_TO_HUMAN_TOOL defines a parameterless function tool", () => {
@@ -63,6 +63,37 @@ test("announcesHandoff distinguishes active transfers from offers and questions"
   assert.equal(announcesHandoff("您要我为您转接人工吗", "zh"), false);
 });
 
+test("announcesHandoff ignores non-human connections such as routers and networks", () => {
+  assert.equal(announcesHandoff("路由器指示灯显示正在连接中。请重启路由器。", "zh"), false);
+  assert.equal(announcesHandoff("电视盒子正在连接网络，请稍等一分钟。", "zh"), false);
+  assert.equal(
+    announcesHandoff("Our technician will be connecting you to the fiber network on Monday.", "en"),
+    false,
+  );
+});
+
+test("announcesHandoff keeps true transfers when unrelated negation or follow-up question appears", () => {
+  assert.equal(announcesHandoff("No problem, I'm connecting you to a colleague now.", "en"), true);
+  assert.equal(announcesHandoff("正在为您转接人工客服，请不要关闭窗口。", "zh"), true);
+  assert.equal(announcesHandoff("I'm connecting you to a colleague now. Anything else?", "en"), true);
+
+  // Negation modifying the transfer itself must still be false.
+  assert.equal(announcesHandoff("I am not transferring you to a specialist.", "en"), false);
+  assert.equal(announcesHandoff("我不会为您转接人工客服。", "zh"), false);
+
+  // Review round 1 edge cases: zh/en negation symmetry, plural targets, and follow-up confirmation questions.
+  assert.equal(announcesHandoff("我并没有正在为您转到人工客服。", "zh"), false);
+  assert.equal(announcesHandoff("目前没有正在帮您转专员。", "zh"), false);
+  assert.equal(announcesHandoff("I'm not currently connecting you to a specialist.", "en"), false);
+  assert.equal(announcesHandoff("I'm not yet transferring you to a colleague.", "en"), false);
+  assert.equal(announcesHandoff("I'm connecting you to one of our specialists.", "en"), true);
+  assert.equal(announcesHandoff("Connecting you with one of our colleagues now.", "en"), true);
+  assert.equal(announcesHandoff("I'm transferring you to our customer service representatives.", "en"), true);
+  assert.equal(announcesHandoff("Let me transfer you to a specialist. Would you like that?", "en"), false);
+  assert.equal(announcesHandoff("我先为您转接人工客服。请问可以吗？", "zh"), false);
+  assert.equal(announcesHandoff("我先为您转接人工客服。可以吗。", "zh"), false);
+});
+
 test("stripHandoffAnnouncement removes transfer sentences while preserving lead text", () => {
   assert.equal(
     stripHandoffAnnouncement("Your refund needs manual review. Connecting you to a human agent now.", "en"),
@@ -77,6 +108,27 @@ test("stripHandoffAnnouncement removes transfer sentences while preserving lead 
     "Custom lead.",
   );
   assert.equal(stripHandoffAnnouncement("Connecting you to a human agent now.", "en"), "");
+});
+
+test("stripHandoffAnnouncement handles both en and zh without locale and matches extras by whole sentence", () => {
+  assert.equal(
+    stripHandoffAnnouncement("退款需要人工核实。正在为您转接人工客服。"),
+    "退款需要人工核实。",
+  );
+  assert.equal(
+    stripHandoffAnnouncement("Refund requires review. Connecting you to a human agent now."),
+    "Refund requires review.",
+  );
+  // Short sentence that is a substring of an extra announcement must not be stripped.
+  assert.equal(
+    stripHandoffAnnouncement("OK.\nSpecial transfer notice.", "en", ["OK, special transfer notice."]),
+    "OK.\nSpecial transfer notice.",
+  );
+  // Whole-sentence match ignoring whitespace/punctuation strips the extra announcement.
+  assert.equal(
+    stripHandoffAnnouncement("Short lead.\nSpecial transfer notice", "en", ["Special transfer notice."]),
+    "Short lead.",
+  );
 });
 
 test("createScriptLanguageDetector detects configured scripts and falls back safely", () => {
@@ -97,6 +149,18 @@ test("createScriptLanguageDetector detects configured scripts and falls back saf
   const cyrillic = createScriptLanguageDetector(["ru", "uk"]);
   assert.equal(cyrillic("Привіт", "uk"), "uk");
   assert.equal(cyrillic("Привет", "ru"), "ru");
+});
+
+test("createScriptLanguageDetector preserves ja or zh on Han-only text when both are configured", () => {
+  const detect = createScriptLanguageDetector(["en", "zh", "ja"]);
+  assert.equal(detect("営業時間", "ja"), "ja");
+  assert.equal(detect("营业时间", "zh"), "zh");
+  assert.equal(detect("营业时间", "en"), "zh");
+  assert.equal(detect("こんにちは、営業時間", "zh"), "ja");
+
+  const regional = createScriptLanguageDetector(["en", "zh-CN", "ja-JP"]);
+  assert.equal(regional("電話番号", "ja-JP"), "ja-JP");
+  assert.equal(regional("电话号码", "zh-CN"), "zh-CN");
 });
 
 test("inLanguage verifies prose script while ignoring URLs, quotes, and embedded names", () => {
@@ -280,7 +344,7 @@ test("createDefaultHandoffPlugin provides en and zh presets with granular overri
   assert.match(en.staff.presence.left, /left the page/i);
   assert.equal(en.staff.historyLine("user", "Hi"), "Customer: Hi");
   assert.equal(en.staff.deliveryFailed, "The message was saved, but it could not be delivered to the customer.");
-  assert.equal(await en.handoffLabel([], undefined, "Billing", { sessionId: "s1", store: {} as any }), "Billing");
+  assert.equal(await en.handoffLabel([], undefined, "Billing", { sessionId: "s1", store: {} as ChatStore }), "Billing");
 
   const zh = createDefaultHandoffPlugin({
     locale: "zh",
@@ -312,7 +376,10 @@ test("createBasicTurnPlugin runs a full turn with only a system prompt and suppo
   // Run an end-to-end turn through runAiTurn with minimal in-memory DB & fake LLM.
   let nextMsgId = 10;
   const savedMessages: { id: number; role: string; content: string; status: string | null }[] = [];
-  const db: Pick<ChatDb, "query"> = {
+  const db: ChatDb = {
+    async connect() {
+      throw new Error("unexpected connect in unit test");
+    },
     async query(sql, values = []) {
       if (sql.includes("FROM chat_messages WHERE session_id = $1 ORDER BY id DESC LIMIT 1")) {
         return { rows: [], rowCount: 0 };

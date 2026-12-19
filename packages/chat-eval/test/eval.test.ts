@@ -194,7 +194,8 @@ test("runEvalSuite executes single-turn & multi-turn scenarios, filters with onl
     assert.equal(summary.tokens.total, summary.tokens.prompt + summary.tokens.completion);
     assert.deepEqual(seenHistories.filter((n) => n === 2).length, 2);
 
-    assert.ok(summary.reports?.markdown && summary.reports?.json);
+    assert.ok(summary.reports);
+    assert.ok(summary.reports.markdown && summary.reports.json);
     const md = readFileSync(summary.reports.markdown, "utf8");
     const jsonRaw = readFileSync(summary.reports.json, "utf8");
     assert.equal(md, formatMarkdownReport(summary));
@@ -291,4 +292,46 @@ test("runEvalSuite fails on unsupported claims by default, allows failOnUnsuppor
     runCase: async () => ({ text: "   " }),
   });
   assert.equal(emptyDeclined.passed, false, "empty reply on expectsDeclined case must fail");
+});
+
+test("runEvalSuite runs case checks once when turns is empty with input and avoids overwriting reports within the same second", async () => {
+  let checkCalls = 0;
+  const dir = mkdtempSync(join(tmpdir(), "n2n-chat-eval-collision-"));
+  try {
+    const first = await runEvalSuite({
+      setExitCode: false,
+      reportDir: dir,
+      cases: [
+        {
+          id: "empty-turns-fallback",
+          topic: "faq",
+          input: "What are your hours?",
+          turns: [],
+          checks: [
+            () => {
+              checkCalls++;
+              return null;
+            },
+          ],
+        },
+      ],
+      runCase: async () => ({ text: "9am-5pm" }),
+    });
+    assert.equal(checkCalls, 1, "case checks must run exactly once when turns is [] and input is provided");
+
+    const second = await runEvalSuite({
+      setExitCode: false,
+      reportDir: dir,
+      cases: [{ id: "second-run", topic: "faq", input: "Hi" }],
+      runCase: async () => ({ text: "Hello" }),
+    });
+    assert.ok(first.reports);
+    assert.ok(second.reports);
+    assert.notEqual(first.reports.markdown, second.reports.markdown, "back-to-back runs must not overwrite markdown report");
+    assert.notEqual(first.reports.json, second.reports.json, "back-to-back runs must not overwrite json report");
+    assert.equal(JSON.parse(readFileSync(first.reports.json, "utf8")).results[0].caseId, "empty-turns-fallback");
+    assert.equal(JSON.parse(readFileSync(second.reports.json, "utf8")).results[0].caseId, "second-run");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

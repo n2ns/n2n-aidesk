@@ -1,6 +1,7 @@
 {
   "name": "@n2ns/chat-eval",
   "version": "0.1.0",
+  "description": "Offline evaluation suite runner, checks, LLM judge, and Markdown/JSON reporting for n2n-chat assistants.",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -31,7 +32,7 @@
   },
   "scripts": {
     "build": "tsc",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
     "test": "node --test --test-force-exit \"test/*.test.ts\""
   },
   "dependencies": {

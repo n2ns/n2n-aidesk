@@ -1,6 +1,7 @@
 {
   "name": "@n2ns/chat-widget",
   "version": "0.1.0",
+  "description": "Framework-agnostic React chat widget for n2n-chat with built-in en/zh presets and CSS custom properties.",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -13,9 +14,6 @@
   },
   "publishConfig": {
     "access": "public"
-  },
-  "engines": {
-    "node": ">=24"
   },
   "type": "module",
   "main": "./dist/index.js",
@@ -34,7 +32,8 @@
   },
   "scripts": {
     "build": "tsc && cp src/styles.css dist/styles.css",
-    "test": "node --test \"test/*.test.mjs\""
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "test": "node --test \"test/*.test.ts\""
   },
   "peerDependencies": {
     "react": "^19.0.0",
@@ -47,6 +46,6 @@
     "@types/react-dom": "^19",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "typescript": "^6.0.3"
+    "typescript": "^7.0.2"
   }
 }

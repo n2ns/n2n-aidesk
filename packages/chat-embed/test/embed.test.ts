@@ -3,12 +3,14 @@ import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, test } from "node:test";
 import vm from "node:vm";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
+import type { ChatEmbedOptions, MountedChat } from "../dist/esm.js";
 
 const NativeResponse = globalThis.Response;
 GlobalRegistrator.register({ url: "https://host.example/" });
 
 const bundlePath = new URL("../dist/chat-embed.js", import.meta.url);
 const bundleCode = readFileSync(bundlePath, "utf8");
+const stateSym = Symbol.for("@n2ns/chat-embed/state");
 
 async function settle() {
   for (let i = 0; i < 8; i++) {
@@ -26,7 +28,7 @@ beforeEach(() => {
   localStorage.clear();
   sessionStorage.clear();
   delete window.N2nChat;
-  delete globalThis[Symbol.for("@n2ns/chat-embed/state")];
+  delete (globalThis as Record<PropertyKey, unknown>)[stateSym];
   globalThis.fetch = async () =>
     new NativeResponse("Hello from embed API", {
       status: 200,
@@ -38,7 +40,7 @@ afterEach(() => {
   document.head.innerHTML = "";
   document.body.innerHTML = "";
   delete window.N2nChat;
-  delete globalThis[Symbol.for("@n2ns/chat-embed/state")];
+  delete (globalThis as Record<PropertyKey, unknown>)[stateSym];
 });
 
 test("auto-mounts from script data-api-url and data-locale inside an isolated Shadow DOM", async () => {
@@ -82,7 +84,7 @@ test("manual window.N2nChat.mount supports theme, update, interaction, and clean
   const customTarget = document.createElement("div");
   document.body.append(customTarget);
 
-  const handle = window.N2nChat.mount({
+  const handle = window.N2nChat!.mount({
     apiUrl: "https://api.example.com",
     locale: "en",
     assistantName: "Manual Bot",
@@ -99,11 +101,11 @@ test("manual window.N2nChat.mount supports theme, update, interaction, and clean
   assert.equal(handle.shadowRoot.querySelector("#chat-title")?.textContent, "Manual Bot");
 
   // Open chat inside Shadow DOM and verify panel becomes visible.
-  const fab = handle.shadowRoot.querySelector(".chat-fab-floating");
+  const fab = handle.shadowRoot.querySelector<HTMLButtonElement>(".chat-fab-floating");
   assert.ok(fab);
   fab.click();
   await settle();
-  const panel = handle.shadowRoot.querySelector("#chat-panel");
+  const panel = handle.shadowRoot.querySelector<HTMLElement>("#chat-panel");
   assert.equal(panel?.hidden, false);
 
   // Update props dynamically via handle.update().
@@ -121,7 +123,7 @@ test("rejects CSS injection in theme keys/values and ships self-contained declar
   executeBundle();
   await settle();
 
-  const handle = window.N2nChat.mount({
+  const handle = window.N2nChat!.mount({
     apiUrl: "https://api.example.com",
     locale: "en",
     theme: {
@@ -140,10 +142,16 @@ test("rejects CSS injection in theme keys/values and ships self-contained declar
   assert.ok(!styleText.includes("--chat-border:blue"), "theme value with newline/brace must be dropped");
   handle.unmount();
 
-  const dts = readFileSync(new URL("../dist/types.d.ts", import.meta.url), "utf8");
-  assert.ok(!dts.includes("@n2ns/chat-widget"), "published .d.ts must not reference devDependency @n2ns/chat-widget");
-  assert.ok(!dts.includes("export declare function mount"), "IIFE bundle must not declare non-existent ESM function export");
-  assert.ok(dts.includes("interface Window") && dts.includes("N2nChat?: N2nChatGlobal"));
+  const typesDts = readFileSync(new URL("../dist/types.d.ts", import.meta.url), "utf8");
+  const esmDts = readFileSync(new URL("../dist/esm.d.ts", import.meta.url), "utf8");
+  const mountDts = readFileSync(new URL("../dist/mount.d.ts", import.meta.url), "utf8");
+  for (const [name, content] of [["types.d.ts", typesDts], ["esm.d.ts", esmDts], ["mount.d.ts", mountDts]]) {
+    assert.ok(!content.includes("@n2ns/chat-widget"), `published ${name} must not reference devDependency @n2ns/chat-widget`);
+  }
+  assert.ok(esmDts.includes("export { mount }"), "ESM declaration entry must re-export mount");
+  assert.ok(mountDts.includes("export declare function mount("), "mount declaration must declare mount()");
+  assert.ok(!mountDts.includes("getGlobalState") && !mountDts.includes("EmbedGlobalState"), "internal state helpers must not appear in mount.d.ts");
+  assert.ok(typesDts.includes("interface Window") && typesDts.includes("N2nChat?: N2nChatGlobal"));
 });
 
 test("prevents duplicate auto-mount, rejects duplicate active storageKey, and exposes window.N2nChat.auto", async () => {
@@ -176,12 +184,12 @@ test("prevents duplicate auto-mount, rejects duplicate active storageKey, and ex
 
   // Manual mount reusing the same storageKey ("chat-widget") must throw.
   assert.throws(
-    () => window.N2nChat.mount({ apiUrl: "https://api.example.com", locale: "en" }),
+    () => window.N2nChat!.mount({ apiUrl: "https://api.example.com", locale: "en" }),
     /storageKey/i,
   );
 
   // Manual mount with a distinct storageKey succeeds.
-  const second = window.N2nChat.mount({
+  const second = window.N2nChat!.mount({
     apiUrl: "https://api.example.com",
     locale: "en",
     storageKey: "second-widget",
@@ -194,7 +202,7 @@ test("prevents duplicate auto-mount, rejects duplicate active storageKey, and ex
   second.unmount();
   await settle();
   assert.equal(window.N2nChat.auto, undefined);
-  const reMounted = window.N2nChat.mount({ apiUrl: "https://api.example.com", locale: "en" });
+  const reMounted = window.N2nChat!.mount({ apiUrl: "https://api.example.com", locale: "en" });
   reMounted.unmount();
 });
 
@@ -218,7 +226,7 @@ test("waits for DOMContentLoaded when document.readyState is loading and bundles
     window.N2nChat.auto.unmount();
   } finally {
     if (originalReadyState) Object.defineProperty(document, "readyState", originalReadyState);
-    else delete document.readyState;
+    else delete (document as unknown as Record<string, unknown>).readyState;
   }
 
   // Verify the built IIFE bundles only one copy of React and ReactDOM.
@@ -245,4 +253,48 @@ test("waits for DOMContentLoaded when document.readyState is loading and bundles
   const inputs = Object.keys(metaResult.metafile.inputs);
   assert.equal(inputs.filter((p) => p.endsWith("/react/index.js")).length, 1, "expected exactly one react/index.js input");
   assert.equal(inputs.filter((p) => p.endsWith("/react-dom/index.js")).length, 1, "expected exactly one react-dom/index.js input");
+});
+
+test("isolates typography from host html root font-size by avoiding rem units inside Shadow DOM", async () => {
+  document.documentElement.style.fontSize = "10px";
+  executeBundle();
+  await settle();
+
+  const handle = window.N2nChat!.mount({
+    apiUrl: "https://api.example.com",
+    locale: "en",
+    storageKey: "rem-isolation-test",
+  });
+  await settle();
+
+  const styleText = handle.shadowRoot.querySelector("style")?.textContent ?? "";
+  assert.ok(styleText.includes("font-size:16px"), "shadow :host should declare a fixed 16px base font-size");
+  assert.doesNotMatch(styleText, /(?:^|[^\w-])\d*\.?\d+rem\b/i, "shadow stylesheet must not rely on host root rem units");
+  handle.unmount();
+  document.documentElement.style.fontSize = "";
+});
+
+test("package main export supports ESM import of mount() without requiring Node 24 engines", async () => {
+  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
+    engines?: { node?: string };
+    exports: { ".": { import?: string; default?: string } };
+  };
+  assert.equal(pkg.engines?.node, undefined, "browser-only @n2ns/chat-embed should not pin engines.node");
+
+  const entryPath = pkg.exports["."].import ?? pkg.exports["."].default;
+  assert.ok(entryPath);
+  const mod = (await import(new URL(`../${entryPath}`, import.meta.url).href)) as {
+    mount: (options: ChatEmbedOptions) => MountedChat;
+  };
+  assert.equal(typeof mod.mount, "function", "ESM main entry must export mount()");
+
+  const handle = mod.mount({
+    apiUrl: "https://api.example.com",
+    locale: "en",
+    assistantName: "ESM Bot",
+    storageKey: "esm-import-test",
+  });
+  await settle();
+  assert.equal(handle.shadowRoot.querySelector("#chat-title")?.textContent, "ESM Bot");
+  handle.unmount();
 });

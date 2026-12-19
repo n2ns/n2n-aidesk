@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, test } from "node:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
+import type { ChatStrings, ChatWidgetProps } from "../dist/index.js";
 
 // Keep Node's own fetch primitives: the widget reads Response bodies through TextDecoderStream.
 const NativeResponse = globalThis.Response;
 GlobalRegistrator.register({ url: "https://shop.example/" });
-globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
 const { act, createElement } = await import("react");
 const { createRoot } = await import("react-dom/client");
@@ -13,7 +14,7 @@ const { ChatWidget } = await import("../dist/index.js");
 
 const API = "https://api.example";
 const KEY = "test-chat";
-const strings = {
+const strings: ChatStrings = {
   open: "Open support",
   openUnread: (count) => `Open support (${count})`,
   close: "Close support",
@@ -33,37 +34,45 @@ const strings = {
   humanError: "Cannot reach staff",
 };
 
+type EventListenerFn = (event: { data: string; lastEventId: string }) => void;
+
 class FakeEventSource {
-  static instances = [];
-  constructor(url) {
+  static instances: FakeEventSource[] = [];
+  url: string;
+  listeners: Record<string, EventListenerFn[]> = {};
+  closed = false;
+  constructor(url: string) {
     this.url = url;
-    this.listeners = {};
-    this.closed = false;
     FakeEventSource.instances.push(this);
   }
-  addEventListener(type, listener) {
+  addEventListener(type: string, listener: EventListenerFn) {
     (this.listeners[type] ??= []).push(listener);
   }
   close() {
     this.closed = true;
   }
-  emit(type, data, lastEventId = "") {
+  emit(type: string, data: unknown, lastEventId = "") {
     for (const listener of this.listeners[type] ?? []) listener({ data: JSON.stringify(data), lastEventId });
   }
 }
 
-let requests;
-let replies;
-let root;
-let container;
+type RecordedRequest = { method: string; path: string; body: Record<string, any> | undefined };
+type ReplyHandler = (body: Record<string, any> | undefined) => Response;
+type StoredMsg = { role: string; content: string; id?: number; at?: number; turnId?: string };
+type StoredChat = { sessionId: string; mode: string; started: boolean; rev?: number; msgs: StoredMsg[] };
+
+let requests: RecordedRequest[];
+let replies: Record<string, ReplyHandler[]>;
+let root: ReturnType<typeof createRoot>;
+let container: HTMLDivElement;
 
 // Answers each request with the next queued reply for its method and path (a function may throw to simulate a network error).
-function reply(method, path, respond) {
+function reply(method: string, path: string, respond: ReplyHandler) {
   (replies[`${method} ${path}`] ??= []).push(respond);
 }
 
-const text = (body) => new NativeResponse(body, { status: 200, headers: { "content-type": "text/plain; charset=utf-8" } });
-const json = (body, status = 200) => new NativeResponse(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+const text = (body: string) => new NativeResponse(body, { status: 200, headers: { "content-type": "text/plain; charset=utf-8" } });
+const json = (body: unknown, status = 200) => new NativeResponse(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
 beforeEach(() => {
   requests = [];
@@ -71,11 +80,11 @@ beforeEach(() => {
   FakeEventSource.instances = [];
   localStorage.clear();
   sessionStorage.clear();
-  globalThis.EventSource = FakeEventSource;
+  (globalThis as Record<string, unknown>).EventSource = FakeEventSource;
   globalThis.fetch = async (url, init = {}) => {
     const method = init.method ?? "GET";
     const path = String(url).slice(API.length).replace(/\?.*$/, "");
-    const body = init.body ? JSON.parse(init.body) : undefined;
+    const body = typeof init.body === "string" ? (JSON.parse(init.body) as Record<string, any>) : undefined;
     requests.push({ method, path, body });
     const key = `${method} ${path.replace(/^\/chat\/[^/]+\//, "/chat/:id/")}`;
     const respond = replies[key]?.shift();
@@ -98,7 +107,7 @@ async function settle() {
   }
 }
 
-async function mount(props = {}) {
+async function mount(props: Partial<ChatWidgetProps> = {}) {
   await act(async () => {
     root.render(createElement(ChatWidget, { apiUrl: API, locale: "en", strings, storageKey: KEY, ...props }));
   });
@@ -106,30 +115,36 @@ async function mount(props = {}) {
 }
 
 async function openChat() {
-  await act(async () => container.querySelector(".chat-fab-floating").click());
+  const fab = container.querySelector<HTMLButtonElement>(".chat-fab-floating");
+  assert.ok(fab);
+  await act(async () => fab.click());
   await settle();
 }
 
-async function type(value) {
-  const textarea = container.querySelector("textarea");
-  const setValue = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
+async function type(value: string) {
+  const textarea = container.querySelector<HTMLTextAreaElement>("textarea");
+  assert.ok(textarea);
+  const setValue = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")?.set;
+  assert.ok(setValue);
   await act(async () => {
     setValue.call(textarea, value);
     textarea.dispatchEvent(new Event("input", { bubbles: true }));
   });
 }
 
-async function submit(value) {
+async function submit(value: string) {
   await type(value);
+  const form = container.querySelector<HTMLFormElement>(".chat-form");
+  assert.ok(form);
   await act(async () => {
-    container.querySelector(".chat-form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
   });
   await settle();
 }
 
-const shown = () => [...container.querySelectorAll(".chat-log .chat-msg")].map((p) => p.textContent);
+const shown = () => [...container.querySelectorAll(".chat-log .chat-msg")].map((p) => p.textContent ?? "");
 const chatPosts = () => requests.filter((r) => r.method === "POST" && r.path === "/chat");
-const saved = () => JSON.parse(localStorage.getItem(KEY));
+const saved = () => JSON.parse(localStorage.getItem(KEY) ?? "null") as StoredChat;
 
 test("sending a message posts the newest user message with a clientMessageId and shows the AI reply", async () => {
   reply("POST", "/chat", () => text("We cover your street."));
@@ -138,16 +153,16 @@ test("sending a message posts the newest user message with a clientMessageId and
   await submit("Do you cover my street?");
 
   const [post] = chatPosts();
-  assert.equal(post.body.locale, "en");
-  assert.match(post.body.sessionId, /^[0-9a-f-]{36}$/);
-  assert.deepEqual(post.body.messages.at(-1), { role: "user", content: "Do you cover my street?" });
-  assert.equal(typeof post.body.clientMessageId, "string");
-  assert.ok(post.body.clientMessageId.length >= 1 && post.body.clientMessageId.length <= 128);
+  assert.equal(post.body?.locale, "en");
+  assert.match(post.body?.sessionId, /^[0-9a-f-]{36}$/);
+  assert.deepEqual(post.body?.messages.at(-1), { role: "user", content: "Do you cover my street?" });
+  assert.equal(typeof post.body?.clientMessageId, "string");
+  assert.ok(post.body?.clientMessageId.length >= 1 && post.body?.clientMessageId.length <= 128);
   assert.deepEqual(shown().slice(-2), ["Do you cover my street?", "We cover your street."]);
-  assert.equal(container.querySelector("textarea").value, "");
+  assert.equal(container.querySelector<HTMLTextAreaElement>("textarea")?.value, "");
 
   const stored = saved();
-  assert.equal(stored.sessionId, post.body.sessionId);
+  assert.equal(stored.sessionId, post.body?.sessionId);
   assert.equal(stored.started, true);
   assert.deepEqual(stored.msgs.map((m) => [m.role, m.content]), [
     ["user", "Do you cover my street?"],
@@ -165,15 +180,15 @@ test("resending a failed message reuses its clientMessageId, and a new message g
 
   await submit("Please call me back");
   assert.ok(shown().includes("Temporary error"));
-  assert.equal(container.querySelector("textarea").value, "Please call me back");
+  assert.equal(container.querySelector<HTMLTextAreaElement>("textarea")?.value, "Please call me back");
 
   await submit("Please call me back");
-  assert.equal(container.querySelector("textarea").value, "Please call me back");
+  assert.equal(container.querySelector<HTMLTextAreaElement>("textarea")?.value, "Please call me back");
   await submit("Please call me back");
   assert.ok(shown().includes("Agent joined"));
 
   await submit("Any news?");
-  const ids = chatPosts().map((r) => r.body.clientMessageId);
+  const ids = chatPosts().map((r) => r.body?.clientMessageId);
   assert.equal(ids.length, 4);
   assert.equal(ids[1], ids[0]);
   assert.equal(ids[2], ids[0]);
@@ -189,9 +204,9 @@ test("after a chat_delivery_unknown answer the resend gets a new clientMessageId
 
   await submit("Please call me back");
   assert.ok(shown().includes("Temporary error"));
-  assert.equal(container.querySelector("textarea").value, "Please call me back");
+  assert.equal(container.querySelector<HTMLTextAreaElement>("textarea")?.value, "Please call me back");
   await submit("Please call me back");
-  const [first, resend] = chatPosts().map((r) => r.body.clientMessageId);
+  const [first, resend] = chatPosts().map((r) => r.body?.clientMessageId);
   assert.equal(typeof resend, "string");
   assert.notEqual(resend, first);
 });
@@ -199,7 +214,10 @@ test("after a chat_delivery_unknown answer the resend gets a new clientMessageId
 test("a location share between a failed message and its resend keeps the resend's clientMessageId", async () => {
   Object.defineProperty(navigator, "geolocation", {
     configurable: true,
-    value: { getCurrentPosition: (success) => success({ coords: { latitude: 11.55, longitude: 104.92, accuracy: 20 }, timestamp: Date.now() }) },
+    value: {
+      getCurrentPosition: (success: (pos: { coords: { latitude: number; longitude: number; accuracy: number }; timestamp: number }) => void) =>
+        success({ coords: { latitude: 11.55, longitude: 104.92, accuracy: 20 }, timestamp: Date.now() }),
+    },
   });
   reply("POST", "/chat", () => { throw new TypeError("network down"); });
   reply("POST", "/chat", () => text("Thanks for the location."));
@@ -208,14 +226,16 @@ test("a location share between a failed message and its resend keeps the resend'
   await openChat();
 
   await submit("Please call me back");
-  await act(async () => container.querySelector(".chat-location").click());
+  const locBtn = container.querySelector<HTMLButtonElement>(".chat-location");
+  assert.ok(locBtn);
+  await act(async () => locBtn.click());
   await settle();
   await submit("Please call me back");
-  const [first, location, resend] = chatPosts().map((r) => r.body.clientMessageId);
-  assert.ok(chatPosts()[1].body.messages.at(-1).location);
+  const [first, location, resend] = chatPosts().map((r) => r.body?.clientMessageId);
+  assert.ok(chatPosts()[1].body?.messages.at(-1).location);
   assert.notEqual(location, first);
   assert.equal(resend, first);
-  delete navigator.geolocation;
+  delete (navigator as unknown as Record<string, unknown>).geolocation;
 });
 
 test("an edited message after a failure is sent as a new message", async () => {
@@ -226,7 +246,7 @@ test("an edited message after a failure is sent as a new message", async () => {
 
   await submit("Call me at 555 0100");
   await submit("Call me at 555 0199");
-  const [first, second] = chatPosts().map((r) => r.body.clientMessageId);
+  const [first, second] = chatPosts().map((r) => r.body?.clientMessageId);
   assert.notEqual(second, first);
 });
 
@@ -237,12 +257,13 @@ test("server-sent events switch the mode and add each agent reply once", async (
   await submit("Hello");
 
   const events = FakeEventSource.instances.at(-1);
+  assert.ok(events);
   assert.equal(events.url, `${API}/chat/${saved().sessionId}/events?after=0`);
 
   await act(async () => events.emit("mode", { mode: "human" }));
   await settle();
   assert.ok(shown().includes("Agent joined"));
-  assert.equal(container.querySelector(".chat-head small").textContent, "Connected to staff");
+  assert.equal(container.querySelector(".chat-head small")?.textContent, "Connected to staff");
   assert.equal(container.querySelector(".chat-human"), null);
 
   await act(async () => {
@@ -252,13 +273,13 @@ test("server-sent events switch the mode and add each agent reply once", async (
   await settle();
   assert.equal(shown().filter((line) => line === "StaffHi, this is Dana.").length, 1);
   assert.deepEqual(saved().msgs.filter((m) => m.role === "agent"), [
-    { role: "agent", content: "Hi, this is Dana.", id: 7, at: saved().msgs.find((m) => m.role === "agent").at },
+    { role: "agent", content: "Hi, this is Dana.", id: 7, at: saved().msgs.find((m) => m.role === "agent")?.at },
   ]);
 
   await act(async () => events.emit("mode", { mode: "ai" }));
   await settle();
   assert.ok(shown().includes("Agent left"));
-  assert.equal(container.querySelector(".chat-head small").textContent, "Always ready");
+  assert.equal(container.querySelector(".chat-head small")?.textContent, "Always ready");
 });
 
 test("the human button shows the contact prompt, then switches to a person", async () => {
@@ -267,14 +288,18 @@ test("the human button shows the contact prompt, then switches to a person", asy
   await mount();
   await openChat();
 
-  await act(async () => container.querySelector(".chat-human").click());
+  const humanBtn1 = container.querySelector<HTMLButtonElement>(".chat-human");
+  assert.ok(humanBtn1);
+  await act(async () => humanBtn1.click());
   await settle();
   const handoffs = requests.filter((r) => r.path === "/chat/handoff");
   assert.equal(handoffs.length, 1);
-  assert.deepEqual(Object.keys(handoffs[0].body).sort(), ["locale", "sessionId"]);
+  assert.deepEqual(Object.keys(handoffs[0].body ?? {}).sort(), ["locale", "sessionId"]);
   assert.ok(shown().includes("Could you share a phone number?"));
 
-  await act(async () => container.querySelector(".chat-human").click());
+  const humanBtn2 = container.querySelector<HTMLButtonElement>(".chat-human");
+  assert.ok(humanBtn2);
+  await act(async () => humanBtn2.click());
   await settle();
   assert.ok(shown().includes("Agent joined"));
   assert.equal(saved().mode, "human");
@@ -310,7 +335,7 @@ test("preset strings work without passing strings prop, enableHandoff hides butt
   await settle();
   await openChat();
   assert.equal(container.querySelector(".chat-human"), null);
-  assert.equal(container.querySelector("#chat-title").textContent, "演示客服");
+  assert.equal(container.querySelector("#chat-title")?.textContent, "演示客服");
   assert.ok(document.body.classList.contains("chat-open"));
 
   await submit("在吗");
@@ -343,5 +368,68 @@ test("preset strings work without passing strings prop, enableHandoff hides butt
     }));
   });
   await settle();
-  assert.equal(container.querySelector("#chat-panel")?.hidden, true);
+  assert.equal(container.querySelector<HTMLElement>("#chat-panel")?.hidden, true);
+});
+
+test("409 chat_handoff_unavailable displays configurable humanUnavailable notice and hides handoff button for the session", async () => {
+  reply("POST", "/chat/handoff", () => json({ error: "Human support is not configured", code: "chat_handoff_unavailable" }, 409));
+  await act(async () => {
+    root.render(createElement(ChatWidget, {
+      apiUrl: API,
+      locale: "zh",
+      storageKey: KEY,
+    }));
+  });
+  await settle();
+  await openChat();
+  const zhHuman = container.querySelector<HTMLButtonElement>(".chat-human");
+  assert.ok(zhHuman, "handoff button should be visible before 409");
+
+  await act(async () => zhHuman.click());
+  await settle();
+  assert.ok(shown().some((line) => line.includes("暂不支持在线转人工")), `expected zh humanUnavailable notice, got: ${JSON.stringify(shown())}`);
+  assert.equal(container.querySelector(".chat-human"), null, "handoff button must be hidden after chat_handoff_unavailable");
+
+  // Built-in English preset in a fresh mounted instance.
+  await act(async () => root.unmount());
+  localStorage.clear();
+  root = createRoot(container);
+  reply("POST", "/chat/handoff", () => json({ error: "Human support is not configured", code: "chat_handoff_unavailable" }, 409));
+  await act(async () => {
+    root.render(createElement(ChatWidget, {
+      apiUrl: API,
+      locale: "en",
+      storageKey: `${KEY}-en`,
+    }));
+  });
+  await settle();
+  await openChat();
+  const enHuman = container.querySelector<HTMLButtonElement>(".chat-human");
+  assert.ok(enHuman);
+  await act(async () => enHuman.click());
+  await settle();
+  assert.ok(shown().includes("Human support is not available in chat."));
+  assert.equal(container.querySelector(".chat-human"), null);
+
+  // Custom humanUnavailable override in a fresh mounted instance.
+  await act(async () => root.unmount());
+  localStorage.clear();
+  root = createRoot(container);
+  reply("POST", "/chat/handoff", () => json({ error: "Human support is not configured", code: "chat_handoff_unavailable" }, 409));
+  await act(async () => {
+    root.render(createElement(ChatWidget, {
+      apiUrl: API,
+      locale: "en",
+      storageKey: `${KEY}-custom`,
+      strings: { humanUnavailable: "AI-only chat; email help@example.com." },
+    }));
+  });
+  await settle();
+  await openChat();
+  const customHuman = container.querySelector<HTMLButtonElement>(".chat-human");
+  assert.ok(customHuman);
+  await act(async () => customHuman.click());
+  await settle();
+  assert.ok(shown().includes("AI-only chat; email help@example.com."));
+  assert.equal(container.querySelector(".chat-human"), null);
 });

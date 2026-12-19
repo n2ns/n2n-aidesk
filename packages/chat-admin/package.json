@@ -1,6 +1,7 @@
 {
   "name": "@n2ns/chat-admin",
   "version": "0.1.0",
+  "description": "Read-only PostgreSQL queries, Fastify routes, and React conversation viewer components for n2n-chat admin pages.",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -40,7 +41,7 @@
   },
   "scripts": {
     "build": "tsc && cp src/styles.css dist/styles.css",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
     "test": "node --test --test-force-exit \"test/*.test.ts\""
   },
   "dependencies": {
@@ -66,6 +67,6 @@
     "pg": "^8.23.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "typescript": "^6.0.3"
+    "typescript": "^7.0.2"
   }
 }
