@@ -62,7 +62,7 @@ Every webhook update is stored in `chat_telegram_inbound` (by `update_id`) befor
 - Only a failed store answers HTTP 500 (then nothing was stored, and Telegram's redelivery is wanted). Once stored, the webhook handles the update in the same request and answers 200, also when the handling fails: one failing update never holds up the bot's queue.
 - A failed handling is retried from the stored copy with backoff (2 s doubling to 5 min) by a sweep that runs every 5 seconds while the Fastify app is up; an update still failing after 24 hours is given up (`status = 'failed'`) and reported as an `inbound_failed` event.
 - The same `update_id` (a Telegram redelivery or a retry) is handled once: an update being handled by any process is left alone for up to 5 minutes, and a finished one is not handled again.
-- Malformed webhook update bodies (missing or non-integer `update_id`, invalid `message` or `message.chat.id`, invalid field types, out-of-range coordinates outside lat `-90..90` / lon `-180..180`, negative or non-finite accuracy, or NUL `U+0000` characters in `message.text`) are logged as warnings and acknowledged with HTTP 200 without being stored.
+- Malformed webhook update bodies (missing or non-integer `update_id`, invalid `message` or `message.chat.id`, invalid field types, out-of-range coordinates outside lat `-90..90` / lon `-180..180`, negative or non-finite accuracy, or NUL `U+0000` characters in `message.text`) are logged as warnings and acknowledged with HTTP 200 without being stored. A NUL in any other string of the update (a name, a caption) is stored as `U+FFFD`, since PostgreSQL `jsonb` cannot hold it; the request that received the update handles it as received.
 
 ### Private Customer Updates
 

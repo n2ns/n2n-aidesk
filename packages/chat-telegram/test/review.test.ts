@@ -1,0 +1,172 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { test, type TestContext } from "node:test";
+import Fastify, { type FastifyInstance } from "fastify";
+import pg from "pg";
+import { createChat, type ChatOptions } from "@n2ns/chat-core";
+import type { HandoffPlugin, LlmClient, TurnPlugin } from "@n2ns/chat-core/types";
+import { telegramAgent } from "../dist/agent.js";
+import { createTelegramBot } from "../dist/bot.js";
+import { telegramCustomer, type TelegramCustomerOptions } from "../dist/customer.js";
+import { TELEGRAM_NOTICES } from "../dist/texts.js";
+import { telegramWebhook } from "../dist/webhook.js";
+
+const dbUrl = process.env.CHAT_TELEGRAM_TEST_DATABASE_URL;
+const SUPPORT = -100800;
+const SECRET = "review-secret";
+
+function turnPlugin(locales: string[]): TurnPlugin {
+  return {
+    locales,
+    settings: async () => ({ ipDaily: 100, sessionDaily: 100, messageMinute: 100, handoffMinute: 100, idleMinutes: 30 }),
+    languageOf: (_text, siteLocale) => siteLocale,
+    askedForPlace: () => false,
+    formatStored: (content) => content,
+    text: {
+      connecting: Object.fromEntries(locales.map((l) => [l, `Connecting (${l}).`])),
+      askContact: Object.fromEntries(locales.map((l) => [l, `Phone (${l})?`])),
+      withoutHandoffAnnouncement: (t) => t,
+    },
+    rateLimit: { prefix: `review-${randomUUID()}:`, timezoneOffsetMs: 0 },
+    limitNotice: () => ({ code: "chat_rate_limit", message: "limited" }),
+    contact: {},
+    beforeModel: async () => ({ state: null }),
+    keepsPendingAction: () => false,
+    modelRequest: async () => ({ system: "test" }),
+    selectCalls: (_state, calls) => calls,
+    finalize: async (_turn, _state, draft) => ({ text: draft.text, status: "complete", handoff: false }),
+    failureNote: () => "failed",
+  };
+}
+
+const handoffPlugin = {
+  handoffLabel: async () => null,
+  staff: {
+    languageName: { en: "English" }, historyLine: (r: string, c: string) => `${r}: ${c}`, client: () => "Telegram", heading: () => "Support",
+    source: { button: "Button", system: "System", customerRequest: "Request" }, replyHint: "Reply", contact: (c: string) => c,
+    label: (l: string) => l, noteHasLabel: () => false, history: "History", noHistory: "None", customer: (t: string) => `Customer: ${t}`,
+    customerLocation: () => "Location", presence: { left: "Left", back: "Back", notThere: "Offline", idle: (m: number) => `Idle ${m}` },
+  },
+} as unknown as HandoffPlugin;
+
+type Sent = { method: string; chatId: unknown; threadId?: unknown; text?: string };
+
+type SetupOptions = {
+  locales?: string[];
+  agent?: boolean;
+  customer?: boolean;
+  customerTexts?: TelegramCustomerOptions["texts"];
+  llm?: LlmClient;
+  // answers a Bot API call instead of the default success
+  respond?: (method: string, body: Record<string, any>) => Response | undefined | Promise<Response | undefined>;
+  chatOptions?: Partial<ChatOptions>;
+};
+
+// One schema per test: a chat built from the public roles, mounted on a Fastify app.
+async function setup(t: TestContext, options: SetupOptions = {}) {
+  const schema = `tg_review_${Date.now()}_${Math.floor(Math.random() * 1e6)}`;
+  const admin = new pg.Client({ connectionString: dbUrl });
+  await admin.connect();
+  await admin.query(`CREATE SCHEMA ${schema}`);
+  const pools: pg.Pool[] = [];
+  const newPool = () => {
+    const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
+    pools.push(pool);
+    return pool;
+  };
+  const pool = newPool();
+  const sent: Sent[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    const method = String(url).split("/").at(-1)!;
+    const body = JSON.parse(String(init?.body ?? "{}"));
+    const custom = await options.respond?.(method, body);
+    if (custom) return custom;
+    sent.push({ method, chatId: body.chat_id, threadId: body.message_thread_id, text: body.text });
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 1, message_thread_id: 700 + sent.length } }), { status: 200 });
+  });
+  const errors: unknown[] = [];
+  const logger = { error: (e: unknown) => { errors.push(e); }, warn: () => {}, info: () => {} };
+  const llm: LlmClient = options.llm ?? {
+    model: "fake",
+    async stream(request) {
+      const last = request.messages.at(-1)?.content ?? "";
+      return (async function* () { yield { type: "text" as const, text: `AI(${last})` }; })();
+    },
+    async json() { return { content: "{}", promptTokens: 0, completionTokens: 0 }; },
+  };
+  const locales = options.locales ?? ["en"];
+  const apps: FastifyInstance[] = [];
+  // a chat and its app; call again for a second "process" on the same database
+  const start = async (db: pg.Pool = pool) => {
+    const bot = createTelegramBot({ token: "t", chatId: String(SUPPORT) });
+    const webhook = telegramWebhook({ bot, secret: SECRET });
+    const chat = createChat({
+      db, llm, turn: turnPlugin(locales), logger,
+      ...(options.agent === false ? {} : { handoff: handoffPlugin, agent: telegramAgent({ bot, supportChatId: String(SUPPORT), webhook }) }),
+      customers: options.customer === false ? [] : [telegramCustomer({ bot, webhook, ...(options.customerTexts ? { texts: options.customerTexts } : {}) })],
+      ...options.chatOptions,
+    });
+    const app = Fastify();
+    apps.push(app);
+    await app.register(chat.fastify);
+    await app.ready();
+    const post = (payload: object, secret = SECRET) => app.inject({
+      method: "POST", url: "/telegram/webhook", headers: { "x-telegram-bot-api-secret-token": secret }, payload,
+    });
+    return { chat, app, post };
+  };
+  const first = await start();
+  await first.chat.migrate();
+  t.after(async () => {
+    for (const app of apps) await app.close();
+    for (const p of pools) await p.end();
+    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});
+    await admin.end();
+  });
+  const privateMessage = (updateId: number, chatId: number, message: Record<string, unknown>) => ({
+    update_id: updateId, message: { chat: { id: chatId, type: "private" }, from: { id: chatId, is_bot: false }, ...message },
+  });
+  const topicMessage = (updateId: number, threadId: number, message: Record<string, unknown>) => ({
+    update_id: updateId,
+    message: { chat: { id: SUPPORT, type: "supergroup" }, message_thread_id: threadId, from: { id: 9, is_bot: false }, ...message },
+  });
+  // a session handed to staff in topic threadId
+  const humanSession = async (threadId: number, channel = "web") => {
+    const id = randomUUID();
+    await pool.query(
+      "INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since) VALUES ($1, $2, 'en', 'human', $3, now())",
+      [id, channel, String(threadId)],
+    );
+    return id;
+  };
+  return { ...first, start, newPool, pool, sent, errors, privateMessage, topicMessage, humanSession };
+}
+
+test("item 1: NUL characters outside message.text are stored and the update is handled", { skip: !dbUrl }, async (t) => {
+  const s = await setup(t);
+  const res = await s.post(s.privateMessage(1001, 501, {
+    from: { id: 501, is_bot: false, first_name: "Bad\u0000Name" },
+    text: "hello",
+    entities: [{ type: "bold", offset: 0, length: 1, custom: "x\u0000y" }],
+  }));
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(s.sent.filter((m) => m.chatId === 501).map((m) => m.text), ["AI(hello)"]);
+  const { rows: [stored] } = await s.pool.query("SELECT status, payload FROM chat_telegram_inbound WHERE telegram_update_id = 1001");
+  assert.equal(stored.status, "done");
+  assert.equal(stored.payload.message.from.first_name, "Bad\uFFFDName");
+
+  // a photo with a caption containing NUL in a private chat: answered as unsupported
+  const photo = await s.post(s.privateMessage(1002, 501, { caption: "cap\u0000tion", photo: [{ file_id: "f" }] }));
+  assert.equal(photo.statusCode, 200);
+  assert.equal(s.sent.filter((m) => m.chatId === 501).length, 2);
+
+  // the support group: a staff reply by a member whose name has NUL, and a captioned photo
+  const sessionId = await s.humanSession(55);
+  const reply = await s.post(s.topicMessage(1003, 55, { from: { id: 9, is_bot: false, first_name: "Staff\u0000" }, text: "Staff reply" }));
+  assert.equal(reply.statusCode, 200);
+  const { rows } = await s.pool.query("SELECT content FROM chat_messages WHERE session_id = $1 AND role = 'agent'", [sessionId]);
+  assert.deepEqual(rows.map((r) => r.content), ["Staff reply"]);
+  const groupPhoto = await s.post(s.topicMessage(1004, 55, { caption: "x\u0000", photo: [{ file_id: "f" }] }));
+  assert.equal(groupPhoto.statusCode, 200);
+  assert.equal(s.sent.at(-1)?.text, TELEGRAM_NOTICES.en.humanNonText);
+});

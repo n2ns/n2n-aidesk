@@ -43,6 +43,17 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+// PostgreSQL jsonb cannot hold U+0000: a copy of the update with it replaced by U+FFFD in every string and key, so a
+// name or caption with NUL is stored instead of failing the store (which would make Telegram hold up the chat).
+function withoutNul(value: unknown): unknown {
+  if (typeof value === "string") return value.includes("\0") ? value.replaceAll("\0", "\uFFFD") : value;
+  if (Array.isArray(value)) return value.map(withoutNul);
+  if (isPlainObject(value)) {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [withoutNul(key) as string, withoutNul(item)]));
+  }
+  return value;
+}
+
 type ParsedUpdate =
   | { kind: "message"; updateId: number; message: TelegramMessage }
   | { kind: "ignore" }
@@ -635,10 +646,11 @@ export function webhookFor(chat: object, telegramSettings: TelegramChatSettings)
   }
 
   // Handles a stored update once: a second delivery while it is being handled, or after it is done, does nothing.
-  async function handleStored(updateId: number, log: ChatLogger, due: boolean) {
+  // received: the update as parsed from the request, used instead of the stored copy (which has NUL replaced)
+  async function handleStored(updateId: number, log: ChatLogger, due: boolean, received?: ParsedUpdate) {
     const claimed = await telegramStore.claimInbound(updateId, LOCK_MINUTES, due);
     if (!claimed) return;
-    const parsed = parseWebhookUpdate(claimed.payload);
+    const parsed = received ?? parseWebhookUpdate(claimed.payload);
     try {
       if (parsed.kind === "message") await dispatch(parsed, log);
       await telegramStore.finishInbound(updateId, claimed.attempts);
@@ -687,12 +699,12 @@ export function webhookFor(chat: object, telegramSettings: TelegramChatSettings)
       }
       if (parsed.kind === "ignore") return reply.send();
       try {
-        await telegramStore.storeInbound(parsed.updateId, request.body);
+        await telegramStore.storeInbound(parsed.updateId, withoutNul(request.body));
       } catch (err) {
         request.log.error(err);
         return reply.code(500).send();
       }
-      await handleStored(parsed.updateId, request.log, false).catch((err) => request.log.error(err));
+      await handleStored(parsed.updateId, request.log, false, parsed).catch((err) => request.log.error(err));
       return reply.send();
     });
   };
