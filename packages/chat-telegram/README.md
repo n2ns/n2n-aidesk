@@ -90,6 +90,7 @@ A staff text in a support forum topic is stored with `chat.agentReply(thread, te
 - The outbox sends the reply to a Telegram customer through the customer role (with `sent_parts` progress, so a retry continues after the parts already sent) or to an open web chat window through the web channel. Retryable errors (401, 404, 408, 429 with its `retry_after`, 5xx, network/timeout) are retried with backoff; a permanent error (400 or 403) or 24 hours of failures ends the delivery and posts `HandoffPlugin.staff.deliveryFailed` once in the topic (see `@n2ns/chat-core`).
 - A redelivered or retried staff update stores nothing new (the update was recorded, or the core already stored a reply with the same key), so a reply is never stored or sent twice and a reopen is never repeated.
 - When the reply reopened the session, the topic is told `reopenedTelegram` or `reopenedWeb`; notices in the support group never fail the update.
+- `/close` ends the handoff the session has when the command runs in the session's serialized work (also one reopened after the command arrived) and posts `closed`. It is recorded in `chat_telegram_closes` only when it closed something, so a redelivered `/close` never ends a later handoff; a `/close` for a session already with the AI changes nothing and posts nothing.
 
 ## Exports
 

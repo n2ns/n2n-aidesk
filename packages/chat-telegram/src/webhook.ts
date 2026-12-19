@@ -236,7 +236,12 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
 
       const msgNotices = supportNotices();
       if (text && /^\/close(@\w+)?$/.test(text)) {
-        if (await ctx.queue.runSerially(session.id, () => closeFromTelegram(session, updateId))) {
+        // the handoff the session has once its serialized work is ours, not the one seen on arrival
+        const closed = await ctx.queue.runSerially(session.id, async () => {
+          const current = await sessionByThread(String(threadId));
+          return current?.id === session.id ? closeFromTelegram(current, updateId) : false;
+        });
+        if (closed) {
           outsideSessionLock(() => {
             void presenceOf(ctx, session.channel)?.handedBack(session.id).catch((err) => log.error(err));
           });

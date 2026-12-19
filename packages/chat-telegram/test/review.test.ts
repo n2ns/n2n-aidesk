@@ -131,15 +131,18 @@ async function setup(t: TestContext, options: SetupOptions = {}) {
     message: { chat: { id: SUPPORT, type: "supergroup" }, message_thread_id: threadId, from: { id: 9, is_bot: false }, ...message },
   });
   // a session handed to staff in topic threadId
-  const humanSession = async (threadId: number, channel = "web") => {
+  const humanSession = async (threadId: number, telegramChatId = threadId + 10_000) => {
     const id = randomUUID();
     await pool.query(
-      "INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since) VALUES ($1, $2, 'en', 'human', $3, now())",
-      [id, channel, String(threadId)],
+      "INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since) VALUES ($1, 'telegram', 'en', 'human', $2, now())",
+      [id, String(threadId)],
     );
+    await pool.query("INSERT INTO chat_telegram_customers (session_id, telegram_chat_id) VALUES ($1, $2)", [id, telegramChatId]);
     return id;
   };
-  return { ...first, start, newPool, pool, sent, errors, privateMessage, topicMessage, humanSession };
+  const modeOf = async (sessionId: string) =>
+    (await pool.query<{ mode: string }>("SELECT mode FROM chat_sessions WHERE id = $1", [sessionId])).rows[0].mode;
+  return { ...first, start, newPool, pool, sent, errors, privateMessage, topicMessage, humanSession, modeOf };
 }
 
 test("item 1: NUL characters outside message.text are stored and the update is handled", { skip: !dbUrl }, async (t) => {
@@ -203,4 +206,50 @@ test("item 2: the first message and a concurrent retry of it in another process 
   assert.equal(rows.length, 1);
   assert.equal(llmCalls, 1);
   assert.deepEqual(s.sent.filter((m) => m.chatId === 601).map((m) => m.text), ["AI(first)"]);
+});
+
+test("item 3: /close queued behind a reopening reply closes the reopened handoff", { skip: !dbUrl }, async (t) => {
+  const s = await setup(t);
+  const sessionId = await s.humanSession(56);
+  // the first /close waits for the session (busy elsewhere) while the next two updates arrive
+  const holder = await s.pool.connect();
+  await holder.query("SELECT pg_advisory_lock(hashtextextended($1, 0))", [`n2n-chat:${sessionId}`]);
+  const pending = [];
+  for (const [id, text] of [[3001, "/close"], [3002, "One more thing"], [3003, "/close"]] as const) {
+    pending.push(s.post(s.topicMessage(id, 56, { text })));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  await holder.query("SELECT pg_advisory_unlock(hashtextextended($1, 0))", [`n2n-chat:${sessionId}`]);
+  holder.release();
+  const results = await Promise.all(pending);
+  assert.deepEqual(results.map((r) => r.statusCode), [200, 200, 200]);
+  assert.equal(await s.modeOf(sessionId), "ai", "the second /close closes the handoff the reply reopened");
+  const notices = s.sent.filter((m) => m.chatId === String(SUPPORT)).map((m) => m.text);
+  assert.deepEqual(notices, [TELEGRAM_NOTICES.en.closed, TELEGRAM_NOTICES.en.reopenedTelegram, TELEGRAM_NOTICES.en.closed]);
+});
+
+test("item 3: /close waiting for the session while another process closes and reopens it closes the current handoff", { skip: !dbUrl }, async (t) => {
+  const s = await setup(t);
+  const sessionId = await s.humanSession(57);
+  // another process holds the session's lock while it closes and reopens the handoff
+  const holder = await s.pool.connect();
+  await holder.query("SELECT pg_advisory_lock(hashtextextended($1, 0))", [`n2n-chat:${sessionId}`]);
+  const close = s.post(s.topicMessage(3101, 57, { text: "/close" }));
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  await holder.query("UPDATE chat_sessions SET human_since = now() + interval '1 second' WHERE id = $1", [sessionId]);
+  await holder.query("SELECT pg_advisory_unlock(hashtextextended($1, 0))", [`n2n-chat:${sessionId}`]);
+  holder.release();
+  assert.equal((await close).statusCode, 200);
+  assert.equal(await s.modeOf(sessionId), "ai");
+  assert.equal(s.sent.at(-1)?.text, TELEGRAM_NOTICES.en.closed);
+});
+
+test("item 3: /close of a session already with the AI records nothing, so it does not count as a close", { skip: !dbUrl }, async (t) => {
+  const s = await setup(t);
+  const sessionId = await s.humanSession(58);
+  await s.pool.query("UPDATE chat_sessions SET mode = 'ai', human_since = NULL WHERE id = $1", [sessionId]);
+  assert.equal((await s.post(s.topicMessage(3201, 58, { text: "/close" }))).statusCode, 200);
+  const { rows } = await s.pool.query("SELECT 1 FROM chat_telegram_closes WHERE session_id = $1", [sessionId]);
+  assert.equal(rows.length, 0);
+  assert.equal(s.sent.length, 0);
 });
