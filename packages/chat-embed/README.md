@@ -20,7 +20,13 @@ npm i @n2ns/chat-embed
 
 ### Automatic mount via `<script>` tag
 
-Add one script tag pointing to the IIFE bundle (`dist/chat-embed.js`) with `data-api-url` (and optional `data-locale`, `data-assistant-name`, `data-storage-key`, `data-enable-location`, `data-enable-handoff`, `data-phone`, `data-hidden`):
+When served directly from an `n2n-chat` service as `widget.js`, the script derives `apiUrl` from its own `src` and loads settings (such as `enableHandoff`, `locales`, and `actions`) from `GET /chat/config`, so a single tag is enough:
+
+```html
+<script src="https://chat.example.com/widget.js" defer></script>
+```
+
+When loading `dist/chat-embed.js` from a CDN or another host, include `data-api-url` (and optional `data-locale`, `data-assistant-name`, `data-storage-key`, `data-enable-location`, `data-enable-handoff`, `data-phone`, `data-hidden`) to auto-mount:
 
 ```html
 <script
@@ -36,7 +42,7 @@ The auto-mounted instance handle is exposed on `window.N2nChat.auto` so the host
 
 ### Manual mount via `window.N2nChat.mount(options)`
 
-Omit `data-api-url` on the script tag and call `window.N2nChat.mount(options)` with the full `@n2ns/chat-widget` prop set plus optional `target`, `theme` (CSS custom properties), and `css`. Each active mounted instance must use a distinct `storageKey` (default `"chat-widget"`); calling `mount()` with a `storageKey` already in use throws an error.
+Load `dist/chat-embed.js` without `data-api-url` (only `widget.js` auto-derives `apiUrl` from `src`), then call `window.N2nChat.mount(options)` with the full `@n2ns/chat-widget` prop set plus optional `target`, `theme` (CSS custom properties), and `css`. Each active mounted instance must use a distinct `storageKey` (default `"chat-widget"`); calling `mount()` with a `storageKey` already in use throws an error.
 
 ```html
 <script src="https://cdn.jsdelivr.net/npm/@n2ns/chat-embed@0.1.0/dist/chat-embed.js"></script>

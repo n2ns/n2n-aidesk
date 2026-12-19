@@ -20,6 +20,7 @@ function apiUrlFromScript(script: HTMLScriptElement): string | null {
     const base = typeof window !== "undefined" ? window.location.href : undefined;
     const url = new URL(rawSrc, base);
     if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    if (!/\/widget\.js$/i.test(url.pathname)) return null;
     const dir = url.pathname.replace(/\/[^/]*$/, "").replace(/\/+$/, "");
     return `${url.origin}${dir}`;
   } catch {
@@ -54,16 +55,7 @@ function findAutoMountScript(): HTMLScriptElement | null {
   if (document.currentScript instanceof HTMLScriptElement) {
     return document.currentScript;
   }
-  const explicit = document.querySelector<HTMLScriptElement>("script[data-api-url]:not([data-n2n-chat-mounted])");
-  if (explicit) return explicit;
-  const scripts = document.querySelectorAll<HTMLScriptElement>("script[src]:not([data-n2n-chat-mounted])");
-  for (const script of scripts) {
-    const src = script.getAttribute("src") ?? "";
-    if (/\/(?:widget|chat-embed)\.js(?:[?#]|$)/i.test(src)) {
-      return script;
-    }
-  }
-  return null;
+  return document.querySelector<HTMLScriptElement>("script[data-api-url]:not([data-n2n-chat-mounted])");
 }
 
 function autoMountFromScript(script: HTMLScriptElement | null) {

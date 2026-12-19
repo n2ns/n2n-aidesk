@@ -37,6 +37,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  window.N2nChat?.auto?.unmount();
   document.head.innerHTML = "";
   document.body.innerHTML = "";
   delete window.N2nChat;
@@ -353,7 +354,14 @@ test("single <script src='https://chat.example.com/widget.js'> derives apiUrl, l
     script.setAttribute("src", "https://chat.example.com/widget.js");
     document.body.append(script);
 
-    executeBundle();
+    const prevDesc = Object.getOwnPropertyDescriptor(document, "currentScript");
+    Object.defineProperty(document, "currentScript", { value: script, configurable: true });
+    try {
+      executeBundle();
+    } finally {
+      if (prevDesc) Object.defineProperty(document, "currentScript", prevDesc);
+      else delete (document as unknown as Record<string, unknown>).currentScript;
+    }
     await settle();
 
     assert.ok(seenUrls.includes("https://chat.example.com/chat/config"));
@@ -388,5 +396,66 @@ test("single <script src='https://chat.example.com/widget.js'> derives apiUrl, l
   } finally {
     if (prevEventSource === undefined) delete (globalThis as Record<string, unknown>).EventSource;
     else (globalThis as Record<string, unknown>).EventSource = prevEventSource;
+  }
+});
+
+test("review #1: chat-embed.js from CDN without data-api-url does not auto-mount and allows manual mount()", async () => {
+  const seenUrls: string[] = [];
+  globalThis.fetch = async (input) => {
+    seenUrls.push(String(input));
+    return new NativeResponse("Not Found", { status: 404 });
+  };
+
+  const script = document.createElement("script");
+  script.setAttribute("src", "https://cdn.jsdelivr.net/npm/@n2ns/chat-embed@0.1.0/dist/chat-embed.js");
+  document.body.append(script);
+
+  const prevDesc = Object.getOwnPropertyDescriptor(document, "currentScript");
+  Object.defineProperty(document, "currentScript", { value: script, configurable: true });
+  try {
+    executeBundle();
+    await settle();
+
+    assert.equal(Boolean(document.body.querySelector("[data-n2n-chat-host]")), false, "CDN chat-embed.js without data-api-url must not auto-mount");
+    assert.equal(window.N2nChat?.auto, undefined);
+    assert.deepEqual(seenUrls, [], "must not fetch /chat/config from CDN");
+
+    // Manual mount with default storageKey must succeed without colliding with an unwanted auto-mount.
+    const handle = window.N2nChat!.mount({
+      apiUrl: "https://api.example.com",
+      locale: "en",
+      assistantName: "Manual After CDN",
+    });
+    await settle();
+    assert.equal(handle.shadowRoot.querySelector("#chat-title")?.textContent, "Manual After CDN");
+    handle.unmount();
+  } finally {
+    if (prevDesc) Object.defineProperty(document, "currentScript", prevDesc);
+    else delete (document as unknown as Record<string, unknown>).currentScript;
+  }
+});
+
+test("review #2: when document.currentScript is null, unrelated third-party widget.js without data-api-url is ignored", async () => {
+  const seenUrls: string[] = [];
+  globalThis.fetch = async (input) => {
+    seenUrls.push(String(input));
+    return new NativeResponse("Not Found", { status: 404 });
+  };
+
+  const thirdParty = document.createElement("script");
+  thirdParty.setAttribute("src", "https://other-vendor.example/widget.js");
+  document.body.append(thirdParty);
+
+  const prevDesc = Object.getOwnPropertyDescriptor(document, "currentScript");
+  Object.defineProperty(document, "currentScript", { value: null, configurable: true });
+  try {
+    executeBundle();
+    await settle();
+
+    assert.equal(Boolean(document.body.querySelector("[data-n2n-chat-host]")), false, "must not hijack another vendor's widget.js when currentScript is null");
+    assert.deepEqual(seenUrls, [], "must not send requests to another vendor's origin");
+  } finally {
+    if (prevDesc) Object.defineProperty(document, "currentScript", prevDesc);
+    else delete (document as unknown as Record<string, unknown>).currentScript;
   }
 });

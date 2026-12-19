@@ -217,6 +217,29 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
   }
   const locales = options.locales?.length ? [...options.locales] : ["en"];
   const detectLocale = options.languageOf ?? createScriptLanguageDetector(locales);
+  const LANGUAGE_UNKNOWN_SENTINEL = "__n2n_unknown_locale__";
+
+  const isReplyInLanguage = (text: string, targetLocale: string): boolean => {
+    if (!options.languageOf) {
+      return inLanguage(text, targetLocale);
+    }
+    const prose = text
+      .replace(/https?:\/\/[^\s。！？។]+|[\w.+-]+@[\w.-]+\.[a-z]+/gi, " ")
+      .replace(/\([^()]*\)|（[^（）]*）|“[^”]*”|"[^"]*"|«[^»]*»|「[^」]*」|‘[^’]*’/g, " ");
+    const body = /\p{L}/u.test(prose) ? prose : text;
+    let matchedTarget = false;
+    for (const sentence of body.split(/[.!?。！？។\n]+/)) {
+      const trimmedSentence = sentence.trim();
+      if (!trimmedSentence || !/\p{L}/u.test(trimmedSentence)) continue;
+      const detected = options.languageOf(trimmedSentence, LANGUAGE_UNKNOWN_SENTINEL);
+      if (detected === targetLocale) {
+        matchedTarget = true;
+      } else if (detected !== LANGUAGE_UNKNOWN_SENTINEL) {
+        return false;
+      }
+    }
+    return matchedTarget || options.languageOf(body, LANGUAGE_UNKNOWN_SENTINEL) === targetLocale;
+  };
   const connecting = buildLocaleMap(locales, "connecting", options.text?.connecting);
   const askContact = buildLocaleMap(locales, "askContact", options.text?.askContact);
   const handoffTool = options.handoffTool === false ? undefined : (options.handoffTool ?? TRANSFER_TO_HUMAN_TOOL);
@@ -486,7 +509,7 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
         if (
           finalText &&
           /\p{L}/u.test(finalText) &&
-          !inLanguage(finalText, turn.language) &&
+          !isReplyInLanguage(finalText, turn.language) &&
           turn.llm &&
           !turn.signal?.aborted
         ) {
@@ -497,7 +520,7 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
               extraCompletion += translated.usage.completion;
             }
             const translatedText = translated.text.trim();
-            if (translatedText && inLanguage(translatedText, turn.language)) {
+            if (translatedText && isReplyInLanguage(translatedText, turn.language)) {
               finalText = translatedText;
             } else if (handoffTool) {
               translationFallbackHandoff = true;

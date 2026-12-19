@@ -1379,3 +1379,72 @@ test("createBasicTurnPlugin forwards ToolCallContext, merges ToolResult hints, a
     "យើងបានកត់ត្រាព័ត៌មានហើយ។",
   );
 });
+
+test("review #3: auto-translation checks use the plugin's custom languageOf rules for scripts outside NON_LATIN_SCRIPTS", async () => {
+  let translateCalls = 0;
+  const tibetanLlm: LlmClient = {
+    model: "fake-bo-translate",
+    async stream() {
+      translateCalls++;
+      return (async function* (): AsyncGenerator<StreamEvent> {
+        yield { type: "text", text: "བཀྲ་ཤིས་བདེ་ལེགས།" };
+        yield { type: "usage", prompt: 12, completion: 6 };
+      })();
+    },
+    async json() {
+      return { content: "{}", promptTokens: 0, completionTokens: 0 };
+    },
+  };
+
+  const tibetanPlugin = createBasicTurnPlugin({
+    system: "Support",
+    locales: ["bo", "en"],
+    languageOf: (text, fallback) =>
+      /[\u0F00-\u0FFF]/.test(text) ? "bo" : /[a-z]{2}/i.test(text) ? "en" : fallback,
+    text: { connecting: { bo: "ལས་བྱེད་པར་འབྲེལ་མཐུད་བྱེད་བཞིན་ཡོད།" } },
+  });
+
+  const boTurn = {
+    session: {
+      id: "sess-bo-1",
+      channel: "web",
+      locale: "bo",
+      mode: "ai" as const,
+      handoff_thread: null,
+      shared_location: null,
+      draft_version: null,
+    },
+    llm: tibetanLlm,
+    siteLocale: "bo",
+    language: "bo",
+    messages: [{ role: "user" as const, content: "བཀྲ་ཤིས་བདེ་ལེགས།" }],
+    lastContent: "བཀྲ་ཤིས་བདེ་ལེགས།",
+    stored: "བཀྲ་ཤིས་བདེ་ལེགས།",
+    previous: null,
+    settings: await tibetanPlugin.settings(),
+    signal: new AbortController().signal,
+    log: { error: () => {}, warn: () => {} },
+  } as unknown as TurnInput;
+
+  // 1. A valid Tibetan reply must pass without triggering translation or handoff.
+  const directOk = await tibetanPlugin.finalize(
+    boTurn,
+    null,
+    { text: "བཀྲ་ཤིས་བདེ་ལེགས། ང་ཚོས་རོགས་རམ་བྱེད་ཐུབ།", handoff: false, calls: [] },
+    1,
+  );
+  assert.equal(translateCalls, 0, "valid custom-script reply must not be misclassified and translated");
+  assert.equal(directOk.handoff, false);
+  assert.equal(directOk.text, "བཀྲ་ཤིས་བདེ་ལེགས། ང་ཚོས་རོགས་རམ་བྱེད་ཐུབ།");
+
+  // 2. An English reply for a Tibetan turn must translate to Tibetan and pass the re-check without handoff.
+  const translatedOk = await tibetanPlugin.finalize(
+    boTurn,
+    null,
+    { text: "Hello, we can help you.", handoff: false, calls: [] },
+    2,
+  );
+  assert.equal(translateCalls, 1);
+  assert.equal(translatedOk.handoff, false, "valid Tibetan translation must pass re-check using custom languageOf");
+  assert.equal(translatedOk.text, "བཀྲ་ཤིས་བདེ་ལེགས།");
+});
