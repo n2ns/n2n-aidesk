@@ -19,13 +19,14 @@
   },
   "scripts": {
     "build": "tsc && cp src/styles.css dist/styles.css",
-    "test": "node --test test/render.test.mjs"
+    "test": "node --test \"test/*.test.mjs\""
   },
   "peerDependencies": {
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
   "devDependencies": {
+    "@happy-dom/global-registrator": "^21.0.4",
     "@types/node": "^26.6.12",
     "@types/react": "^19",
     "@types/react-dom": "^19",

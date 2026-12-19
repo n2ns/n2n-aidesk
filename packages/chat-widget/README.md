@@ -45,6 +45,8 @@ import "@n2ns/chat-widget/styles.css";
 | `icons` | No | Custom icon overrides `{ chat?, pin?, send?, close? }` |
 | `children` | No | React nodes or render prop `(headerLauncher) => ReactNode` to mount the unread-badge launcher inside a site header |
 
+Message delivery: every typed message carries a new `clientMessageId` in `POST /chat`. When a send fails before the server accepts it (network error, non-2xx response or the `chat_rate_limit` notice), the text goes back into the input; sending that same text again in the same session reuses the `clientMessageId`, so a message `@n2ns/chat-core` already forwarded to staff is not forwarded twice. Editing the text, a location share or an action button sends a new message with a new ID. The retry ID is kept in memory only (a page reload starts fresh).
+
 Styling: override any `--chat-*` CSS custom property in host CSS (`--chat-accent`, `--chat-accent-hover`, `--chat-bg`, `--chat-border`, `--chat-head-bg`, `--chat-log-bg`, `--chat-header-height`, `--chat-panel-bottom`, `--chat-edge`, etc.).
 
 ## Testing
@@ -53,3 +55,5 @@ Styling: override any `--chat-*` CSS custom property in host CSS (`--chat-accent
 npm run build
 npm test
 ```
+
+`test/render.test.mjs` checks server-side rendering; `test/interaction.test.mjs` mounts the built widget in a `happy-dom` document with a fake `fetch` and `EventSource` and covers sending, retries with `clientMessageId`, SSE mode and agent messages, the human button, and cross-tab updates.

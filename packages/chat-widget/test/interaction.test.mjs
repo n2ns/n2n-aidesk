@@ -1,0 +1,282 @@
+import assert from "node:assert/strict";
+import { afterEach, beforeEach, test } from "node:test";
+import { GlobalRegistrator } from "@happy-dom/global-registrator";
+
+// Keep Node's own fetch primitives: the widget reads Response bodies through TextDecoderStream.
+const NativeResponse = globalThis.Response;
+GlobalRegistrator.register({ url: "https://shop.example/" });
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+const { act, createElement } = await import("react");
+const { createRoot } = await import("react-dom/client");
+const { ChatWidget } = await import("../dist/index.js");
+
+const API = "https://api.example";
+const KEY = "test-chat";
+const strings = {
+  open: "Open support",
+  openUnread: (count) => `Open support (${count})`,
+  close: "Close support",
+  title: "Acme Assistant",
+  sub: "Always ready",
+  subHuman: "Connected to staff",
+  greeting: "Hello from Acme.",
+  placeholder: "Ask a question",
+  send: "Send message",
+  typing: "Typing reply",
+  error: "Temporary error",
+  note: "Sample disclaimer",
+  human: "Human agent",
+  humanJoined: "Agent joined",
+  humanEnded: "Agent left",
+  agent: "Staff",
+  humanError: "Cannot reach staff",
+};
+
+class FakeEventSource {
+  static instances = [];
+  constructor(url) {
+    this.url = url;
+    this.listeners = {};
+    this.closed = false;
+    FakeEventSource.instances.push(this);
+  }
+  addEventListener(type, listener) {
+    (this.listeners[type] ??= []).push(listener);
+  }
+  close() {
+    this.closed = true;
+  }
+  emit(type, data, lastEventId = "") {
+    for (const listener of this.listeners[type] ?? []) listener({ data: JSON.stringify(data), lastEventId });
+  }
+}
+
+let requests;
+let replies;
+let root;
+let container;
+
+// Answers each request with the next queued reply for its method and path (a function may throw to simulate a network error).
+function reply(method, path, respond) {
+  (replies[`${method} ${path}`] ??= []).push(respond);
+}
+
+const text = (body) => new NativeResponse(body, { status: 200, headers: { "content-type": "text/plain; charset=utf-8" } });
+const json = (body, status = 200) => new NativeResponse(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+
+beforeEach(() => {
+  requests = [];
+  replies = {};
+  FakeEventSource.instances = [];
+  localStorage.clear();
+  sessionStorage.clear();
+  globalThis.EventSource = FakeEventSource;
+  globalThis.fetch = async (url, init = {}) => {
+    const method = init.method ?? "GET";
+    const path = String(url).slice(API.length).replace(/\?.*$/, "");
+    const body = init.body ? JSON.parse(init.body) : undefined;
+    requests.push({ method, path, body });
+    const key = `${method} ${path.replace(/^\/chat\/[^/]+\//, "/chat/:id/")}`;
+    const respond = replies[key]?.shift();
+    if (!respond) return json({ error: "Unknown chat session" }, 404);
+    return respond(body);
+  };
+  container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+});
+
+afterEach(async () => {
+  await act(async () => root.unmount());
+  container.remove();
+});
+
+async function settle() {
+  for (let i = 0; i < 10; i++) {
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+  }
+}
+
+async function mount(props = {}) {
+  await act(async () => {
+    root.render(createElement(ChatWidget, { apiUrl: API, locale: "en", strings, storageKey: KEY, ...props }));
+  });
+  await settle();
+}
+
+async function openChat() {
+  await act(async () => container.querySelector(".chat-fab-floating").click());
+  await settle();
+}
+
+async function type(value) {
+  const textarea = container.querySelector("textarea");
+  const setValue = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
+  await act(async () => {
+    setValue.call(textarea, value);
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+async function submit(value) {
+  await type(value);
+  await act(async () => {
+    container.querySelector(".chat-form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  });
+  await settle();
+}
+
+const shown = () => [...container.querySelectorAll(".chat-log .chat-msg")].map((p) => p.textContent);
+const chatPosts = () => requests.filter((r) => r.method === "POST" && r.path === "/chat");
+const saved = () => JSON.parse(localStorage.getItem(KEY));
+
+test("sending a message posts the newest user message with a clientMessageId and shows the AI reply", async () => {
+  reply("POST", "/chat", () => text("We cover your street."));
+  await mount();
+  await openChat();
+  await submit("Do you cover my street?");
+
+  const [post] = chatPosts();
+  assert.equal(post.body.locale, "en");
+  assert.match(post.body.sessionId, /^[0-9a-f-]{36}$/);
+  assert.deepEqual(post.body.messages.at(-1), { role: "user", content: "Do you cover my street?" });
+  assert.equal(typeof post.body.clientMessageId, "string");
+  assert.ok(post.body.clientMessageId.length >= 1 && post.body.clientMessageId.length <= 128);
+  assert.deepEqual(shown().slice(-2), ["Do you cover my street?", "We cover your street."]);
+  assert.equal(container.querySelector("textarea").value, "");
+
+  const stored = saved();
+  assert.equal(stored.sessionId, post.body.sessionId);
+  assert.equal(stored.started, true);
+  assert.deepEqual(stored.msgs.map((m) => [m.role, m.content]), [
+    ["user", "Do you cover my street?"],
+    ["assistant", "We cover your street."],
+  ]);
+});
+
+test("resending a failed message reuses its clientMessageId, and a new message gets a new one", async () => {
+  reply("POST", "/chat", () => { throw new TypeError("network down"); });
+  reply("POST", "/chat", () => json({ error: "The message could not be passed on" }, 502));
+  reply("POST", "/chat", () => json({ mode: "human" }));
+  reply("POST", "/chat", () => json({ mode: "human" }));
+  await mount();
+  await openChat();
+
+  await submit("Please call me back");
+  assert.ok(shown().includes("Temporary error"));
+  assert.equal(container.querySelector("textarea").value, "Please call me back");
+
+  await submit("Please call me back");
+  assert.equal(container.querySelector("textarea").value, "Please call me back");
+  await submit("Please call me back");
+  assert.ok(shown().includes("Agent joined"));
+
+  await submit("Any news?");
+  const ids = chatPosts().map((r) => r.body.clientMessageId);
+  assert.equal(ids.length, 4);
+  assert.equal(ids[1], ids[0]);
+  assert.equal(ids[2], ids[0]);
+  assert.notEqual(ids[3], ids[0]);
+  assert.deepEqual(saved().msgs.filter((m) => m.role === "user").map((m) => m.content), ["Please call me back", "Any news?"]);
+});
+
+test("a location share between a failed message and its resend keeps the resend's clientMessageId", async () => {
+  Object.defineProperty(navigator, "geolocation", {
+    configurable: true,
+    value: { getCurrentPosition: (success) => success({ coords: { latitude: 11.55, longitude: 104.92, accuracy: 20 }, timestamp: Date.now() }) },
+  });
+  reply("POST", "/chat", () => { throw new TypeError("network down"); });
+  reply("POST", "/chat", () => text("Thanks for the location."));
+  reply("POST", "/chat", () => text("Noted."));
+  await mount({ enableLocation: true, strings: { ...strings, sendLocation: "Share location", myLocation: "My pin" } });
+  await openChat();
+
+  await submit("Please call me back");
+  await act(async () => container.querySelector(".chat-location").click());
+  await settle();
+  await submit("Please call me back");
+  const [first, location, resend] = chatPosts().map((r) => r.body.clientMessageId);
+  assert.ok(chatPosts()[1].body.messages.at(-1).location);
+  assert.notEqual(location, first);
+  assert.equal(resend, first);
+  delete navigator.geolocation;
+});
+
+test("an edited message after a failure is sent as a new message", async () => {
+  reply("POST", "/chat", () => { throw new TypeError("network down"); });
+  reply("POST", "/chat", () => text("Noted."));
+  await mount();
+  await openChat();
+
+  await submit("Call me at 555 0100");
+  await submit("Call me at 555 0199");
+  const [first, second] = chatPosts().map((r) => r.body.clientMessageId);
+  assert.notEqual(second, first);
+});
+
+test("server-sent events switch the mode and add each agent reply once", async () => {
+  reply("POST", "/chat", () => text("Let me check."));
+  await mount();
+  await openChat();
+  await submit("Hello");
+
+  const events = FakeEventSource.instances.at(-1);
+  assert.equal(events.url, `${API}/chat/${saved().sessionId}/events?after=0`);
+
+  await act(async () => events.emit("mode", { mode: "human" }));
+  await settle();
+  assert.ok(shown().includes("Agent joined"));
+  assert.equal(container.querySelector(".chat-head small").textContent, "Connected to staff");
+  assert.equal(container.querySelector(".chat-human"), null);
+
+  await act(async () => {
+    events.emit("message", { content: "Hi, this is Dana." }, "7");
+    events.emit("message", { content: "Hi, this is Dana." }, "7");
+  });
+  await settle();
+  assert.equal(shown().filter((line) => line === "StaffHi, this is Dana.").length, 1);
+  assert.deepEqual(saved().msgs.filter((m) => m.role === "agent"), [
+    { role: "agent", content: "Hi, this is Dana.", id: 7, at: saved().msgs.find((m) => m.role === "agent").at },
+  ]);
+
+  await act(async () => events.emit("mode", { mode: "ai" }));
+  await settle();
+  assert.ok(shown().includes("Agent left"));
+  assert.equal(container.querySelector(".chat-head small").textContent, "Always ready");
+});
+
+test("the human button shows the contact prompt, then switches to a person", async () => {
+  reply("POST", "/chat/handoff", () => json({ mode: "ai", prompt: "Could you share a phone number?" }));
+  reply("POST", "/chat/handoff", () => json({ mode: "human" }));
+  await mount();
+  await openChat();
+
+  await act(async () => container.querySelector(".chat-human").click());
+  await settle();
+  const handoffs = requests.filter((r) => r.path === "/chat/handoff");
+  assert.equal(handoffs.length, 1);
+  assert.deepEqual(Object.keys(handoffs[0].body).sort(), ["locale", "sessionId"]);
+  assert.ok(shown().includes("Could you share a phone number?"));
+
+  await act(async () => container.querySelector(".chat-human").click());
+  await settle();
+  assert.ok(shown().includes("Agent joined"));
+  assert.equal(saved().mode, "human");
+  assert.equal(container.querySelector(".chat-human"), null);
+});
+
+test("a conversation saved by another tab shows up through the storage event", async () => {
+  reply("POST", "/chat", () => text("Hi!"));
+  await mount();
+  await openChat();
+  await submit("Hello");
+
+  const other = saved();
+  other.msgs.push({ role: "user", content: "Sent from the other tab", turnId: "other", at: Date.now() });
+  other.rev = (other.rev ?? 0) + 1;
+  localStorage.setItem(KEY, JSON.stringify(other));
+  await act(async () => window.dispatchEvent(new StorageEvent("storage", { key: KEY })));
+  await settle();
+  assert.equal(shown().at(-1), "Sent from the other tab");
+});

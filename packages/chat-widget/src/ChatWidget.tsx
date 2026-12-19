@@ -247,6 +247,8 @@ export function ChatWidget({
   const locationRequest = useRef<symbol | null>(null);
   const memoryOnly = useRef(false);
   const mutationSeq = useRef(0);
+  // the typed message whose last send was not accepted; sending the same text again is a retry and keeps its clientMessageId
+  const retry = useRef<{ sessionId: string; text: string; id: string } | null>(null);
   const logRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const headerFab = useRef<HTMLButtonElement>(null);
@@ -563,7 +565,15 @@ export function ChatWidget({
       setBusy(false);
       return;
     }
-    const mine: Msg = { role: "user", content: text, turnId: crypto.randomUUID(), ...(location && { isLocation: true }) };
+    const typed = !location && !review;
+    const retried = typed && retry.current?.sessionId === activeSessionId && retry.current.text === text ? retry.current.id : null;
+    const clientMessageId = retried ?? crypto.randomUUID();
+    // a location share or action button in between leaves the typed message's retry in place
+    if (typed) retry.current = null;
+    const keepForRetry = () => {
+      if (typed) retry.current = { sessionId: activeSessionId, text, id: clientMessageId };
+    };
+    const mine: Msg = { role: "user", content: text, turnId: clientMessageId, ...(location && { isLocation: true }) };
     const history = [...current.msgs, mine];
     let assistant: Msg = { role: "assistant", content: "", turnId: mine.turnId };
     setPending({ sessionId: activeSessionId, msgs: current.mode === "human" ? [mine] : [mine, assistant] });
@@ -586,6 +596,7 @@ export function ChatWidget({
         body: JSON.stringify({
           sessionId: activeSessionId,
           locale,
+          clientMessageId,
           // the support team's replies count as the service side, so the AI knows what they said;
           // the API caps every message at MAX_CHARS, so long replies are cut and the chat can go on
           messages: history
@@ -601,7 +612,8 @@ export function ChatWidget({
       const limit = await chatLimitMessage(res);
       if (limit) {
         setFailed(limit);
-        if (!location && !review) setInput(text);
+        if (typed) setInput(text);
+        keepForRetry();
         return;
       }
       if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
@@ -635,8 +647,9 @@ export function ChatWidget({
       setFailed(stringsRef.current.error);
       if (reply) {
         await saveReply();
-      } else if (!accepted && !location && !review) {
+      } else if (!accepted && typed) {
         setInput(text);
+        keepForRetry();
       }
     } finally {
       setPending(null);
