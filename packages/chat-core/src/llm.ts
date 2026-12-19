@@ -1,4 +1,4 @@
-import type { JsonReply, JsonRequest, LlmClient, ModelRequest, StreamEvent, ToolCall, ToolSpec } from "./types.js";
+import type { ChatMessage, JsonReply, JsonRequest, LlmClient, ModelRequest, StreamEvent, ToolCall, ToolSpec } from "./types.js";
 
 const STREAM_TIMEOUT_MS = 25_000;
 
@@ -13,6 +13,7 @@ export type OpenAiClientOptions = {
 
 type ToolCallFragment = {
   index?: number;
+  id?: string;
   function?: { name?: string; arguments?: string };
 };
 
@@ -25,6 +26,25 @@ function toOpenAiTool(tool: ToolSpec) {
       parameters: tool.parameters,
     },
   };
+}
+
+// Assistant tool calls and tool results in OpenAI's format; any other message is sent as it is.
+function toOpenAiMessage(message: ChatMessage) {
+  if (message.role === "tool") {
+    return { role: "tool", tool_call_id: message.tool_call_id, content: message.content };
+  }
+  if (message.role === "assistant" && message.tool_calls?.length) {
+    return {
+      role: "assistant",
+      content: message.content || null,
+      tool_calls: message.tool_calls.map((call) => ({
+        id: call.id,
+        type: "function",
+        function: { name: call.name, arguments: call.args },
+      })),
+    };
+  }
+  return message;
 }
 
 export function createOpenAiClient(options: OpenAiClientOptions): LlmClient {
@@ -43,7 +63,7 @@ export function createOpenAiClient(options: OpenAiClientOptions): LlmClient {
         headers,
         body: JSON.stringify({
           model: options.model,
-          messages: [{ role: "system", content: request.system }, ...request.messages],
+          messages: [{ role: "system", content: request.system }, ...request.messages.map(toOpenAiMessage)],
           stream: true,
           temperature: 0,
           max_tokens: options.maxTokens,
@@ -169,6 +189,7 @@ async function* streamEvents(body: ReadableStream<Uint8Array>, handoffTool?: str
       const fragments = (delta?.tool_calls ?? []) as ToolCallFragment[];
       for (const fragment of fragments) {
         const call = calls.get(fragment.index) ?? { name: "", args: "" };
+        if (fragment.id && !call.id) call.id = fragment.id;
         call.name += fragment.function?.name ?? "";
         call.args += fragment.function?.arguments ?? "";
         calls.set(fragment.index, call);

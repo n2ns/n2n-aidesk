@@ -166,7 +166,7 @@ export function createTurns(ctx: ChatContext) {
 
     const previous = await lastCompletedReply(id);
     const turn: TurnInput = {
-      session, store: ctx.store, siteLocale, language, messages,
+      session, store: ctx.store, llm: ctx.llm, siteLocale, language, messages,
       ...(clientPreviousReply !== undefined ? { clientPreviousReply } : {}),
       lastContent, stored, place, previous, settings, signal, log,
     };

@@ -24,7 +24,15 @@ export type ChatRedis = {
   };
 };
 
-export type ChatMessage = { role: "user" | "assistant"; content: string };
+// A message of the conversation sent to the model. An assistant message may carry the tool calls it made
+// (tool_calls); a "tool" message is the result of one of them (tool_call_id). Plain user and assistant text
+// messages need neither field.
+export type ChatMessage = {
+  role: "user" | "assistant" | "tool";
+  content: string;
+  tool_calls?: ToolCall[];
+  tool_call_id?: string;
+};
 
 // A function the model may call. `parameters` is a JSON Schema object, passed to the model unchanged.
 export type ToolSpec = { name: string; description: string; parameters: Record<string, unknown> };
@@ -35,8 +43,9 @@ export interface ToolProvider {
   call(name: string, args: unknown, signal: AbortSignal): Promise<string>; // 返回给模型的文本结果，失败时抛错
 }
 
-// One complete tool call as the model sent it; `args` is the raw JSON argument text.
-export type ToolCall = { name: string; args: string };
+// One complete tool call as the model sent it; `args` is the raw JSON argument text. `id` is the call's id from the
+// provider (set by createOpenAiClient when the stream carries one), which a "tool" message answers with tool_call_id.
+export type ToolCall = { id?: string; name: string; args: string };
 
 export type StreamEvent =
   | { type: "text"; text: string }
@@ -144,6 +153,8 @@ export type TurnInput = {
   session: TurnSession;
   // the storage of the Chat this turn runs in; a hook that answers the turn itself stores messages through it
   store: ChatStore;
+  // the model client of the Chat this turn runs in, for plugins that make their own requests (for example tool rounds)
+  llm: LlmClient;
   siteLocale: string;
   language: string;
   // recent server-stored history followed by the current customer message

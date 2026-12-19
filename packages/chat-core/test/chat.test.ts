@@ -451,6 +451,33 @@ test("M1: outbox does not head-of-line block another session, guards lease expir
   });
 });
 
+test("plugin hooks reach the chat's model client through turn.llm", { skip: !dbUrl }, async () => {
+  await withSchema(async (pool) => {
+    const seen: unknown[] = [];
+    const app: CustomerChannel = {
+      id: "app",
+      capabilities: { presence: false, asksContactBeforeHandoff: false },
+      deliver: async () => {},
+    };
+    const chat = createChat({
+      db: pool, llm,
+      turn: turnPlugin({
+        beforeModel: async (turn) => {
+          seen.push(turn.llm);
+          return { state: null };
+        },
+      }),
+      customers: [() => app],
+    });
+    const res = await chat.customerMessage({
+      channel: "app", sessionId: randomUUID(), locale: "en", content: "Hi", rateKey: "k", signal: new AbortController().signal,
+    });
+    assert.equal(res.kind, "reply");
+    assert.deepEqual(seen, [llm]);
+    assert.equal(seen[0], llm);
+  });
+});
+
 test("M5: countsTowardDailyLimit receives channel in customerMessage", { skip: !dbUrl }, async () => {
   await withSchema(async (pool) => {
     const seenChannels: unknown[] = [];
