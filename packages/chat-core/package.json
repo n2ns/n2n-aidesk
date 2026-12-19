@@ -37,10 +37,6 @@
       "types": "./dist/events.d.ts",
       "import": "./dist/events.js"
     },
-    "./handoff": {
-      "types": "./dist/handoff.d.ts",
-      "import": "./dist/handoff.js"
-    },
     "./helpers": {
       "types": "./dist/helpers/index.d.ts",
       "import": "./dist/helpers/index.js"
@@ -60,10 +56,6 @@
     "./store": {
       "types": "./dist/store.d.ts",
       "import": "./dist/store.js"
-    },
-    "./turn": {
-      "types": "./dist/turn.d.ts",
-      "import": "./dist/turn.js"
     },
     "./types": {
       "types": "./dist/types.d.ts",

@@ -5,7 +5,10 @@ import { chatContext } from "@n2ns/chat-core/internal";
 import { createRateLimiter } from "@n2ns/chat-core/rate-limit";
 import { createStore } from "@n2ns/chat-core/store";
 import type { ChatDb, ChatRedis } from "@n2ns/chat-core/types";
-import { WEB_INTERNALS, webChannel } from "../dist/index.js";
+import { webChannel } from "../dist/index.js";
+
+// the test-only internals of a web channel (not exported by the package)
+const WEB_INTERNALS = Symbol.for("n2n-chat.web-internals");
 
 type Runtime = { db: any; redis?: any; llm: any; turn: any; handoff: any; channel?: any };
 

@@ -136,8 +136,8 @@ Optional pure functions and plugin factories so a host site can start with just 
 ## Exports
 
 - `@n2ns/chat-core`: `createChat`, `createChatDb`, `createOpenAiClient`, `isNotDelivered`, `DeliveryError`, `DELIVERY_UNKNOWN`, `HANDOFF_UNAVAILABLE` and the public types
-- `@n2ns/chat-core/contact`, `events`, `handoff`, `helpers`, `llm`, `queue`, `rate-limit`, `store`, `turn`, `types`
-- `@n2ns/chat-core/internal`: the internals of a `Chat`, for n2n-chat channel packages only (not a public API)
+- `@n2ns/chat-core/contact`, `events`, `helpers`, `llm`, `queue`, `rate-limit`, `store`, `types`
+- `@n2ns/chat-core/internal`: the internals of a `Chat` (`chatContext`, the session and job locks), the contract between the core and the n2n-chat channel packages only. It is not a public API: it may change in any release without notice or compatibility guarantees, so hosts and third-party code must not use it.
 - `@n2ns/chat-core/migrations/0001_core.sql`, `0002_forward_rejected.sql`, `0003_deliveries.sql`, `0004_web_streams.sql`
 
 ## Testing

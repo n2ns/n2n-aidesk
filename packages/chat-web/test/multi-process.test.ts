@@ -7,7 +7,10 @@ import pg from "pg";
 import { createChat, type Chat } from "@n2ns/chat-core";
 import { chatContext } from "@n2ns/chat-core/internal";
 import type { AgentChannel, CustomerChannel, HandoffPlugin, LlmClient, StreamEvent, TurnPlugin } from "@n2ns/chat-core/types";
-import { WEB_INTERNALS, webChannel } from "../dist/index.js";
+import { webChannel } from "../dist/index.js";
+
+// the test-only internals of a web channel (not exported by the package)
+const WEB_INTERNALS = Symbol.for("n2n-chat.web-internals");
 
 const dbUrl = process.env.CHAT_CORE_TEST_DATABASE_URL;
 const SETTINGS = { ipDaily: 100, sessionDaily: 100, messageMinute: 100, handoffMinute: 100, idleMinutes: 30 };
