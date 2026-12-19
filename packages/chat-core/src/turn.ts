@@ -57,7 +57,7 @@ export function createTurns(ctx: ChatContext) {
       try {
         if (clientMessageId) {
           if (userMessageId === undefined) {
-            userMessageId = await addMessage(id, "user", stored, undefined, false, undefined, clientMessageId);
+            userMessageId = await addMessage(id, "user", stored, undefined, false, place, clientMessageId);
           } else {
             await bindForward(id, userMessageId, clientMessageId);
           }
@@ -120,7 +120,7 @@ export function createTurns(ctx: ChatContext) {
         let startedHandoff: boolean;
         let messageId: number;
         try {
-          messageId = await addMessage(id, "user", stored, undefined, true, undefined, clientMessageId);
+          messageId = await addMessage(id, "user", stored, undefined, true, place, clientMessageId);
           startedHandoff = await handoff(
             id,
             pending.note,
@@ -201,7 +201,7 @@ export function createTurns(ctx: ChatContext) {
 
     let userMessageId: number;
     try {
-      userMessageId = await addMessage(id, "user", stored, undefined, !plugin.keepsPendingAction(turn, state));
+      userMessageId = await addMessage(id, "user", stored, undefined, !plugin.keepsPendingAction(turn, state), place);
     } catch (err) {
       await filtered.return(undefined).catch(() => {});
       throw err;

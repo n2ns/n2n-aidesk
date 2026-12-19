@@ -962,7 +962,8 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
     assert.deepEqual(sentToChat.at(-1), { chatId: 1001, text: "Staff reply one" });
     assert.equal(sentToChat.filter((m) => m.text === "Staff reply one").length, 1);
 
-    // 6. Private Telegram history passes through turn.historyContent so stored map links do not re-enter the model.
+    // 6. Private Telegram history passes through turn.historyContent so stored map links do not re-enter the model
+    // through the customer's earlier messages (the fake model echoes its input, so its own replies may hold them).
     capturedLlmMessages.length = 0;
     const locRes = await postUpdate({
       update_id: 5001,
@@ -983,7 +984,10 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
     });
     assert.equal(followRes.statusCode, 200);
     const followMsgs = capturedLlmMessages.at(-1)!;
-    assert.ok(!JSON.stringify(followMsgs).includes("maps?q="), `Telegram history leaked map URL: ${JSON.stringify(followMsgs)}`);
+    assert.ok(
+      !JSON.stringify(followMsgs.filter((m: { role: string }) => m.role === "user")).includes("maps?q="),
+      `Telegram history leaked map URL: ${JSON.stringify(followMsgs)}`,
+    );
     assert.ok(followMsgs.some((m) => m.role === "user" && m.content === "My location"));
     assert.equal(followMsgs.at(-1)?.content, "How much is 100M?");
     const agentMsgs = sql.all(

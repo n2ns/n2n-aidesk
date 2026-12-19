@@ -361,6 +361,35 @@ test("maxConcurrentModelRequests: model requests above the limit wait their turn
   });
 });
 
+test("a shared location is stored with the customer's message and reaches the model as text", async () => {
+  await withSchema(async (db) => {
+    const seen: string[] = [];
+    const placeLlm: LlmClient = {
+      model: "fake-place",
+      async stream(request) {
+        seen.push(request.messages.at(-1)!.content);
+        return (async function* () { yield { type: "text" as const, text: "Thanks" }; })();
+      },
+      async json() { return { content: "{}", promptTokens: 0, completionTokens: 0 }; },
+    };
+    const app: CustomerChannel = { id: "app", capabilities: { presence: false, asksContactBeforeHandoff: false }, deliver: async () => {} };
+    const chat = createChat({
+      databasePath: db.path, llm: placeLlm, customers: [() => app],
+      turn: turnPlugin({ formatStored: (content, place) => place ? `${content} [${place.latitude},${place.longitude}]` : content }),
+    });
+    const sessionId = randomUUID();
+    const place = { latitude: 11.5564, longitude: 104.9282 };
+    const res = await chat.customerMessage({
+      channel: "app", sessionId, locale: "en", content: "I am here", place, rateKey: "p", signal: new AbortController().signal,
+    });
+    assert.equal(res.kind, "reply");
+    assert.deepEqual(seen, ["I am here [11.5564,104.9282]"]);
+    assert.equal(db.get<{ content: string }>("SELECT content FROM chat_messages WHERE session_id = ? AND role = 'user'", sessionId)!.content, "I am here [11.5564,104.9282]");
+    assert.deepEqual(JSON.parse(db.get<{ shared_location: string }>("SELECT shared_location FROM chat_sessions WHERE id = ?", sessionId)!.shared_location), place);
+    await chat.stop();
+  });
+});
+
 test("plugin hooks reach the chat's model client through turn.llm", async () => {
   await withSchema(async (db) => {
     const seen: unknown[] = [];

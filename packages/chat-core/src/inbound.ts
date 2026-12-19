@@ -153,7 +153,8 @@ export function createInbound(ctx: ChatContext) {
           const text = turn.historyContent ? turn.historyContent(m.content, role) : m.content;
           return { role, content: text.slice(0, MAX_CHARS) };
         }),
-        { role: "user", content },
+        // a shared location reaches the model as text (the stored form: the words with the place and its map link)
+        { role: "user", content: place ? stored : content },
       ];
       const result = await ctx.turns.runAiTurn({
         session,
@@ -192,7 +193,7 @@ export function createInbound(ctx: ChatContext) {
   ): Promise<CustomerMessageResult> {
     let messageId = rejectedId;
     try {
-      messageId ??= await store.addMessage(id, "user", stored, undefined, false, undefined, key);
+      messageId ??= await store.addMessage(id, "user", stored, undefined, false, place, key);
     } catch (err) {
       log.error(err);
       return { kind: "error", statusCode: 502, error: NOT_PASSED_ON };

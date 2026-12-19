@@ -85,7 +85,7 @@ Every staff reply is written together with a row in `chat_deliveries` (one trans
   - Maps stored `agent` rows to `role: "assistant"` in the model context.
   - When the plugin implements `historyContent(content, role)`, applies it to each historical message first (never to the current message).
   - Truncates each historical message `content` to **1000** characters.
-  - Attaches `location` (`place`) only to the current message; when a location is sent, prior history is omitted (`[]`) and only the current message is passed.
+  - A shared location (`place`) belongs only to the current message: the model gets that message in its stored form (`TurnPlugin.formatStored`, the words with the place as text, for example its map link), the place is stored with the message and kept as the session's `shared_location` (which tools get in their call context), and prior history is omitted (`[]`).
   - `TurnInput.clientPreviousReply` is what the channel passes (the web channel: the request's `messages.at(-2)` when its role is `assistant`). It is a read-only hint for plugins that want stricter validation, for example rejecting a confirmation the visitor clicked under an outdated summary. It never reaches the model context or contact extraction, and plugins must never use it to authorize or bypass a check, because the client controls it.
   - Handoff summaries, labels and contact extraction use the most recent 100 stored messages in chronological order. Contact extraction uses customer messages, the saved contact and any current customer reply to the handoff prompt.
 - **Default phone normalization limits**:

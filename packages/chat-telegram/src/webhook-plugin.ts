@@ -583,7 +583,8 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
           const text = turnPlugin.historyContent ? turnPlugin.historyContent(m.content, role) : m.content;
           return { role, content: text.slice(0, MAX_CHARS) };
         }),
-        { role: "user", content },
+        // a shared location reaches the model as text (the stored form: the words with the place and its map link)
+        { role: "user", content: place ? stored : content },
       ];
 
       const result = await runAiTurn({
