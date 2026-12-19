@@ -9,7 +9,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { ChatDb } from "@n2ns/chat-core/types";
 import { getSession, listSessions, type AdminMessageRow, type AdminSessionDetail, type AdminSessionSummary } from "../dist/queries.js";
-import { ChatSessionDetail, ChatSessionList, ChatTranscript } from "../dist/react/index.js";
+import { ChatSessionDetail, ChatSessionList, ChatTranscript, formatAdminTime } from "../dist/react/index.js";
 import { chatAdminRoutes } from "../dist/server.js";
 
 const require = createRequire(import.meta.url);
@@ -294,6 +294,14 @@ test("React admin components render en/zh built-in strings, host slots, and map 
 
   const emptyTranscriptHtml = renderToStaticMarkup(createElement(ChatTranscript, { messages: [], locale: "zh" }));
   assert.ok(emptyTranscriptHtml.includes("该对话暂无消息"));
+});
+
+test("formatAdminTime normalizes underscore locales and falls back to en on invalid tags", () => {
+  const sample = "2026-01-10T08:00:00Z";
+  assert.equal(formatAdminTime(sample, "en_US"), formatAdminTime(sample, "en-US"));
+  assert.equal(formatAdminTime(sample, "zh_CN"), formatAdminTime(sample, "zh-CN"));
+  assert.equal(formatAdminTime(sample, "not a valid locale!!!"), formatAdminTime(sample, "en"));
+  assert.equal(formatAdminTime(sample, ""), formatAdminTime(sample, "en"));
 });
 
 test(

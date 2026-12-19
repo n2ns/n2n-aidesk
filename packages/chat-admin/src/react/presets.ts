@@ -150,7 +150,7 @@ export function resolveAdminStrings(locale = "en", overrides?: PartialChatAdminS
 export function formatAdminTime(value: Date | string, locale = "en", withSeconds = false): string {
   const date = value instanceof Date ? value : new Date(value);
   if (Number.isNaN(date.getTime())) return String(value);
-  return new Intl.DateTimeFormat(locale, {
+  const options: Intl.DateTimeFormatOptions = {
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
@@ -158,5 +158,11 @@ export function formatAdminTime(value: Date | string, locale = "en", withSeconds
     minute: "2-digit",
     ...(withSeconds ? { second: "2-digit" } : {}),
     hour12: false,
-  }).format(date);
+  };
+  const normalized = locale.trim().replace(/_/g, "-") || "en";
+  try {
+    return new Intl.DateTimeFormat(normalized, options).format(date);
+  } catch {
+    return new Intl.DateTimeFormat("en", options).format(date);
+  }
 }
