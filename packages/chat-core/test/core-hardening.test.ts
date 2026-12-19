@@ -331,6 +331,7 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
   let beforeModelHook: TurnPlugin["beforeModel"] | null = null;
   let historyContentHook: ((content: string, role: "user" | "assistant") => string) | null = null;
   let finalizeHook: TurnPlugin["finalize"] | null = null;
+  let countsTowardDailyLimitHook: TurnPlugin["countsTowardDailyLimit"] | null = null;
   let beforeQueryHook: ((sql: string, values?: unknown[]) => Promise<void>) | null = null;
   let failChannelPost = false;
 
@@ -359,6 +360,9 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
   };
 
   const turnPlugin = createBaseTurnPlugin({
+    countsTowardDailyLimit(input) {
+      return countsTowardDailyLimitHook ? countsTowardDailyLimitHook(input) : true;
+    },
     historyContent(content, role) {
       return historyContentHook ? historyContentHook(content, role) : content;
     },
@@ -1258,6 +1262,24 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
       assert.equal((await postUser(randomUUID(), undefined, { latitude: 1, longitude: 2 })).statusCode, 200);
       assert.equal(rateKeys.length, 3);
     });
+    await t.test("countsTowardDailyLimit lets the plugin keep a turn out of the daily counters", async () => {
+      const seen: unknown[] = [];
+      countsTowardDailyLimitHook = (input) => {
+        seen.push(input);
+        return !input.place;
+      };
+      try {
+        assert.equal((await postUser(randomUUID(), undefined, { latitude: 1, longitude: 2 })).statusCode, 200);
+        assert.equal(rateKeys.length, 1);
+        assert.equal((await postUser(randomUUID())).statusCode, 200);
+        assert.equal(rateKeys.length, 3);
+      } finally {
+        countsTowardDailyLimitHook = null;
+      }
+      assert.equal(seen.length, 2);
+      assert.deepEqual((seen[0] as { place?: { latitude: number } }).place?.latitude, 1);
+      assert.equal((seen[1] as { content: string }).content, "test message");
+    });
     await t.test("human messages persist before forwarding and retry once per session", async () => {
       const key = randomUUID();
       for (const thread of ["first", "second"]) {
@@ -1576,6 +1598,16 @@ test("tool calls count when the stream ends with finish_reason stop or without a
     assert.deepEqual(await run(finish, handoffOnly), [{ type: "handoff" }], `finish_reason ${finish}`);
     assert.deepEqual(await run(finish, withLookup), [{ type: "handoff" }, { type: "tools", calls: [{ name: "lookup", args: "{\"q\":1}" }] }]);
   }
+});
+
+test("createOpenAiClient().json() reports a non-2xx status to onHttpError", async t => {
+  const statuses: number[] = [];
+  const client = createOpenAiClient({
+    baseUrl: "https://example.invalid", apiKey: "test", model: "test", maxTokens: 10, onHttpError: (status) => statuses.push(status),
+  });
+  t.mock.method(globalThis, "fetch", async () => new Response("quota", { status: 429 }));
+  await assert.rejects(client.json({ system: "", user: "", maxTokens: 10, timeoutMs: 1000 }, new AbortController().signal), /HTTP 429/);
+  assert.deepEqual(statuses, [429]);
 });
 
 test("tool names are assembled per index before emitting a single handoff and remaining calls", async t => {

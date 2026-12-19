@@ -128,7 +128,8 @@ export async function chatRoutes(app: FastifyInstance) {
       }
       const settings = await turn.settings();
       const language = turn.languageOf(last.content, lang);
-      const countDaily = session?.mode !== "human" && !isPendingHandoffActive(session, settings.idleMinutes);
+      const countDaily = session?.mode !== "human" && !isPendingHandoffActive(session, settings.idleMinutes) &&
+        (turn.countsTowardDailyLimit?.({ content: last.content, place, language }) ?? true);
       const limited = await admitChatRequest({ ip: request.ip, session: id, action: "message", countDaily },
         settings, turn.rateLimit, (message) => request.log.warn(message));
       if (limited) return reply.code(429).header("Retry-After", limited.retryAfter).send(turn.limitNotice(language, limited, settings));

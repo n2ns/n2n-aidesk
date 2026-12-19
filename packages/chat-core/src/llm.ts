@@ -112,6 +112,7 @@ export function createOpenAiClient(options: OpenAiClientOptions): LlmClient {
         signal: AbortSignal.any([signal, AbortSignal.timeout(request.timeoutMs)]),
       });
       if (!response.ok) {
+        options.onHttpError?.(response.status);
         throw Object.assign(new Error(`LLM JSON request returned HTTP ${response.status}`), { status: response.status });
       }
       const result = await response.json();
