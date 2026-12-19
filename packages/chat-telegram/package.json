@@ -46,18 +46,19 @@
       "import": "./dist/alert.js"
     },
     "./migrations/0001_telegram.sql": "./migrations/0001_telegram.sql",
-    "./migrations/0002_inbound_outbox.sql": "./migrations/0002_inbound_outbox.sql"
+    "./migrations/0002_inbound_outbox.sql": "./migrations/0002_inbound_outbox.sql",
+    "./migrations/0003_drop_agent_delivery_columns.sql": "./migrations/0003_drop_agent_delivery_columns.sql"
   },
   "scripts": {
     "build": "tsc",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json",
     "test": "node --test --test-force-exit \"test/*.test.ts\""
   },
   "dependencies": {
     "@n2ns/chat-core": "^0.1.0"
   },
   "peerDependencies": {
-    "fastify": "^5.0.0",
-    "pg": "^8.0.0"
+    "fastify": "^5.0.0"
   },
   "devDependencies": {
     "@n2ns/chat-web": "^0.1.0",

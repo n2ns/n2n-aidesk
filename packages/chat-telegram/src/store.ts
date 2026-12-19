@@ -253,20 +253,24 @@ export function createTelegramStore(db: Pick<ChatDb, "query">, hooks: { bumpSess
     } as ThreadSession;
   }
 
-  // Consume the command even while AI is active so a retry cannot close a later handoff.
+  // Ends the handoff the session has now (read under the session's lock): records the command only when it closed
+  // something, so an update that closed nothing is not taken for a close and a redelivery never closes a later handoff.
   async function closeFromTelegram(session: ThreadSession, updateId: number) {
-    const { rowCount } = await db.query(
-      `WITH received AS (
-         INSERT INTO chat_telegram_closes (session_id, telegram_update_id) VALUES ($1, $2)
+    const { rows } = await db.query<{ closed: boolean }>(
+      `WITH closed AS (
+         UPDATE chat_sessions SET mode='ai', shared_location=NULL, pending_action=NULL, pending_handoff=NULL,
+           human_since=NULL, away_notice=NULL
+         WHERE id=$1 AND mode='human' AND human_since IS NOT DISTINCT FROM $3::timestamptz
+           AND NOT EXISTS (SELECT 1 FROM chat_telegram_closes WHERE telegram_update_id = $2)
+         RETURNING id
+       ), received AS (
+         INSERT INTO chat_telegram_closes (session_id, telegram_update_id) SELECT id, $2 FROM closed
          ON CONFLICT (telegram_update_id) DO NOTHING RETURNING session_id
        )
-       UPDATE chat_sessions SET mode='ai', shared_location=NULL, pending_action=NULL, pending_handoff=NULL,
-         human_since=NULL, away_notice=NULL
-       WHERE id=(SELECT session_id FROM received) AND mode='human' AND mode=$3
-         AND human_since IS NOT DISTINCT FROM $4::timestamptz`,
-      [session.id, updateId, session.mode, session.human_since],
+       SELECT EXISTS (SELECT 1 FROM closed) AS closed`,
+      [session.id, updateId, session.human_since],
     );
-    const closed = rowCount === 1;
+    const closed = rows[0]?.closed === true;
     if (closed) {
       bumpSessionEpoch(session.id);
       hooks.emit({ type: "handoff_closed", sessionId: session.id });

@@ -2,7 +2,7 @@ import type { AgentChannel } from "@n2ns/chat-core/types";
 import type { TelegramBot } from "./bot.js";
 import { purgeTelegramRecords } from "./purge.js";
 
-export { telegramCustomerChannel } from "./customer.js";
+export { telegramCustomerChannel } from "./customer-channel.js";
 
 // Marks the Telegram support-group channel, so the webhook can resume a partly sent forward part by part.
 export const TELEGRAM_AGENT = Symbol.for("n2n-chat.telegram-agent");

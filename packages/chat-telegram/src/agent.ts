@@ -3,7 +3,8 @@ import type { TelegramBot } from "./bot.js";
 import { telegramChannel } from "./channel.js";
 import { TELEGRAM_MIGRATIONS } from "./migrations.js";
 import { resolveNotices, type TelegramSupportNotices } from "./texts.js";
-import { TELEGRAM_ROLE, type TelegramAgentRole, type TelegramWebhook } from "./webhook.js";
+import { TELEGRAM_ROLE, type TelegramAgentRole } from "./roles.js";
+import type { TelegramWebhook } from "./webhook.js";
 
 export type TelegramAgentOptions = {
   // the bot, created with the support group as its chatId
@@ -25,7 +26,7 @@ export function telegramAgent(options: TelegramAgentOptions) {
     throw new Error("telegramAgent: supportChatId must be a non-empty string");
   }
   const role: TelegramAgentRole = {
-    supportChatId: options.supportChatId,
+    supportChatId: options.supportChatId.trim(),
     notices: resolveNotices(options.language, options.notices),
   };
   const base = telegramChannel({ bot: options.bot });

@@ -61,7 +61,7 @@ test("telegramAgent and telegramCustomer share one webhook, use built-in zh text
   });
   const core = (name: string) => readFileSync(new URL(`../../chat-core/migrations/${name}`, import.meta.url), "utf8");
   const own = (name: string) => readFileSync(new URL(`../migrations/${name}`, import.meta.url), "utf8");
-  await pool.query(core("0001_core.sql") + core("0002_forward_rejected.sql") + core("0003_deliveries.sql") + core("0004_web_streams.sql") + own("0001_telegram.sql") + own("0002_inbound_outbox.sql"));
+  await pool.query(core("0001_core.sql") + core("0002_forward_rejected.sql") + core("0003_deliveries.sql") + core("0004_web_streams.sql") + own("0001_telegram.sql") + own("0002_inbound_outbox.sql") + own("0003_drop_agent_delivery_columns.sql"));
   const bot = createTelegramBot({ token: "t", chatId: "-100700" });
   const webhook = telegramWebhook({ bot, secret: "roles-secret" });
   const llm = {
@@ -142,6 +142,7 @@ test("chat.migrate() applies the core and Telegram files once, in order, also wh
     const all = [
       "@n2ns/chat-core/0001_core.sql", "@n2ns/chat-core/0002_forward_rejected.sql", "@n2ns/chat-core/0003_deliveries.sql",
       "@n2ns/chat-core/0004_web_streams.sql", "@n2ns/chat-telegram/0001_telegram.sql", "@n2ns/chat-telegram/0002_inbound_outbox.sql",
+      "@n2ns/chat-telegram/0003_drop_agent_delivery_columns.sql",
     ];
     assert.deepEqual([...first, ...second], all, "each file once, the core's before the Telegram ones");
     assert.deepEqual(await make(pools[0]).migrate(), []);
@@ -216,7 +217,7 @@ test("M3: retryInbound checks attempts so an expired lease cannot clear a newer 
   const core = (name: string) => readFileSync(new URL(`../../chat-core/migrations/${name}`, import.meta.url), "utf8");
   const own = (name: string) => readFileSync(new URL(`../migrations/${name}`, import.meta.url), "utf8");
   try {
-    await pool.query(core("0001_core.sql") + core("0002_forward_rejected.sql") + core("0003_deliveries.sql") + core("0004_web_streams.sql") + own("0001_telegram.sql") + own("0002_inbound_outbox.sql"));
+    await pool.query(core("0001_core.sql") + core("0002_forward_rejected.sql") + core("0003_deliveries.sql") + core("0004_web_streams.sql") + own("0001_telegram.sql") + own("0002_inbound_outbox.sql") + own("0003_drop_agent_delivery_columns.sql"));
     const tgStore = createTelegramStore(pool, { bumpSessionEpoch: () => 1, emit: () => {} });
     await tgStore.storeInbound(7001, { update_id: 7001 });
     const c1 = await tgStore.claimInbound(7001, 5, false);
