@@ -39,7 +39,9 @@ import { createChat, createChatDb } from "@n2ns/chat-core";
 import { webChannel } from "@n2ns/chat-web";
 import { telegramAgent } from "@n2ns/chat-telegram/agent";
 import { telegramCustomer } from "@n2ns/chat-telegram/customer";
+import { telegramWebhook } from "@n2ns/chat-telegram/webhook";
 
+const webhook = telegramWebhook({ bot, secret }); // one POST /telegram/webhook shared by both Telegram roles
 const db = createChatDb(pool); // the pool, routed to the locking connection inside a session's work; use it in plugin code too
 const chat = createChat({
   db,                 // ChatDb: createChatDb(pool) or a bare pg.Pool
@@ -47,8 +49,8 @@ const chat = createChat({
   llm,                // LlmClient, e.g. createOpenAiClient()
   turn,               // TurnPlugin
   handoff,            // HandoffPlugin (required when agent is set)
-  agent: telegramAgent({ bot, supportChatId }),          // optional AgentChannel factory
-  customers: [webChannel(), telegramCustomer({ bot })],  // one or more CustomerChannel factories
+  agent: telegramAgent({ bot, supportChatId, webhook }),          // optional AgentChannel factory
+  customers: [webChannel(), telegramCustomer({ bot, webhook })],  // one or more CustomerChannel factories
   retentionDays: 365, // purge horizon for conversations and channel records
   logger,             // ChatLogger, defaults to console
   onEvent,            // optional, see Events
@@ -84,6 +86,7 @@ interface CustomerChannel {
   start?(): Promise<void>;           // with chat.start() / chat.stop()
   stop?(): Promise<void>;
   purge?(db, retentionDays): Promise<void>; // the channel's own records, in the daily purge
+  readonly migrations?: { package: string; dir: URL }; // the package's SQL files, applied by chat.migrate() after the core's
 }
 
 interface AgentChannel {
@@ -93,6 +96,8 @@ interface AgentChannel {
   post(thread: string, text: string): Promise<void>;       // errors: notDelivered: true when nothing was posted
   postLocation(thread: string, place: Place): Promise<void>;
   readonly routes?: FastifyPluginAsync;
+  purge?(db, retentionDays): Promise<void>; // the channel's own records, in the daily purge
+  readonly migrations?: { package: string; dir: URL }; // the package's SQL files, applied by chat.migrate() after the core's
 }
 ```
 
@@ -103,7 +108,7 @@ interface AgentChannel {
 
 ## Delivery outbox
 
-Every message the core sends to a customer outside the web request that produced it (agent replies, presence notices, handback texts, failure notices) is a row in `chat_deliveries`, written in the same transaction as the message:
+Every staff reply is a row in `chat_deliveries`, written in the same statement as its `chat_messages` row; the delivery worker sends it to the customer outside the request that stored it. Presence notices, idle handback notices and delivery-failure notices go only to the staff thread (`AgentChannel.post`) and are stored in neither table:
 
 | Column | Meaning |
 |---|---|
@@ -165,13 +170,13 @@ An AI turn holds its session connection while it waits for the model, so concurr
 
 ## Telegram
 
-- `telegramAgent({ bot, supportChatId, notices? })` and `telegramCustomer({ bot, texts? })` are independent; a site may use either or both. Built-in `en` and `zh` notices and bot texts; sites override any of them.
+- `telegramAgent({ bot, supportChatId, webhook, language?, notices? })` and `telegramCustomer({ bot, webhook, texts? })` are independent; a site may use either or both. Built-in `en` and `zh` notices and bot texts; sites override any of them.
 - `telegramWebhook({ bot, secret })` is passed to both roles as their `webhook` option and is registered once by whichever role `chat.fastify` registers first; it dispatches support-group updates to the agent role and private-chat updates to the customer role; updates for a disabled role are acknowledged and ignored.
 - The private bot's language fallback uses the turn plugin's `languageOf` and `locales[0]`; no locale is hard-coded.
 
 ## Admin and eval
 
-- `@n2ns/chat-admin/queries`: `listSessions(db, filters)` (locale, mode, channel, text search over contact and messages, date range, page) and `getSession(db, id)` (session, messages, token and model totals). `/server`: `chatAdminRoutes({ prefix, preHandler })` exposing `GET /sessions` and `GET /sessions/:id`; authorization is the host's `preHandler`. `/react`: `ChatSessionList`, `ChatSessionDetail`, `ChatTranscript`, with `en`/`zh` texts and slots for host columns and facts.
+- `@n2ns/chat-admin/queries`: `listSessions(db, filters)` (locale, mode, channel, text search over contact and messages, date range, page) and `getSession(db, id)` (session, messages, token and model totals). `/server`: `chatAdminRoutes({ db, prefix?, preHandler, enrichSessions?, enrichSession? })` exposing `GET /sessions` and `GET /sessions/:id`; authorization is the host's `preHandler`. `/react`: `ChatSessionList`, `ChatSessionDetail`, `ChatTranscript`, with `en`/`zh` texts and slots for host columns and facts.
 - `@n2ns/chat-eval`: `runEvalSuite({ cases, runCase, judge, runs, parallel, only, reportDir })`, `createLlmJudge(llm, options)`, `checks` (`mustInclude`, `mustNotInclude`, `handoff`, `toolCall`, `locale`), multi-turn scenarios, prompt fingerprint, latency percentiles and token totals; exits non-zero when a case fails.
 
 ## Not in 0.1

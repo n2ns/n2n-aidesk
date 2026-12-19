@@ -74,7 +74,7 @@ The stored conversation, for restoring a chat window. Rate limited to 30 request
 
 - `mode`: `"ai"` or `"human"`.
 - `hasEverHuman`: `true` once the session has had a handoff thread, is in human mode, or has a staff message.
-- `messages`: the latest 200 messages, oldest first. `role` is `"user"`, `"assistant"` or `"agent"` (staff, including presence and handback notices); assistant messages that failed or were aborted are left out. `at` is the creation time in milliseconds.
+- `messages`: the latest 200 messages, oldest first. `role` is `"user"`, `"assistant"` or `"agent"` (staff replies; presence, handback and delivery-failure notices go only to the staff thread and are not part of the conversation); assistant messages that failed or were aborted are left out. `at` is the creation time in milliseconds.
 
 `404 {"error": "Unknown chat session"}` when the session does not exist or belongs to another channel.
 
