@@ -29,21 +29,21 @@
       "types": "./dist/bot.d.ts",
       "import": "./dist/bot.js"
     },
-    "./channel": {
-      "types": "./dist/channel.d.ts",
-      "import": "./dist/channel.js"
+    "./agent": {
+      "types": "./dist/agent.d.ts",
+      "import": "./dist/agent.js"
     },
-    "./settings": {
-      "types": "./dist/settings.d.ts",
-      "import": "./dist/settings.js"
-    },
-    "./store": {
-      "types": "./dist/store.d.ts",
-      "import": "./dist/store.js"
+    "./customer": {
+      "types": "./dist/customer.d.ts",
+      "import": "./dist/customer.js"
     },
     "./webhook": {
       "types": "./dist/webhook.d.ts",
       "import": "./dist/webhook.js"
+    },
+    "./alert": {
+      "types": "./dist/alert.d.ts",
+      "import": "./dist/alert.js"
     },
     "./migrations/0001_telegram.sql": "./migrations/0001_telegram.sql",
     "./migrations/0002_inbound_outbox.sql": "./migrations/0002_inbound_outbox.sql"

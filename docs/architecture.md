@@ -165,7 +165,7 @@ An AI turn holds its session connection while it waits for the model, so concurr
 ## Telegram
 
 - `telegramAgent({ bot, supportChatId, notices? })` and `telegramCustomer({ bot, texts? })` are independent; a site may use either or both. Built-in `en` and `zh` notices and bot texts; sites override any of them.
-- `telegramWebhook({ bot, secret })` is registered once by whichever role is enabled and dispatches support-group updates to the agent role and private-chat updates to the customer role; updates for a disabled role are acknowledged and ignored.
+- `telegramWebhook({ bot, secret })` is passed to both roles as their `webhook` option and is registered once by whichever role `chat.fastify` registers first; it dispatches support-group updates to the agent role and private-chat updates to the customer role; updates for a disabled role are acknowledged and ignored.
 - The private bot's language fallback uses the turn plugin's `languageOf` and `locales[0]`; no locale is hard-coded.
 
 ## Admin and eval

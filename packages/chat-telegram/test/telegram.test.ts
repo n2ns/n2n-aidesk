@@ -6,7 +6,7 @@ import pg from "pg";
 import type { CoreChatSettings, HandoffPlugin, LlmClient, TurnPlugin } from "@n2ns/chat-core/types";
 import { createTelegramBot, DEFAULT_TELEGRAM_TIMEOUT_MS } from "../dist/bot.js";
 import { DEFAULT_TELEGRAM_NOTICES, type TelegramBotTexts } from "../dist/settings.js";
-import { telegramWebhook as createTelegramWebhook } from "../dist/webhook.js";
+import { webhookFor as createTelegramWebhook } from "../dist/webhook.js";
 import {
   chat, chatEvents, deliverDue, deliverNow, handoff, purgeTelegramUpdates, retryStoredUpdates, resetTelegramChat, resetWebhookReminders, sessionEpoch, setTelegramChat,
   stopPresence, streamClosed, streamOpened, subscribe, telegramChannel, telegramChat, telegramWebhook, useChatRuntime,

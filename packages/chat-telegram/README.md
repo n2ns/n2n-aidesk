@@ -14,30 +14,44 @@ The package ships compiled ESM (`.js` and `.d.ts` in `dist/`) and its SQL migrat
 
 ## Database Migrations
 
-Apply the `@n2ns/chat-core` migrations first (`0001` to `0003`), then this package's files in order:
+Apply the `@n2ns/chat-core` migrations first (`0001` to `0004`), then this package's files in order:
 
 - [`migrations/0001_telegram.sql`](./migrations/0001_telegram.sql): `chat_telegram_customers`, `chat_telegram_agent_updates`, `chat_telegram_closes`, `chat_telegram_rejections` and `chat_telegram_customer_updates` (`status`, `kind`, `reply`, `sent_parts`, `user_message_id`).
 - [`migrations/0002_inbound_outbox.sql`](./migrations/0002_inbound_outbox.sql) (needs the core's `0003_deliveries.sql`): adds `chat_telegram_inbound` (every webhook update, stored before it is handled), moves staff replies still pending in `chat_telegram_agent_updates` into the core outbox `chat_deliveries` (keeping the parts already sent), and drops that table's delivery columns, so it only records which update became which staff reply.
 
 ## Deployment Requirements
 
-- **Non-empty webhook secret, support group ID, and valid bot**: `telegramWebhook(chat, settings)` validates when it is created that `bot` implements all required methods (`call`, `createTopic`, `editTopic`, `sendToTopic`, `sendToChat`, `sendLocationToTopic`), and that `webhookSecret` and `supportChatId` are non-empty strings. Configure Telegram's `setWebhook` with the exact same `secret_token`.
-- **Multiple processes**: every update is stored and handled once whichever process receives it (the stored update is leased while it is handled), and staff replies are serialized per session through the core. Within a process, updates of one private chat or one topic are handled one after another; reminder cooldowns are kept per process.
-- **Complete `botTexts` for every configured locale**: `botTexts` must provide non-empty strings for all five keys (`welcome`, `unsupported`, `unavailable`, `humanActive`, `myLocation`) across every locale configured in `turn.locales`. `telegramWebhook(chat, settings)` checks the coverage against the chat's `turn.locales` and throws if any locale is missing.
+- **Bot and secret**: `createTelegramBot({ token, chatId, timeoutMs })` from `@n2ns/chat-telegram/bot` (`chatId` is the support group, needed for forum topics only); every Bot API call has a per-request timeout (default `DEFAULT_TELEGRAM_TIMEOUT_MS`, 10,000 ms; a positive integer up to `2147483647`). Configure Telegram's `setWebhook` with the same `secret_token` as the webhook's `secret`.
+- **Support group**: a supergroup with Forum Topics enabled, where the bot may create and edit topics.
+- **Bot texts for every site locale**: the customer role has built-in `en` and `zh` texts (`welcome`, `unsupported`, `unavailable`, `humanActive`, `myLocation`); every other locale of `turn.locales` needs the site's own texts, or creating the chat throws.
+- **Multiple processes**: every update is stored and handled once whichever process receives it (the stored update is leased while it is handled). A private customer's updates, staff replies and `/close` of the same session run in the session's serialized work of the core. Reminder cooldowns are kept per process.
 
 ## Integration
 
-1. **Apply migrations**: Run `@n2ns/chat-core` migrations first, then apply [`migrations/0001_telegram.sql`](./migrations/0001_telegram.sql).
-2. **Create the bot and the settings** passed to `telegramWebhook(chat, settings)`:
-   - `bot`: Created with `createTelegramBot({ token, chatId, timeoutMs })` from `@n2ns/chat-telegram/bot`. Every Bot API call enforces a per-request timeout defaulting to `DEFAULT_TELEGRAM_TIMEOUT_MS` (10,000 ms). `timeoutMs` must be a positive integer <= `2147483647`.
-   - `webhookSecret`: Non-empty secret verified against the `X-Telegram-Bot-Api-Secret-Token` header.
-   - `supportChatId`: Non-empty supergroup chat ID string with Forum Topics enabled.
-   - `botTexts` (required, `TelegramBotTexts`): Localized customer-facing texts for the private Telegram customer bot (`welcome`, `unsupported`, `unavailable`, `humanActive`, `myLocation`), covering every locale in `turn.locales`.
-   - `notices` (optional, `Partial<TelegramSupportNotices>`): Overrides operational notices posted in the support group (`/close`, non-text messages, reopening human mode, anonymous admin reminder, and main-area reminder). The notice for a staff reply that could not be delivered is `HandoffPlugin.staff.deliveryFailed` of the core. Defaults to neutral English via `DEFAULT_TELEGRAM_NOTICES`.
-3. **Wire into core and Fastify**:
-   - Pass `telegramChannel({ bot })` from `@n2ns/chat-telegram/channel` as `createChat({ agent: telegramChannel({ bot }), ... })`. It also purges the Telegram update records older than the chat's `retentionDays` in the daily purge. Its errors follow the core delivery contract: a `TelegramApiError` with a 4xx status (Telegram rejected the request) carries `notDelivered: true`; a 5xx answer, a timeout, a network failure or an error after part of a long message was posted does not.
-   - Pass `telegramCustomerChannel({ bot })` from `@n2ns/chat-telegram/channel` in `createChat({ customers: [...] })`, so staff replies reach Telegram customers through the core outbox.
-   - Register `telegramWebhook(chat, settings)` from `@n2ns/chat-telegram/webhook` on Fastify (`await app.register(telegramWebhook(chat, settings))` mounts `POST /telegram/webhook` and runs the retry sweep of stored updates while the app is up).
+The package has one role per Telegram use; a site uses either or both, with one webhook:
+
+```ts
+import { createTelegramBot } from "@n2ns/chat-telegram/bot";
+import { telegramAgent } from "@n2ns/chat-telegram/agent";
+import { telegramCustomer } from "@n2ns/chat-telegram/customer";
+import { telegramWebhook } from "@n2ns/chat-telegram/webhook";
+
+const bot = createTelegramBot({ token: process.env.TELEGRAM_BOT_TOKEN!, chatId: SUPPORT_CHAT_ID });
+const webhook = telegramWebhook({ bot, secret: process.env.TELEGRAM_WEBHOOK_SECRET! });
+const chat = createChat({
+  // …db, llm, turn, handoff…
+  agent: telegramAgent({ bot, supportChatId: SUPPORT_CHAT_ID, webhook, language: "en" }),
+  customers: [webChannel(), telegramCustomer({ bot, webhook })],
+});
+await app.register(chat.fastify); // mounts POST /telegram/webhook once
+```
+
+1. **Apply migrations**: the `@n2ns/chat-core` migrations first, then this package's (see Database Migrations).
+2. **`telegramAgent({ bot, supportChatId, webhook, language?, notices? })`** (`@n2ns/chat-telegram/agent`): the support group as the staff desk: one forum topic per handed-over conversation, staff answer in the topic and send `/close` to give the conversation back to the AI. `language` picks the built-in `en` or `zh` notices posted in the group (`/close`, non-text messages, reopening human mode, anonymous admin reminder, main-area reminder); `notices` replaces any of them. The notice for a staff reply that could not be delivered is the core's `HandoffPlugin.staff.deliveryFailed`. Its errors follow the core delivery contract: a `TelegramApiError` with a 4xx status (Telegram rejected the request) carries `notDelivered: true`; a 5xx answer, a timeout, a network failure or an error after part of a long message was posted does not.
+3. **`telegramCustomer({ bot, webhook, texts? })`** (`@n2ns/chat-telegram/customer`): private chats with the bot as a customer channel (`"telegram"`): the same AI rules as the web chat (including `TurnPlugin.countsTowardDailyLimit` for the daily limits), location sharing, `/human [note]` to reach staff, and staff replies delivered through the core outbox. `texts` replaces built-in texts per text and locale.
+4. **`telegramWebhook({ bot, secret })`** (`@n2ns/chat-telegram/webhook`): pass the same object to both roles; the first role registered by `chat.fastify` mounts `POST /telegram/webhook` once and runs the retry sweep of stored updates while the app is up. Support-group updates go to the agent role and private-chat updates to the customer role; updates for a role the chat does not have are acknowledged and ignored.
+5. **`telegramAlert({ bot, chatId })`** (`@n2ns/chat-telegram/alert`): a `send(text)` for operations alerts to a chat, for example as `createCooldownAlert({ send })` from `@n2ns/chat-core/helpers`.
+6. The Telegram records (stored updates, private-update records) are purged by the chat's daily purge after `retentionDays`.
 
 ## Delivery Semantics and Concurrency
 
@@ -73,14 +87,14 @@ Inbound private customer updates are tracked in `chat_telegram_customer_updates`
 
 A staff text in a support forum topic is stored with `chat.agentReply(thread, text, "telegram:<update_id>")`: the agent message and its row in the core delivery outbox (`chat_deliveries`) are written in one statement (reopening the session if it was with the AI), and `chat_telegram_agent_updates` records which update became which reply. The request never waits for the customer:
 
-- The outbox sends the reply to a Telegram customer through `telegramCustomerChannel` (with `sent_parts` progress, so a retry continues after the parts already sent) or to an open web chat window through the web channel. Retryable errors (401, 404, 408, 429 with its `retry_after`, 5xx, network/timeout) are retried with backoff; a permanent error (400 or 403) or 24 hours of failures ends the delivery and posts `HandoffPlugin.staff.deliveryFailed` once in the topic (see `@n2ns/chat-core`).
+- The outbox sends the reply to a Telegram customer through the customer role (with `sent_parts` progress, so a retry continues after the parts already sent) or to an open web chat window through the web channel. Retryable errors (401, 404, 408, 429 with its `retry_after`, 5xx, network/timeout) are retried with backoff; a permanent error (400 or 403) or 24 hours of failures ends the delivery and posts `HandoffPlugin.staff.deliveryFailed` once in the topic (see `@n2ns/chat-core`).
 - A redelivered or retried staff update stores nothing new (the update was recorded, or the core already stored a reply with the same key), so a reply is never stored or sent twice and a reopen is never repeated.
 - When the reply reopened the session, the topic is told `reopenedTelegram` or `reopenedWeb`; notices in the support group never fail the update.
 
 ## Exports
 
-- `@n2ns/chat-telegram/bot`, `channel`, `settings`, `store`, `webhook`
-- `@n2ns/chat-telegram/migrations/0001_telegram.sql`
+- `@n2ns/chat-telegram/bot`, `agent`, `customer`, `webhook`, `alert`
+- `@n2ns/chat-telegram/migrations/0001_telegram.sql`, `@n2ns/chat-telegram/migrations/0002_inbound_outbox.sql`
 
 ## Testing
 

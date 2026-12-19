@@ -3,9 +3,10 @@ import type { FastifyInstance } from "fastify";
 import type { Chat } from "@n2ns/chat-core";
 import { chatContext } from "@n2ns/chat-core/internal";
 import type { Place } from "@n2ns/chat-core/store";
-import { isPermanentTelegramError, type SendPartsOptions } from "./bot.js";
+import { isPermanentTelegramError, type SendPartsOptions, type TelegramBot } from "./bot.js";
 import { TELEGRAM_AGENT } from "./channel.js";
 import { resolveTelegramSettings, type TelegramChatSettings } from "./settings.js";
+import type { TelegramBotTexts, TelegramSupportNotices } from "./texts.js";
 import type { ChatLogger, ChatMessage } from "@n2ns/chat-core/types";
 import { createTelegramStore } from "./store.js";
 
@@ -215,7 +216,7 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
 
       const msgNotices = supportNotices();
       if (text && /^\/close(@\w+)?$/.test(text)) {
-        if (await closeFromTelegram(session, updateId)) {
+        if (await ctx.queue.runSerially(session.id, () => closeFromTelegram(session, updateId))) {
           publish(session.id, { type: "mode", mode: "ai" });
           notices.push(() => sendToTopic(threadId, msgNotices.closed));
         }
@@ -245,7 +246,15 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
     for (const sendNotice of notices) await sendNotice().catch((err) => log.error(err));
   }
 
+  // A private update of a known customer runs in the session's serialized work, like staff replies and web messages
+  // of the same session; a first message has no session that anything else could touch yet.
   async function handlePrivateCustomer(msg: TelegramMessage, updateId: number, log: ChatLogger) {
+    const known = await getSessionByTelegramChat(msg.chat.id);
+    if (!known) return handlePrivateCustomerSerialized(msg, updateId, log);
+    return ctx.queue.runSerially(known.id, () => handlePrivateCustomerSerialized(msg, updateId, log));
+  }
+
+  async function handlePrivateCustomerSerialized(msg: TelegramMessage, updateId: number, log: ChatLogger) {
     const chatId = msg.chat.id;
     const previous = privatePending.get(chatId);
     const turn = Promise.withResolvers<void>();
@@ -281,7 +290,8 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
       }
 
       const { turn: turnPlugin } = ctx;
-      const { botTexts } = settings;
+      // private updates reach here only when the customer role (and so its texts) is enabled
+    const botTexts = settings.botTexts!;
       const rawText = msg.text?.trim();
       const place = parseTelegramLocation(msg.location, msg.date);
       const existing = await getSessionByTelegramChat(chatId);
@@ -292,8 +302,8 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
       const fallbackLocale = existing?.locale ?? localeFromCode(msg.from?.language_code);
       const languageSample = startMatch ? undefined : humanMatch ? humanNote : rawText;
       let language = languageSample ? turnPlugin.languageOf(languageSample, fallbackLocale) : fallbackLocale;
-      // Keep non-English session locale when the customer answers an address prompt with a Latin place name (e.g. "Rue de Rivoli").
-      if (existing && languageSample && !humanMatch && language === "en" && fallbackLocale !== "en") {
+      // Keep the session's language when the customer answers a place prompt with a name in another script or language.
+      if (existing && languageSample && !humanMatch && language !== fallbackLocale) {
         const prev = await lastCompletedReply(existing.id);
         if (turnPlugin.askedForPlace(prev)) {
           language = fallbackLocale;
@@ -481,7 +491,13 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
       }
 
       const limited = await ctx.rateLimit.admit(
-        { ip: `tg:${chatId}`, session: session.id, action: "message", countDaily: session.mode !== "human" && !place },
+        {
+          ip: `tg:${chatId}`, session: session.id, action: "message",
+          // the same rule as the web channel: the plugin decides whether a turn counts against the daily limits
+          countDaily: session.mode !== "human" && (turnPlugin.countsTowardDailyLimit?.({
+            content: place ? botTexts.myLocation[language] : rawText!.slice(0, MAX_CHARS), place, language,
+          }) ?? true),
+        },
         limits,
         turnPlugin.rateLimit,
         (warning) => log.warn(warning),
@@ -558,7 +574,7 @@ const SWEEP_MS = 5_000;
 // Every update is stored first (only a failed store answers 500, so Telegram redelivers it) and then handled; a failed
 // handling still answers 200 and is retried from the stored update with backoff, so one failing update never holds up
 // the bot's queue. Staff replies reach customers through the core delivery outbox, never inside this request.
-export function telegramWebhook(chat: object, telegramSettings: TelegramChatSettings) {
+export function webhookFor(chat: object, telegramSettings: TelegramChatSettings) {
   const handlers = createTelegramHandlers(chat, telegramSettings);
   const { handleSupportTopic, handlePrivateCustomer, isSecret, sendToChat, supportNotices, settings, shouldRemindMainArea, ctx, telegramStore } = handlers;
   let sweep: NodeJS.Timeout | undefined;
@@ -579,7 +595,8 @@ export function telegramWebhook(chat: object, telegramSettings: TelegramChatSett
     if (msg.from?.is_bot && !isAnonymousSupportAdmin) return;
 
     if (msg.chat.type === "private") {
-      await handlePrivateCustomer(msg, updateId, log);
+      // a site without the customer role acknowledges private updates and ignores them
+      if (settings.botTexts) await handlePrivateCustomer(msg, updateId, log);
       return;
     }
 
@@ -587,7 +604,7 @@ export function telegramWebhook(chat: object, telegramSettings: TelegramChatSett
     const text = msg.text?.trim();
     if (!msg.message_thread_id || msg.message_thread_id === 1) {
       if (text && !text.startsWith("/") && shouldRemindMainArea()) {
-        await sendToChat(settings.supportChatId, supportNotices().mainAreaReminder).catch((err) => log.error(err));
+        await sendToChat(settings.supportChatId!, supportNotices().mainAreaReminder).catch((err) => log.error(err));
       }
       return;
     }
@@ -658,3 +675,41 @@ export function telegramWebhook(chat: object, telegramSettings: TelegramChatSett
   };
   return Object.assign(plugin, { [TELEGRAM_WEBHOOK_RETRY]: retryDue });
 }
+
+export type TelegramWebhookOptions = {
+  bot: TelegramBot;
+  // compared with the X-Telegram-Bot-Api-Secret-Token header (set the same secret_token in setWebhook)
+  secret: string;
+};
+
+// The Telegram roles of a chat: found on its agent channel and its "telegram" customer channel.
+export const TELEGRAM_ROLE = Symbol.for("n2n-chat.telegram-role");
+export type TelegramAgentRole = { supportChatId: string; notices: TelegramSupportNotices };
+export type TelegramCustomerRole = { botTexts: TelegramBotTexts };
+
+// POST /telegram/webhook for whichever Telegram roles a chat has: pass the same webhook to telegramAgent() and
+// telegramCustomer(); the first of them registered by chat.fastify mounts it, once per chat. Support-group updates go
+// to the agent role and private-chat updates to the customer role; updates for a role the chat does not have are
+// acknowledged and ignored.
+export function telegramWebhook({ bot, secret }: TelegramWebhookOptions) {
+  const mounted = new WeakSet<object>();
+  return {
+    routes(chat: object) {
+      return async (app: FastifyInstance) => {
+        if (mounted.has(chat)) return;
+        mounted.add(chat);
+        const ctx = chatContext(chat);
+        const agent = (ctx.agent as { [TELEGRAM_ROLE]?: TelegramAgentRole } | undefined)?.[TELEGRAM_ROLE];
+        const customer = (ctx.customers.get("telegram") as { [TELEGRAM_ROLE]?: TelegramCustomerRole } | undefined)?.[TELEGRAM_ROLE];
+        await app.register(webhookFor(chat, {
+          bot,
+          webhookSecret: secret,
+          ...(agent ? { supportChatId: agent.supportChatId, notices: agent.notices } : {}),
+          ...(customer ? { botTexts: customer.botTexts } : {}),
+        }));
+      };
+    },
+  };
+}
+
+export type TelegramWebhook = ReturnType<typeof telegramWebhook>;

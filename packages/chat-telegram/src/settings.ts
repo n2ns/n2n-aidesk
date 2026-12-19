@@ -1,40 +1,17 @@
 import type { TelegramBot } from "./bot.js";
+import { DEFAULT_TELEGRAM_NOTICES, type TelegramBotTexts, type TelegramSupportNotices } from "./texts.js";
 
-// Operational notices sent inside the support group (forum topics and main area).
-// Defaults are neutral English; host sites may override any subset via TelegramChatSettings.notices.
-export type TelegramSupportNotices = {
-  closed: string;
-  humanNonText: string;
-  closedNonText: string;
-  reopenedWeb: string;
-  reopenedTelegram: string;
-  anonymousAdminReminder: string;
-  mainAreaReminder: string;
-};
-
-export const DEFAULT_TELEGRAM_NOTICES: Readonly<TelegramSupportNotices> = {
-  closed: "Human support has ended. The AI assistant will handle future messages from this customer.",
-  humanNonText: "Only text messages can be forwarded; the customer did not receive this message.",
-  closedNonText: "Only text messages can be forwarded; the customer did not receive this message. Send a text reply to automatically reopen human support.",
-  reopenedWeb: "Human support has been reopened. Your reply was saved and sent to the customer. Send /close to return to AI.",
-  reopenedTelegram: "Human support has been reopened. Future messages will be handled by staff. Send /close to return to AI.",
-  anonymousAdminReminder: "This reply was sent as an anonymous admin and has been forwarded to the customer. Consider replying under your personal account so the team can see who is handling the conversation.",
-  mainAreaReminder: "Please reply inside the customer's topic. Messages in the main group chat are not sent to customers.",
-};
-
-// Customer-facing texts sent by the private Telegram customer bot, keyed by locale.
-export type TelegramBotTexts = Record<
-  "welcome" | "unsupported" | "unavailable" | "humanActive" | "myLocation",
-  Record<string, string>
->;
+export { DEFAULT_TELEGRAM_NOTICES, type TelegramBotTexts, type TelegramSupportNotices };
 
 // The Telegram side of a chat: the bot, its support group id, the webhook secret, customer-facing private bot texts,
 // and optional group notices, passed to telegramWebhook().
 export type TelegramChatSettings = {
   bot: TelegramBot;
   webhookSecret: string;
-  supportChatId: string;
-  botTexts: TelegramBotTexts;
+  // the support group; without it support-group updates are ignored
+  supportChatId?: string;
+  // without them private-chat updates are ignored
+  botTexts?: TelegramBotTexts;
   notices?: Partial<TelegramSupportNotices>;
 };
 
@@ -116,14 +93,17 @@ export function resolveTelegramSettings(settings: TelegramChatSettings, locales:
   if (typeof settings.webhookSecret !== "string" || settings.webhookSecret.trim().length === 0) {
     throw new Error("Telegram webhookSecret must be a non-empty string");
   }
-  if (typeof settings.supportChatId !== "string" || settings.supportChatId.trim().length === 0) {
+  if (settings.supportChatId !== undefined && (typeof settings.supportChatId !== "string" || settings.supportChatId.trim().length === 0)) {
     throw new Error("Telegram supportChatId must be a non-empty string");
   }
-  const botTexts = validateAndCloneBotTexts(settings.botTexts);
   if (!Array.isArray(locales) || locales.length === 0) {
     throw new Error("Chat turn.locales must be a non-empty array");
   }
-  checkBotTextsCoverage(botTexts, locales);
+  let botTexts: TelegramBotTexts | undefined;
+  if (settings.botTexts !== undefined) {
+    botTexts = validateAndCloneBotTexts(settings.botTexts);
+    checkBotTextsCoverage(botTexts, locales);
+  }
   return {
     bot: settings.bot,
     webhookSecret: settings.webhookSecret,

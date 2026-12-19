@@ -7,7 +7,7 @@ import type { ChatDb } from "@n2ns/chat-core/types";
 import { telegramChannel as createTelegramChannel, telegramCustomerChannel, TELEGRAM_AGENT } from "../dist/channel.js";
 import { resolveTelegramSettings, type ResolvedTelegramChatSettings, type TelegramChatSettings } from "../dist/settings.js";
 import { purgeTelegramRecords } from "../dist/purge.js";
-import { TELEGRAM_WEBHOOK_RETRY, telegramWebhook as createTelegramWebhook } from "../dist/webhook.js";
+import { TELEGRAM_WEBHOOK_RETRY, webhookFor as createTelegramWebhook } from "../dist/webhook.js";
 
 type Runtime = { db?: any; redis?: any; llm?: any; turn?: any; handoff?: any; channel?: any };
 const runtimeFixture: Runtime = {};

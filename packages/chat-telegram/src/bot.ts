@@ -7,7 +7,8 @@ export const DEFAULT_TELEGRAM_TIMEOUT_MS = 10_000;
 
 export type TelegramBotOptions = {
   token: string;
-  chatId: string | number;
+  // the support supergroup (needed for the forum-topic methods only)
+  chatId?: string | number;
   timeoutMs?: number;
 };
 
@@ -65,6 +66,11 @@ export function createTelegramBot({ token, chatId, timeoutMs = DEFAULT_TELEGRAM_
     throw new RangeError(`Telegram bot timeoutMs must be a positive integer <= ${MAX_TIMEOUT_MS}`);
   }
 
+  const groupId = () => {
+    if (chatId === undefined) throw new Error("createTelegramBot: chatId (the support group) is required for forum topics");
+    return chatId;
+  };
+
   // Calls a Bot API method with a per-request timeout; throws on any error reported by Telegram.
   async function call<T>(method: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
     const timeoutSignal = AbortSignal.timeout(timeoutMs);
@@ -92,18 +98,18 @@ export function createTelegramBot({ token, chatId, timeoutMs = DEFAULT_TELEGRAM_
   return {
     call,
     async createTopic(name: string) {
-      const topic = await call<{ message_thread_id: number }>("createForumTopic", { chat_id: chatId, name: name.slice(0, 128) });
+      const topic = await call<{ message_thread_id: number }>("createForumTopic", { chat_id: groupId(), name: name.slice(0, 128) });
       return topic.message_thread_id;
     },
     async editTopic(threadId: number, name: string) {
-      await call("editForumTopic", { chat_id: chatId, message_thread_id: threadId, name: name.slice(0, 128) });
+      await call("editForumTopic", { chat_id: groupId(), message_thread_id: threadId, name: name.slice(0, 128) });
     },
     // Sends text to a topic, split into several messages if it is too long.
     async sendToTopic(threadId: number, text: string, options?: SendPartsOptions) {
       const parts = split(text);
       const start = resolveStartPart(options?.skipParts, parts.length);
       for (let i = start; i < parts.length; i++) {
-        await call("sendMessage", { chat_id: chatId, message_thread_id: threadId, text: parts[i] });
+        await call("sendMessage", { chat_id: groupId(), message_thread_id: threadId, text: parts[i] });
         await options?.onPartSent?.(i + 1);
       }
     },
@@ -119,7 +125,7 @@ export function createTelegramBot({ token, chatId, timeoutMs = DEFAULT_TELEGRAM_
     // Sends a map point to a topic. Telegram takes an accuracy of up to 1500 m; a rougher one is left out.
     async sendLocationToTopic(threadId: number, latitude: number, longitude: number, accuracy?: number) {
       await call("sendLocation", {
-        chat_id: chatId,
+        chat_id: groupId(),
         message_thread_id: threadId,
         latitude,
         longitude,
