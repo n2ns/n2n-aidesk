@@ -16,6 +16,7 @@ n2n-chat provides online AI customer support for websites.
 | Package | Path | Purpose | Dependencies |
 | --- | --- | --- | --- |
 | `@n2ns/chat-core` | [`packages/chat-core`](./packages/chat-core) | `createChat()`: session and message storage, OpenAI-compatible LLM client, single-turn AI orchestration, human handoff, per-session serialization across processes, idle handback, rate limits (Redis or in-process), the delivery outbox, events, the migration runner, the customer and agent channel interfaces, optional `helpers`, and `migrations/` (`0001` to `0004`) | Peer: `pg` (`^8.0.0`) |
+| `@n2ns/chat-tools` | [`packages/chat-tools`](./packages/chat-tools) | Site business-logic `ToolProvider` adapters: Streamable HTTP MCP client (`createMcpToolProvider`) and OpenAPI 3.x HTTP tool adapter (`createOpenApiToolProvider`) with shared-secret Bearer auth, origin pinning, timeouts and response size limits | `@n2ns/chat-core` (`^0.1.0`), `@modelcontextprotocol/sdk` (`^1.32.3`) |
 | `@n2ns/chat-web` | [`packages/chat-web`](./packages/chat-web) | The web customer channel: `POST /chat`, `POST /chat/handoff`, `GET /chat/:sessionId/messages`, the SSE stream `GET /chat/:sessionId/events` ([protocol](./docs/protocol.md)), and web presence notices (left / back / not there) | `@n2ns/chat-core` (`^0.1.0`); Peer: `fastify` (`^5.0.0`) |
 | `@n2ns/chat-telegram` | [`packages/chat-telegram`](./packages/chat-telegram) | Telegram roles: the support supergroup's forum topics as the staff desk (`/agent`), private chats with the bot as a customer channel (`/customer`), one webhook for both (`/webhook`), operations alerts (`/alert`), the Bot API client (`/bot`), built-in `en`/`zh` texts, and `migrations/` (`0001_telegram.sql`, `0002_inbound_outbox.sql`, `0003_drop_agent_delivery_columns.sql`) | `@n2ns/chat-core` (`^0.1.0`); Peer: `fastify` (`^5.0.0`) |
 | `@n2ns/chat-widget` | [`packages/chat-widget`](./packages/chat-widget) | Framework-agnostic React chat widget (`ChatWidget`) with built-in `en`/`zh` texts and overridable CSS variables (`styles.css`) targeting the `@n2ns/chat-web` routes | Peer: `react` (`^19.0.0`), `react-dom` (`^19.0.0`) |
@@ -126,9 +127,97 @@ If a client still calls `POST /chat/handoff` when no `agent` is configured, the 
 
 For a complete runnable local demo using a fake `LlmClient` (no API keys required), `@n2ns/chat-web`, and `@n2ns/chat-embed`, see [`examples/`](./examples).
 
+## Site Business Logic Integration
+
+Each site keeps its own business logic and database; `n2n-chat` reaches them as tools the AI can call during a turn. Install `@n2ns/chat-tools` and pass a `ToolProvider` into `createBasicTurnPlugin({ ..., toolProvider })` (multi-round tool calls run automatically up to `maxToolRounds`, default `5`; tool failures are handed back to the model or turned into a safe fallback reply without returning `502`).
+
+Every request from `@n2ns/chat-tools` sends `Authorization: Bearer <secret>`, pins all requests and redirects to the configured endpoint's origin, requires `https:` (allowing `http:` only for loopback hosts `localhost`, `127.0.0.0/8`, `::1`), and enforces per-request timeouts and response byte limits.
+
+### 1. MCP (Primary)
+
+Expose a Streamable HTTP MCP server from your site and connect with `createMcpToolProvider`:
+
+```ts
+import { createMcpToolProvider } from "@n2ns/chat-tools";
+import { createBasicTurnPlugin } from "@n2ns/chat-core/helpers";
+
+const toolProvider = createMcpToolProvider({
+  url: "https://shop.example.com/mcp/chat",
+  secret: process.env.N2N_CHAT_SECRET!,
+});
+
+const turn = createBasicTurnPlugin({
+  locales: ["en", "zh"],
+  system: "You are Example Store's support assistant.",
+  toolProvider,
+});
+```
+
+### 2. OpenAPI 3.x (Fallback)
+
+If your site does not run an MCP server, expose authenticated HTTP JSON routes described by an OpenAPI 3.x document and connect with `createOpenApiToolProvider` (`document.servers` is ignored and external `$ref` values are rejected so every call stays pinned to `baseUrl`):
+
+```ts
+import { createOpenApiToolProvider } from "@n2ns/chat-tools";
+
+const toolProvider = createOpenApiToolProvider({
+  document: openApiJson,
+  baseUrl: "https://shop.example.com",
+  secret: process.env.N2N_CHAT_SECRET!,
+});
+```
+
+### How a Next.js Site Exposes Tools
+
+In a Next.js App Router project, add a Route Handler (for example `app/api/mcp/route.ts`) that verifies `Authorization: Bearer <secret>` in constant time with `crypto.timingSafeEqual` and delegates to `@modelcontextprotocol/sdk`'s `McpServer` + `WebStandardStreamableHTTPServerTransport`:
+
+```ts
+import { timingSafeEqual } from "node:crypto";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
+import { z } from "zod";
+
+function verifyBearer(req: Request, expected: string): boolean {
+  const header = req.headers.get("authorization") ?? "";
+  if (!expected || !header.startsWith("Bearer ")) return false;
+  const a = Buffer.from(header.slice(7));
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+export async function POST(req: Request) {
+  if (!verifyBearer(req, process.env.N2N_CHAT_SECRET ?? "")) {
+    return Response.json({ error: "Unauthorized" }, { status: 401 });
+  }
+  const server = new McpServer({ name: "my-site", version: "1.0.0" });
+  server.registerTool(
+    "get_order_status",
+    { description: "Look up order status by order ID.", inputSchema: { order_id: z.string() } },
+    async ({ order_id }) => ({
+      content: [{ type: "text", text: JSON.stringify(await findOrder(order_id)) }],
+    }),
+  );
+  const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+  await server.connect(transport);
+  return transport.handleRequest(req);
+}
+```
+
+Alternatively, expose ordinary Next.js Route Handlers (e.g. `app/api/chat-tools/orders/[orderId]/route.ts`) guarded by the same `verifyBearer` check and pass their OpenAPI 3.x document to `createOpenApiToolProvider`.
+
+### How a Laravel Site Exposes Tools
+
+See the runnable Laravel integration example in [`examples/laravel`](./examples/laravel):
+
+- Uses the official `laravel/mcp` package (`Mcp::web('/mcp/chat', SupportChatServer::class)`) with `GetOrderStatusTool` and `CheckProductStockTool`.
+- Protects the endpoint with [`VerifyN2nChatSecret`](./examples/laravel/app/Http/Middleware/VerifyN2nChatSecret.php) using `hash_equals` on `$request->bearerToken()`.
+- Embeds the chat widget via a single `<script>` tag in [`resources/views/layouts/app.blade.php`](./examples/laravel/resources/views/layouts/app.blade.php).
+- For Laravel versions older than 12.41.1, expose standard JSON API routes behind `VerifyN2nChatSecret` and connect via `createOpenApiToolProvider`.
+
 ## Package Relationships
 
-- `@n2ns/chat-core` provides `createChat()`, which returns one `Chat` holding its storage (`chat.store`), per-session queue, live events and background jobs (there is no global runtime), plus the database contract (`ChatDb`), Redis contract (`ChatRedis`), LLM contract (`LlmClient`), and plugin and channel interfaces (`TurnPlugin`, `HandoffPlugin`, `AgentChannel`).
+- `@n2ns/chat-core` provides `createChat()`, which returns one `Chat` holding its storage (`chat.store`), per-session queue, live events and background jobs (there is no global runtime), plus the database contract (`ChatDb`), Redis contract (`ChatRedis`), LLM contract (`LlmClient`), `ToolProvider`, and plugin and channel interfaces (`TurnPlugin`, `HandoffPlugin`, `AgentChannel`).
+- `@n2ns/chat-tools` implements `ToolProvider` for site business logic over MCP Streamable HTTP (`createMcpToolProvider`) and OpenAPI 3.x (`createOpenApiToolProvider`), consumed by `createBasicTurnPlugin` or a custom `TurnPlugin`.
 - `@n2ns/chat-telegram` builds on `@n2ns/chat-core` with one role per Telegram use: the support group as the staff desk (`telegramAgent`, an `AgentChannel`), private chats with the bot as a customer channel (`telegramCustomer`), one `POST /telegram/webhook` for both (`telegramWebhook`), operations alerts (`telegramAlert`) and the Bot API client (`createTelegramBot`).
 - `@n2ns/chat-web` is a customer channel (`webChannel()`, passed as `createChat({ customers })`); its routes call `chat.customerMessage` and `chat.requestHandoff`.
 - `@n2ns/chat-widget` (and `@n2ns/chat-embed`, which bundles it) connects from the browser to the HTTP and SSE endpoints of `@n2ns/chat-web` (`POST /chat`, `POST /chat/handoff`, `GET /chat/:sessionId/messages`, `GET /chat/:sessionId/events`).
@@ -158,6 +247,7 @@ For a complete runnable local demo using a fake `LlmClient` (no API keys require
 
 See each package README for full API and configuration details, and [`docs/architecture.md`](./docs/architecture.md) for the design:
 - [`packages/chat-core/README.md`](./packages/chat-core/README.md)
+- [`packages/chat-tools/README.md`](./packages/chat-tools/README.md)
 - [`packages/chat-web/README.md`](./packages/chat-web/README.md)
 - [`packages/chat-telegram/README.md`](./packages/chat-telegram/README.md)
 - [`packages/chat-widget/README.md`](./packages/chat-widget/README.md)
@@ -171,8 +261,8 @@ Requires Node.js 24 or later. Run everything from the repository root:
 
 ```bash
 npm ci
-npm run build      # all 7 packages in dependency order
-npm run typecheck  # all 7 packages (including tests) and examples
+npm run build      # all 8 packages in dependency order
+npm run typecheck  # all 8 packages (including tests) and examples
 npm test           # unit tests of every package; database tests are skipped
 
 # Full integration tests against 3 empty PostgreSQL databases
