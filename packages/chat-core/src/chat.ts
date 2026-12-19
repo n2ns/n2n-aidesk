@@ -1,6 +1,7 @@
 import type { ChatContext } from "./context.js";
 import { createLiveEvents } from "./events.js";
 import { routedDb, withJobLock, withSessionLock } from "./locks.js";
+import { CORE_MIGRATIONS, migrate, type MigrationSet } from "./migrate.js";
 import { createOutbox } from "./outbox.js";
 import { createHandoffs } from "./handoff.js";
 import { registerContext } from "./internal.js";
@@ -55,6 +56,9 @@ export interface Chat {
   agentReply(thread: string, text: string, idempotencyKey?: string): Promise<AgentReplyResult>;
   // staff ended human support in a thread (serialized per session)
   closeHuman(thread: string): Promise<CloseHumanResult>;
+  // applies the SQL files of the core and of every channel package not yet applied (see n2n_chat_migrations); returns
+  // the files it applied. A host with its own migration tool applies the same files in the same order instead.
+  migrate(): Promise<string[]>;
   // starts the idle handback sweep, the channels and the daily purge
   start(): Promise<void>;
   // ends open SSE streams, waits for in-flight background work and stops timers; does not close the pool or Redis
@@ -123,6 +127,14 @@ export function createChat(options: ChatOptions): Chat {
     requestHandoff: (input) => ctx.inbound.requestHandoff(input),
     agentReply: (thread, text, idempotencyKey) => ctx.inbound.agentReply(thread, text, idempotencyKey),
     closeHuman: (thread) => ctx.inbound.closeHuman(thread),
+    migrate: async () => {
+      const sets: MigrationSet[] = [CORE_MIGRATIONS];
+      for (const channel of [...ctx.customers.values(), ctx.agent]) {
+        const set = channel?.migrations;
+        if (set && !sets.some((s) => s.package === set.package)) sets.push(set);
+      }
+      return migrate(options.db, sets, logger);
+    },
     fastify: Object.assign(async (app: any) => {
       for (const customer of ctx.customers.values()) if (customer.routes) await app.register(customer.routes);
       if (ctx.agent?.routes) await app.register(ctx.agent.routes);

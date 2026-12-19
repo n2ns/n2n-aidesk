@@ -14,7 +14,7 @@ The package ships compiled ESM (`.js` and `.d.ts` in `dist/`) and its SQL migrat
 
 ## Database Migrations
 
-Apply the `@n2ns/chat-core` migrations first (`0001` to `0004`), then this package's files in order:
+`chat.migrate()` applies these files after the core's when a Telegram role is part of the chat. With your own migration tool, apply the `@n2ns/chat-core` migrations first (`0001` to `0004`), then this package's files in order:
 
 - [`migrations/0001_telegram.sql`](./migrations/0001_telegram.sql): `chat_telegram_customers`, `chat_telegram_agent_updates`, `chat_telegram_closes`, `chat_telegram_rejections` and `chat_telegram_customer_updates` (`status`, `kind`, `reply`, `sent_parts`, `user_message_id`).
 - [`migrations/0002_inbound_outbox.sql`](./migrations/0002_inbound_outbox.sql) (needs the core's `0003_deliveries.sql`): adds `chat_telegram_inbound` (every webhook update, stored before it is handled), moves staff replies still pending in `chat_telegram_agent_updates` into the core outbox `chat_deliveries` (keeping the parts already sent), and drops that table's delivery columns, so it only records which update became which staff reply.
@@ -46,7 +46,7 @@ const chat = createChat({
 await app.register(chat.fastify); // mounts POST /telegram/webhook once
 ```
 
-1. **Apply migrations**: the `@n2ns/chat-core` migrations first, then this package's (see Database Migrations).
+1. **Apply migrations**: `await chat.migrate()`, or the `@n2ns/chat-core` files and then this package's with your own tool (see Database Migrations).
 2. **`telegramAgent({ bot, supportChatId, webhook, language?, notices? })`** (`@n2ns/chat-telegram/agent`): the support group as the staff desk: one forum topic per handed-over conversation, staff answer in the topic and send `/close` to give the conversation back to the AI. `language` picks the built-in `en` or `zh` notices posted in the group (`/close`, non-text messages, reopening human mode, anonymous admin reminder, main-area reminder); `notices` replaces any of them. The notice for a staff reply that could not be delivered is the core's `HandoffPlugin.staff.deliveryFailed`. Its errors follow the core delivery contract: a `TelegramApiError` with a 4xx status (Telegram rejected the request) carries `notDelivered: true`; a 5xx answer, a timeout, a network failure or an error after part of a long message was posted does not.
 3. **`telegramCustomer({ bot, webhook, texts? })`** (`@n2ns/chat-telegram/customer`): private chats with the bot as a customer channel (`"telegram"`): the same AI rules as the web chat (including `TurnPlugin.countsTowardDailyLimit` for the daily limits), location sharing, `/human [note]` to reach staff, and staff replies delivered through the core outbox. `texts` replaces built-in texts per text and locale.
 4. **`telegramWebhook({ bot, secret })`** (`@n2ns/chat-telegram/webhook`): pass the same object to both roles; the first role registered by `chat.fastify` mounts `POST /telegram/webhook` once and runs the retry sweep of stored updates while the app is up. Support-group updates go to the agent role and private-chat updates to the customer role; updates for a role the chat does not have are acknowledged and ignored.

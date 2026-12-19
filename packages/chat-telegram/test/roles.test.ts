@@ -120,3 +120,37 @@ test("telegramAgent and telegramCustomer share one webhook, use built-in zh text
     await admin.end();
   }
 });
+
+test("chat.migrate() applies the core and Telegram files once, in order, also when two processes start together", { skip: !dbUrl }, async () => {
+  const schema = `tg_migrate_runner_${Date.now()}`;
+  const admin = new pg.Client({ connectionString: dbUrl });
+  await admin.connect();
+  await admin.query(`CREATE SCHEMA ${schema}`);
+  const pools = [0, 1].map(() => new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` }));
+  const bot = createTelegramBot({ token: "t", chatId: "-1" });
+  const llm = { model: "none", stream: async () => (async function* () {})(), json: async () => ({ content: "{}", promptTokens: 0, completionTokens: 0 }) };
+  const make = (pool: pg.Pool) => {
+    const webhook = telegramWebhook({ bot, secret: "s" });
+    return createChat({
+      db: pool, llm, turn: turnPlugin(["en"], () => true), handoff: handoffPlugin,
+      agent: telegramAgent({ bot, supportChatId: "-1", webhook }), customers: [telegramCustomer({ bot, webhook })],
+    });
+  };
+  try {
+    const [first, second] = await Promise.all(pools.map((pool) => make(pool).migrate()));
+    const all = [
+      "@n2ns/chat-core/0001_core.sql", "@n2ns/chat-core/0002_forward_rejected.sql", "@n2ns/chat-core/0003_deliveries.sql",
+      "@n2ns/chat-core/0004_web_streams.sql", "@n2ns/chat-telegram/0001_telegram.sql", "@n2ns/chat-telegram/0002_inbound_outbox.sql",
+    ];
+    assert.deepEqual([...first, ...second], all, "each file once, the core's before the Telegram ones");
+    assert.deepEqual(await make(pools[0]).migrate(), []);
+    const { rows } = await pools[0].query("SELECT package || '/' || name AS file FROM n2n_chat_migrations ORDER BY applied_at, package, name");
+    assert.deepEqual(rows.map((r) => r.file), all);
+    const { rows: tables } = await pools[0].query("SELECT to_regclass('chat_telegram_inbound') IS NOT NULL AS inbound, to_regclass('chat_web_streams') IS NOT NULL AS streams");
+    assert.deepEqual(tables[0], { inbound: true, streams: true });
+  } finally {
+    for (const pool of pools) await pool.end();
+    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});
+    await admin.end();
+  }
+});

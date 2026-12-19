@@ -1,6 +1,7 @@
 import type { AgentChannel } from "@n2ns/chat-core";
 import type { TelegramBot } from "./bot.js";
 import { telegramChannel } from "./channel.js";
+import { TELEGRAM_MIGRATIONS } from "./migrations.js";
 import { resolveNotices, type TelegramSupportNotices } from "./texts.js";
 import { TELEGRAM_ROLE, type TelegramAgentRole, type TelegramWebhook } from "./webhook.js";
 
@@ -31,5 +32,6 @@ export function telegramAgent(options: TelegramAgentOptions) {
   return (chat: object): AgentChannel => Object.assign(base(chat), {
     [TELEGRAM_ROLE]: role,
     routes: options.webhook.routes(chat),
+    migrations: TELEGRAM_MIGRATIONS,
   });
 }

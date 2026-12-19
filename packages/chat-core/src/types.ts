@@ -323,6 +323,8 @@ export interface CustomerChannel {
   stop?(): Promise<void>;
   // deletes the channel's own records older than the retention horizon (called by the daily purge)
   purge?(db: Pick<ChatDb, "query">, retentionDays: number): Promise<void>;
+  // the channel package's numbered SQL files, applied by chat.migrate() after the core's
+  readonly migrations?: { package: string; dir: URL };
 }
 
 // The staff desk: where conversations handed to a person go. A thread is the channel's own id, kept as text in
@@ -340,4 +342,6 @@ export interface AgentChannel {
   readonly routes?: ChatRoutes;
   // deletes the channel's own records older than the retention horizon (called by the daily purge)
   purge?(db: Pick<ChatDb, "query">, retentionDays: number): Promise<void>;
+  // the channel package's numbered SQL files, applied by chat.migrate() after the core's
+  readonly migrations?: { package: string; dir: URL };
 }

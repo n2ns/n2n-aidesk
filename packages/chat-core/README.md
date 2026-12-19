@@ -16,12 +16,12 @@ The package ships compiled ESM (`.js` and `.d.ts` in `dist/`) and its SQL migrat
 
 SQL files live in [`migrations/`](./migrations): [`migrations/0001_core.sql`](./migrations/0001_core.sql) (`chat_sessions` and `chat_messages`), [`migrations/0002_forward_rejected.sql`](./migrations/0002_forward_rejected.sql) (`chat_messages.forward_rejected_at`, used by human-mode delivery retries), [`migrations/0003_deliveries.sql`](./migrations/0003_deliveries.sql) (`chat_deliveries`, the delivery outbox) and [`migrations/0004_web_streams.sql`](./migrations/0004_web_streams.sql) (`chat_web_streams`, open web chat windows per process). Existing databases apply the newer files on top of the ones they have.
 
-- **New databases**: apply every file in `migrations/` in ascending numeric order.
-- **No built-in runner**: this package does not ship a migration runner. Your host application's migration tool is responsible for executing and tracking which migration files have been applied.
+- **Built-in runner**: `await chat.migrate()` applies the files of `@n2ns/chat-core` and then those of every channel package the chat uses (for example `@n2ns/chat-telegram`) that are not yet recorded in `n2n_chat_migrations(package, name, applied_at)`, each file in its own transaction, under an advisory lock so processes starting together apply every file once. It returns the files it applied.
+- **Your own migration tool**: a host that tracks migrations itself does not call `chat.migrate()` and applies the same files in the same order: the core's `migrations/` in numeric order first, then each channel package's `migrations/` in numeric order. Files are never edited after a release; changes come as new files.
 
 ## Integration
 
-1. **Initialize the database**: apply `migrations/0001_core.sql` (and any subsequent numbered migrations).
+1. **Initialize the database**: `await chat.migrate()` after creating the chat, or apply the SQL files with your own migration tool (see Database Migrations).
 2. **Create the chat**: call `createChat()` from `@n2ns/chat-core` once per site (see [`examples/minimal.ts`](./examples/minimal.ts) in the source repository for a complete, typechecked starter; `examples/` is not included in the npm tarball). There is no global runtime: everything belongs to the returned `Chat`, so one process can run several chats.
    - `db` (`ChatDb`): a `pg.Pool` (`query(text, values)` and `connect()`).
    - `redis` (`ChatRedis`, optional): Redis client exposing `isReady` and `withCommandOptions(...).eval(...)`. Without it, or while it is unavailable or errors, rate limits count in this process with the same minute and daily limits.
