@@ -301,3 +301,21 @@ test("item 5c: without an agent, /human answers the configurable noHuman text, o
   assert.deepEqual(s.sent.map((m) => m.text), ["No staff here.", "No staff here."]);
   assert.equal(TELEGRAM_BOT_TEXTS.noHuman.zh, "当前暂未开启人工客服。");
 });
+
+test("item 6: service messages in a topic (title change, pin, topic closed or reopened) post no notice", { skip: !dbUrl }, async (t) => {
+  const s = await setup(t);
+  await s.humanSession(59);
+  const service = [
+    { forum_topic_edited: { name: "New title" } },
+    { pinned_message: { message_id: 3, date: 1, chat: { id: SUPPORT, type: "supergroup" } } },
+    { forum_topic_closed: {} },
+    { forum_topic_reopened: {} },
+  ];
+  for (const [i, fields] of service.entries()) {
+    assert.equal((await s.post(s.topicMessage(6001 + i, 59, fields))).statusCode, 200);
+  }
+  assert.deepEqual(s.sent, []);
+  // a service message in a private chat is not answered either
+  assert.equal((await s.post(s.privateMessage(6010, 691, { pinned_message: { message_id: 1, date: 1, chat: { id: 691, type: "private" } } }))).statusCode, 200);
+  assert.deepEqual(s.sent, []);
+});
