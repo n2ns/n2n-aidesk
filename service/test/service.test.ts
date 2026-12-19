@@ -238,6 +238,12 @@ test("the records API lists and shows conversations to the admin token only", as
     assert.equal(all.total, 2);
     assert.deepEqual(all.items.map((s: { id: string }) => s.id), [zh, en], "newest activity first");
     assert.equal(all.items[1].messageCount, 2);
+    chatContext(service.chat).db.run(
+      "UPDATE chat_messages SET model = 'm1', prompt_tokens = 120, completion_tokens = 30 WHERE session_id = ? AND role = 'assistant'", en,
+    );
+    const listed = (await get("/admin/sessions", "admin-secret")).json().items[1];
+    assert.equal(listed.firstUserMessage, "Where is 100% of my order_7?");
+    assert.deepEqual(listed.tokens, { prompt: 120, completion: 30 });
     assert.deepEqual((await get("/admin/sessions?locale=zh", "admin-secret")).json().items.map((s: { id: string }) => s.id), [zh]);
     assert.equal((await get("/admin/sessions?mode=human", "admin-secret")).json().total, 0);
     // q matches message text literally (% and _ are not wildcards)
@@ -253,7 +259,9 @@ test("the records API lists and shows conversations to the admin token only", as
       ["user", "Where is 100% of my order_7?"],
       ["assistant", "You said: Where is 100% of my order_7?"],
     ]);
-    assert.deepEqual(one.tokens, { prompt: 0, completion: 0 });
+    assert.deepEqual(one.tokens, { prompt: 120, completion: 30 });
+    assert.equal(one.ip, "127.0.0.1", "the visitor address the conversation started from");
+    assert.deepEqual(one.models, ["m1"]);
     assert.equal((await get(`/admin/sessions/${randomUUID()}`, "admin-secret")).statusCode, 404);
   } finally {
     await service.close();

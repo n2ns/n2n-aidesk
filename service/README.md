@@ -123,8 +123,8 @@ Then fill in the configuration for the site: its origin in `origins`, and, for i
 
 With `adminToken` in the configuration, the site's admin pages can read conversations (`Authorization: Bearer <adminToken>`; no token or a wrong one answers 401; without `adminToken` the routes do not exist):
 
-- `GET /admin/sessions?locale=&mode=ai|human&q=&limit=50&offset=0`: `{ total, items }`, newest activity first; each item has `id`, `channel`, `locale`, `mode`, `createdAt`, `lastMessageAt`, `messageCount`. `q` matches any message text literally; `limit` is at most 200.
-- `GET /admin/sessions/:id`: the conversation with all its messages (`role`, `content`, `status`, `model`, token counts, `staffNote`, `createdAt`) and `tokens: { prompt, completion }`; 404 for an unknown id.
+- `GET /admin/sessions?locale=&mode=ai|human&q=&limit=50&offset=0`: `{ total, items }`, newest activity first; each item has `id`, `channel`, `locale`, `mode`, `createdAt`, `lastMessageAt`, `messageCount`, `firstUserMessage` (the visitor's first message, or null) and `tokens: { prompt, completion }`. `q` matches any message text literally; `limit` is at most 200.
+- `GET /admin/sessions/:id`: the conversation with all its messages (`role`, `content`, `status`, `model`, token counts, `staffNote`, `createdAt`) `tokens: { prompt, completion }`, `ip` (the visitor's address when the conversation started, or null) and `models` (the models that answered, in order of first use); 404 for an unknown id.
 
 ## Events
 

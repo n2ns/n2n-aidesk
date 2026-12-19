@@ -455,16 +455,23 @@ export function createStore(db: ChatDatabase, hooks: { bumpSessionEpoch(sessionI
     }
     const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
     const total = db.get<{ n: number }>(`SELECT count(*) AS n FROM chat_sessions s ${clause}`, ...params)!.n;
-    const items = db.all<{ id: string; channel: string; locale: string; mode: Mode; created_at: number; last_message_at: number; message_count: number }>(
+    const items = db.all<{
+      id: string; channel: string; locale: string; mode: Mode; created_at: number; last_message_at: number; message_count: number;
+      first_user_message: string | null; prompt_tokens: number; completion_tokens: number;
+    }>(
       `SELECT s.id, s.channel, s.locale, s.mode, s.created_at, s.last_message_at,
-         (SELECT count(*) FROM chat_messages m WHERE m.session_id = s.id) AS message_count
+         (SELECT count(*) FROM chat_messages m WHERE m.session_id = s.id) AS message_count,
+         (SELECT u.content FROM chat_messages u WHERE u.session_id = s.id AND u.role = 'user' ORDER BY u.id LIMIT 1) AS first_user_message,
+         (SELECT coalesce(sum(t.prompt_tokens), 0) FROM chat_messages t WHERE t.session_id = s.id) AS prompt_tokens,
+         (SELECT coalesce(sum(t.completion_tokens), 0) FROM chat_messages t WHERE t.session_id = s.id) AS completion_tokens
        FROM chat_sessions s ${clause}
        ORDER BY s.last_message_at DESC, s.id LIMIT ? OFFSET ?`,
       ...params, filter.limit, filter.offset,
     ).map((row) => ({
       id: row.id, channel: row.channel, locale: row.locale, mode: row.mode,
       createdAt: new Date(row.created_at).toISOString(), lastMessageAt: new Date(row.last_message_at).toISOString(),
-      messageCount: row.message_count,
+      messageCount: row.message_count, firstUserMessage: row.first_user_message,
+      tokens: { prompt: row.prompt_tokens, completion: row.completion_tokens },
     }));
     return { total, items };
   }
@@ -473,9 +480,9 @@ export function createStore(db: ChatDatabase, hooks: { bumpSessionEpoch(sessionI
   async function conversationRecord(id: string) {
     const session = db.get<{
       id: string; channel: string; locale: string; mode: Mode; created_at: number; last_message_at: number;
-      handoff_thread: string | null; customer_contact: string | null;
+      handoff_thread: string | null; customer_contact: string | null; ip: string | null;
     }>(
-      "SELECT id, channel, locale, mode, created_at, last_message_at, handoff_thread, customer_contact FROM chat_sessions WHERE id = ?",
+      "SELECT id, channel, locale, mode, created_at, last_message_at, handoff_thread, customer_contact, ip FROM chat_sessions WHERE id = ?",
       id,
     );
     if (!session) return undefined;
@@ -491,6 +498,9 @@ export function createStore(db: ChatDatabase, hooks: { bumpSessionEpoch(sessionI
       id: session.id, channel: session.channel, locale: session.locale, mode: session.mode,
       createdAt: new Date(session.created_at).toISOString(), lastMessageAt: new Date(session.last_message_at).toISOString(),
       handoffThread: session.handoff_thread, customerContact: session.customer_contact,
+      // the visitor's address when the conversation started, and the models that answered, in order of first use
+      ip: session.ip,
+      models: [...new Set(messages.flatMap((m) => (m.model ? [m.model] : [])))],
       messages: messages.map((m) => ({
         id: m.id, role: m.role, content: m.content, status: m.status, model: m.model,
         promptTokens: m.prompt_tokens, completionTokens: m.completion_tokens, staffNote: m.staff_note,
