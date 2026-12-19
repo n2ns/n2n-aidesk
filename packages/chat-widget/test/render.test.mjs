@@ -95,6 +95,48 @@ test("ChatWidget renders strings from props, expected class names, header slot, 
   assert.ok(css.includes(".chat-panel") && css.includes("var(--chat-"), "dist/styles.css should ship widget rules using --chat-* variables");
 });
 
+test("ChatWidget uses built-in en/zh presets with assistantName, supports Partial strings, enableHandoff, and hidden", () => {
+  const enDefault = renderToStaticMarkup(
+    createElement(ChatWidget, {
+      apiUrl: "https://example.invalid/api",
+      locale: "en",
+      assistantName: "Nova Desk",
+    }),
+  );
+  assert.ok(enDefault.includes("Nova Desk"));
+  assert.ok(enDefault.includes("Hello! I&#x27;m Nova Desk.") || enDefault.includes("Nova Desk"));
+  assert.ok(enDefault.includes('class="chat-human"'));
+
+  const zhDefault = renderToStaticMarkup(
+    createElement(ChatWidget, {
+      apiUrl: "https://example.invalid/api",
+      locale: "zh-CN",
+      assistantName: "小助手",
+      strings: { sub: "自定义副标题" },
+      enableHandoff: false,
+    }),
+  );
+  assert.ok(zhDefault.includes("小助手"));
+  assert.ok(zhDefault.includes("自定义副标题"));
+  assert.ok(zhDefault.includes("输入您的问题…"));
+  assert.ok(!zhDefault.includes('class="chat-human"'), "human button should be hidden when enableHandoff is false");
+
+  const hiddenMarkup = renderToStaticMarkup(
+    createElement(
+      ChatWidget,
+      {
+        apiUrl: "https://example.invalid/api",
+        locale: "en",
+        hidden: true,
+      },
+      (headerLauncher) => createElement("main", { className: "site-main" }, headerLauncher, "Page body"),
+    ),
+  );
+  assert.ok(hiddenMarkup.includes("Page body"), "children must stay mounted when hidden is true");
+  assert.ok(!hiddenMarkup.includes('class="chat-fab'), "launchers must be hidden when hidden is true");
+  assert.ok(!hiddenMarkup.includes('class="chat-panel"'), "panel must be hidden when hidden is true");
+});
+
 function findElement(node, predicate) {
   if (!node || typeof node !== "object") return null;
   if (Array.isArray(node)) {

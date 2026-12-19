@@ -7,3 +7,4 @@ export {
   type ChatWidgetIcons,
   type ChatWidgetProps,
 } from "./ChatWidget.js";
+export { defaultChatStrings, resolveChatStrings } from "./presets.js";

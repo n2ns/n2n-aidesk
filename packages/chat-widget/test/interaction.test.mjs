@@ -295,3 +295,39 @@ test("a conversation saved by another tab shows up through the storage event", a
   await settle();
   assert.equal(shown().at(-1), "Sent from the other tab");
 });
+
+test("preset strings work without passing strings prop, enableHandoff hides button, and hidden clears open state", async () => {
+  reply("POST", "/chat", () => text("你好！"));
+  await act(async () => {
+    root.render(createElement(ChatWidget, {
+      apiUrl: API,
+      locale: "zh",
+      assistantName: "演示客服",
+      storageKey: KEY,
+      enableHandoff: false,
+    }));
+  });
+  await settle();
+  await openChat();
+  assert.equal(container.querySelector(".chat-human"), null);
+  assert.equal(container.querySelector("#chat-title").textContent, "演示客服");
+  assert.ok(document.body.classList.contains("chat-open"));
+
+  await submit("在吗");
+  assert.ok(shown().includes("你好！"));
+
+  // Switching to hidden removes launcher/panel and cleans up body.chat-open.
+  await act(async () => {
+    root.render(createElement(ChatWidget, {
+      apiUrl: API,
+      locale: "zh",
+      assistantName: "演示客服",
+      storageKey: KEY,
+      hidden: true,
+    }));
+  });
+  await settle();
+  assert.equal(container.querySelector(".chat-panel"), null);
+  assert.equal(container.querySelector(".chat-fab"), null);
+  assert.equal(document.body.classList.contains("chat-open"), false);
+});

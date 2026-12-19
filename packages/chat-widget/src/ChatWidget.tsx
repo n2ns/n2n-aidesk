@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from "react";
+import { resolveChatStrings } from "./presets.js";
 
 const MAX_HISTORY = 20; // the API accepts at most 20 messages
 const MAX_CHARS = 1000;
@@ -58,11 +59,14 @@ export type ChatWidgetIcons = {
 export type ChatWidgetProps = {
   apiUrl: string;
   locale: string;
-  strings: ChatStrings;
+  strings?: Partial<ChatStrings>;
+  assistantName?: string;
   storageKey?: string;
   onEvent?: ChatEventCallback;
   contact?: ChatContactInfo;
   enableLocation?: boolean;
+  enableHandoff?: boolean;
+  hidden?: boolean;
   actions?: Record<string, ChatActionConfig>;
   icons?: ChatWidgetIcons;
   children?: ReactNode | ((headerLauncher: ReactNode) => ReactNode);
@@ -217,15 +221,19 @@ function DefaultCloseIcon() {
 export function ChatWidget({
   apiUrl,
   locale,
-  strings,
+  strings: stringOverrides,
+  assistantName,
   storageKey = DEFAULT_STORAGE_KEY,
   onEvent,
   contact,
   enableLocation = false,
+  enableHandoff = true,
+  hidden = false,
   actions,
   icons,
   children,
 }: ChatWidgetProps) {
+  const strings = resolveChatStrings(locale, stringOverrides, assistantName, contact?.phone);
   const stringsRef = useRef(strings);
   useEffect(() => {
     stringsRef.current = strings;
@@ -236,6 +244,7 @@ export function ChatWidget({
   }, [actions]);
 
   const [open, setOpen] = useState(false);
+  const isOpen = open && !hidden;
   const [conversation, setConversation] = useState<Saved | null>(null);
   const [pending, setPending] = useState<{ sessionId: string; msgs: Msg[] } | null>(null);
   const { sessionId, mode = "ai", started } = conversation ?? {};
@@ -497,28 +506,30 @@ export function ChatWidget({
   }, [apiUrl, started, sessionId, remember, withMode]);
 
   useEffect(() => {
-    if (open) logRef.current?.scrollTo({ top: logRef.current.scrollHeight });
-  }, [open, conversation?.msgs, pending, failed]);
+    if (isOpen) logRef.current?.scrollTo({ top: logRef.current.scrollHeight });
+  }, [isOpen, conversation?.msgs, pending, failed]);
 
   useEffect(() => {
-    if (open) inputRef.current?.focus();
-  }, [open]);
+    if (isOpen) inputRef.current?.focus();
+  }, [isOpen]);
 
   // Replies from the support team count as unread until the customer has them on screen: the chat window open,
   // in the tab that is in front. A window left open in a tab behind does not mark them read for the other tabs.
   const visible = useSyncExternalStore(onVisibility, pageVisible, () => true);
   const newest = newestReply(savedMsgs);
   const seen = conversation?.seen ?? 0;
-  const unread = open ? 0 : savedMsgs.filter((m) => m.role === "agent" && (m.id ?? 0) > seen).length;
+  const unread = isOpen ? 0 : savedMsgs.filter((m) => m.role === "agent" && (m.id ?? 0) > seen).length;
   useEffect(() => {
-    if (open && visible && sessionId && newest > seen) void remember(sessionId, (saved) => ({ ...saved, seen: newest }), false);
-  }, [open, visible, sessionId, newest, seen, remember]);
+    if (isOpen && visible && sessionId && newest > seen) void remember(sessionId, (saved) => ({ ...saved, seen: newest }), false);
+  }, [isOpen, visible, sessionId, newest, seen, remember]);
 
   // On phones the panel fills the screen. While it is open the page behind does not scroll, and the
   // panel follows the part of the screen that stays visible, so the input is not left under the on-screen keyboard.
   useEffect(() => {
-    if (!open) return;
-    const panel = panelRef.current!, view = window.visualViewport;
+    if (!isOpen) return;
+    const panel = panelRef.current;
+    if (!panel) return;
+    const view = window.visualViewport;
     const fit = () => {
       panel.style.setProperty("--chat-top", `${view!.offsetTop}px`);
       panel.style.setProperty("--chat-height", `${view!.height}px`);
@@ -541,7 +552,7 @@ export function ChatWidget({
       view?.removeEventListener("resize", fit);
       view?.removeEventListener("scroll", fit);
     };
-  }, [open]);
+  }, [isOpen]);
 
   useEffect(() => () => { locationRequest.current = null; }, []);
 
@@ -743,10 +754,10 @@ export function ChatWidget({
       ref={ref}
       type="button"
       className={className}
-      aria-expanded={open}
+      aria-expanded={isOpen}
       aria-controls="chat-panel"
-      aria-label={open ? strings.close : unread ? strings.openUnread(unread) : strings.open}
-      onClick={() => (open ? close() : openChat())}
+      aria-label={isOpen ? strings.close : unread ? strings.openUnread(unread) : strings.open}
+      onClick={() => (isOpen ? close() : openChat())}
     >
       {chatIcon}
       {unread > 0 && <span className="chat-unread">{unread}</span>}
@@ -761,6 +772,10 @@ export function ChatWidget({
       : undefined;
   const pendingAction = pendingActionKey && actions ? actions[pendingActionKey] : null;
 
+  if (hidden) {
+    return <>{typeof children === "function" ? children(null) : children}</>;
+  }
+
   return (
     <>
       {typeof children === "function" ? children(launcher(headerFab, "chat-fab")) : children}
@@ -771,13 +786,15 @@ export function ChatWidget({
         className="chat-panel"
         role="dialog"
         aria-labelledby="chat-title"
-        hidden={!open}
+        hidden={!isOpen}
         onKeyDown={(e) => {
           if (e.key === "Escape") close();
           if (e.key === "Tab" && e.currentTarget.hasAttribute("aria-modal")) {
             const stops = e.currentTarget.querySelectorAll<HTMLElement>("button:not(:disabled), textarea, a[href]");
             const first = stops[0], last = stops[stops.length - 1];
-            if (document.activeElement === (e.shiftKey ? first : last)) {
+            const rootNode = e.currentTarget.getRootNode();
+            const activeElement = "activeElement" in rootNode ? (rootNode as Document | ShadowRoot).activeElement : document.activeElement;
+            if (activeElement === (e.shiftKey ? first : last)) {
               e.preventDefault();
               (e.shiftKey ? last : first).focus();
             }
@@ -789,7 +806,7 @@ export function ChatWidget({
             <strong id="chat-title">{strings.title}</strong>
             <small>{mode === "human" ? strings.subHuman : strings.sub}</small>
           </div>
-          {mode === "ai" && (
+          {enableHandoff && mode === "ai" && (
             <button type="button" className="chat-human" onClick={askForPerson} disabled={busy}>{strings.human}</button>
           )}
           <button type="button" className="chat-x" aria-label={strings.close} onClick={close}>
