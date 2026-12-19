@@ -3,7 +3,6 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import Fastify from "fastify";
-import pg from "pg";
 import { createChat, type LlmClient, type StreamEvent } from "@n2ns/chat-core";
 import { createBasicTurnPlugin } from "@n2ns/chat-core/helpers";
 import { webChannel } from "@n2ns/chat-web";
@@ -33,15 +32,14 @@ function createFakeLlm(): LlmClient {
 }
 
 export async function startExampleServer(options: {
-  connectionString: string;
+  databasePath: string;
   host?: string;
   port?: number;
 }) {
   const host = options.host ?? "127.0.0.1";
   const port = options.port ?? 3000;
-  const db = new pg.Pool({ connectionString: options.connectionString });
   const chat = createChat({
-    db,
+    databasePath: options.databasePath,
     llm: createFakeLlm(),
     turn: createBasicTurnPlugin({
       locales: ["en", "zh"],
@@ -50,7 +48,6 @@ export async function startExampleServer(options: {
     }),
     customers: [webChannel()],
   });
-  await chat.migrate();
 
   const html = readFileSync(join(here, "index.html"), "utf8");
   const embedBundle = readFileSync(require.resolve("@n2ns/chat-embed/chat-embed.js"), "utf8");
@@ -67,20 +64,19 @@ export async function startExampleServer(options: {
     address,
     async close() {
       await app.close();
-      await db.end();
     },
   };
 }
 
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
 if (isMain) {
-  const connectionString = process.env.DATABASE_URL;
-  if (!connectionString) {
-    console.error("Set DATABASE_URL to a PostgreSQL database (for example: postgres:///n2n_chat_demo?host=/var/run/postgresql)");
+  const databasePath = process.env.DATABASE_PATH;
+  if (!databasePath) {
+    console.error("Set DATABASE_PATH to a SQLite database file (for example: /tmp/n2n_chat_demo.db)");
     process.exit(1);
   }
   const port = Number(process.env.PORT ?? 3000);
-  const server = await startExampleServer({ connectionString, port });
+  const server = await startExampleServer({ databasePath, port });
   console.log(`n2n-chat example listening on ${server.address}`);
   for (const sig of ["SIGINT", "SIGTERM"] as const) {
     process.on(sig, () => {

@@ -1,4 +1,5 @@
-import type { ChatDb, ChatEventSink, Place } from "./types.js";
+import type { ChatDatabase } from "./db.js";
+import type { ChatEventSink, Place } from "./types.js";
 
 export type { Place };
 // the id of the customer channel that created the session ("web", "telegram", …)
@@ -28,7 +29,38 @@ export type Session = {
 };
 export type StoredMessage = { id: number; role: "user" | "assistant" | "agent"; content: string };
 
-const SESSION = "id, channel, locale, mode, handoff_thread, shared_location, pending_action->>'version' AS draft_version, customer_contact, pending_handoff, last_message_at";
+const SESSION = "id, channel, locale, mode, handoff_thread, shared_location, pending_action ->> 'version' AS draft_version, customer_contact, pending_handoff, last_message_at";
+
+// A chat_sessions row selected with SESSION, as SQLite returns it.
+export type SessionRow = {
+  id: string;
+  channel: string;
+  locale: string;
+  mode: Mode;
+  handoff_thread: string | null;
+  shared_location: string | null;
+  draft_version: string | number | null;
+  customer_contact: string | null;
+  pending_handoff: string | null;
+  last_message_at: number | null;
+};
+
+const parseJson = (value: string | null) => (value === null ? null : JSON.parse(value));
+
+export function sessionFromRow(row: SessionRow): Session {
+  return {
+    id: row.id,
+    channel: row.channel,
+    locale: row.locale,
+    mode: row.mode,
+    handoff_thread: row.handoff_thread,
+    shared_location: parseJson(row.shared_location),
+    draft_version: row.draft_version === null ? null : String(row.draft_version),
+    customer_contact: row.customer_contact,
+    pending_handoff: parseJson(row.pending_handoff),
+    last_message_at: row.last_message_at === null ? null : new Date(row.last_message_at),
+  };
+}
 
 // asksContact: the session's channel asks for contact details before a handoff (only then a handoff can be pending)
 export function isPendingHandoffActive(
@@ -48,55 +80,60 @@ export function isPendingHandoffActive(
 
 export const AGENT_PAGE_SIZE = 100;
 
-export type Queryable = Pick<ChatDb, "query">;
-export type ChannelPurge = (db: Queryable, retentionDays: number) => Promise<void>;
+export type ChannelPurge = (db: ChatDatabase, retentionDays: number) => Promise<void>;
 export type ChatStore = ReturnType<typeof createStore>;
 
-// The storage functions of one Chat instance, bound to its database (or to a connection that holds a session lock).
-export function createStore(db: Queryable, hooks: { bumpSessionEpoch(sessionId: string): number; emit: ChatEventSink }) {
+const DAY_MS = 86_400_000;
+
+// The storage functions of one Chat instance, bound to its database. Each function is one short transaction.
+export function createStore(db: ChatDatabase, hooks: { bumpSessionEpoch(sessionId: string): number; emit: ChatEventSink }) {
   const { bumpSessionEpoch } = hooks;
   // Creates a web session on its first message; the id comes from the client. The visitor's IP address is kept
   // from that first message only: a later message from another address does not change it.
   // Returns undefined without modifying the row if the id already belongs to a non-web channel.
   async function ensureSession(id: string, locale: string, ip: string | null, channel: Channel = "web"): Promise<Session | undefined> {
-    const { rows } = await db.query<Session & { created: boolean }>(
-      `INSERT INTO chat_sessions (id, channel, locale, ip) VALUES ($1, $4, $2, $3)
-       ON CONFLICT (id) DO UPDATE SET locale = EXCLUDED.locale
-       WHERE chat_sessions.channel = $4
-       RETURNING ${SESSION}, (xmax = 0) AS created`,
-      [id, locale, ip, channel],
-    );
-    const row = rows[0];
-    if (!row) return undefined;
-    const { created, ...session } = row;
-    if (created) hooks.emit({ type: "session_created", sessionId: session.id, channel, locale });
-    return session;
+    const key = id.toLowerCase();
+    const result = db.transaction(() => {
+      const existing = db.get<{ channel: string }>("SELECT channel FROM chat_sessions WHERE id = ?", key);
+      if (existing && existing.channel !== channel) return undefined;
+      if (existing) {
+        db.run("UPDATE chat_sessions SET locale = ? WHERE id = ?", locale, key);
+      } else {
+        const now = Date.now();
+        db.run(
+          "INSERT INTO chat_sessions (id, channel, locale, ip, created_at, last_message_at) VALUES (?, ?, ?, ?, ?, ?)",
+          key, channel, locale, ip, now, now,
+        );
+      }
+      const row = db.get<SessionRow>(`SELECT ${SESSION} FROM chat_sessions WHERE id = ?`, key)!;
+      return { session: sessionFromRow(row), created: !existing };
+    });
+    if (!result) return undefined;
+    if (result.created) hooks.emit({ type: "session_created", sessionId: result.session.id, channel, locale });
+    return result.session;
   }
 
   // The session a handoff thread belongs to.
   async function sessionIdByThread(thread: string): Promise<string | undefined> {
-    const { rows } = await db.query<{ id: string }>("SELECT id FROM chat_sessions WHERE handoff_thread = $1", [thread]);
-    return rows[0]?.id;
+    return db.get<{ id: string }>("SELECT id FROM chat_sessions WHERE handoff_thread = ?", thread)?.id;
   }
 
   async function getSession(id: string): Promise<Session | undefined> {
-    const { rows } = await db.query<Session>(
-      `SELECT ${SESSION} FROM chat_sessions WHERE id = $1`,
-      [id],
-    );
-    return rows[0];
+    const row = db.get<SessionRow>(`SELECT ${SESSION} FROM chat_sessions WHERE id = ?`, id);
+    return row && sessionFromRow(row);
   }
 
   // A correction must invalidate the displayed draft even if the model never answers.
   async function invalidateDraft(id: string, version: string) {
-    await db.query("UPDATE chat_sessions SET pending_action=NULL WHERE id=$1 AND pending_action->>'version'=$2", [id, version]);
+    db.run("UPDATE chat_sessions SET pending_action = NULL WHERE id = ? AND CAST(pending_action ->> 'version' AS TEXT) = ?", id, version);
   }
 
   // human_since and away_notice (see presence.ts) only mean something while a person answers
   async function setMode(id: string, mode: Mode) {
-    await db.query(
-      "UPDATE chat_sessions SET mode = $2, shared_location = NULL, pending_action = NULL, pending_handoff = NULL, human_since = CASE WHEN $2 = 'human' THEN now() END, away_notice = NULL WHERE id = $1",
-      [id, mode],
+    db.run(
+      `UPDATE chat_sessions SET mode = ?, shared_location = NULL, pending_action = NULL, pending_handoff = NULL,
+         human_since = CASE WHEN ? = 'human' THEN ? END, away_notice = NULL WHERE id = ?`,
+      mode, mode, Date.now(), id,
     );
     bumpSessionEpoch(id);
   }
@@ -104,105 +141,98 @@ export function createStore(db: Queryable, hooks: { bumpSessionEpoch(sessionId: 
   // Atomically ends human mode if the session is currently in human mode and has a handoff thread.
   // Returns null if the session does not exist, or { closed, hasThread } otherwise.
   async function closeHumanSession(id: string): Promise<{ closed: boolean; hasThread: boolean; channel: Channel } | null> {
-    const { rows } = await db.query<{ closed: boolean; has_thread: boolean; channel: Channel }>(
-      `WITH target AS (
-         SELECT id, mode, handoff_thread, channel FROM chat_sessions WHERE id = $1 FOR UPDATE
-       ), u AS (
-         UPDATE chat_sessions
-         SET mode = 'ai', shared_location = NULL, pending_action = NULL, pending_handoff = NULL,
-             human_since = NULL, away_notice = NULL
-         WHERE id = (SELECT id FROM target WHERE mode = 'human' AND handoff_thread IS NOT NULL)
-         RETURNING id
-       )
-       SELECT (EXISTS (SELECT 1 FROM u)) AS closed,
-              (target.handoff_thread IS NOT NULL) AS has_thread,
-              target.channel
-       FROM target`,
-      [id],
-    );
-    const row = rows[0];
-    if (!row) return null;
-    if (row.closed) bumpSessionEpoch(id);
-    return { closed: row.closed, hasThread: row.has_thread, channel: row.channel };
+    const row = db.transaction(() => {
+      const target = db.get<{ mode: Mode; handoff_thread: string | null; channel: Channel }>(
+        "SELECT mode, handoff_thread, channel FROM chat_sessions WHERE id = ?", id,
+      );
+      if (!target) return null;
+      const closed = target.mode === "human" && target.handoff_thread !== null;
+      if (closed) {
+        db.run(
+          `UPDATE chat_sessions SET mode = 'ai', shared_location = NULL, pending_action = NULL, pending_handoff = NULL,
+             human_since = NULL, away_notice = NULL WHERE id = ?`,
+          id,
+        );
+      }
+      return { closed, hasThread: target.handoff_thread !== null, channel: target.channel };
+    });
+    if (row?.closed) bumpSessionEpoch(id);
+    return row;
   }
 
-  // Atomically appends an agent reply and reopens the session to human mode if it was in AI mode,
-  // requiring the session to already have a handoff_thread.
+  // Atomically appends an agent reply (with its delivery row) and reopens the session to human mode if it was in AI
+  // mode, requiring the session to already have a handoff_thread.
   // idempotencyKey (stored as client_message_id): a second reply with the same key stores nothing (duplicate).
   async function addAgentReply(
     sessionId: string,
     content: string,
     idempotencyKey?: string,
   ): Promise<{ id: number | null; channel: Channel; reopened: boolean; hasThread: boolean; duplicate: boolean } | null> {
-    const { rows } = await db.query<{ id: string | null; channel: Channel; reopened: boolean; has_thread: boolean; duplicate: boolean }>(
-      `WITH target AS (
-         SELECT id, channel, mode, handoff_thread FROM chat_sessions WHERE id = $1 FOR UPDATE
-       ), m AS (
-         INSERT INTO chat_messages (session_id, role, content, client_message_id)
-         SELECT id, 'agent', $2, $3 FROM target WHERE handoff_thread IS NOT NULL
-         ON CONFLICT (session_id, client_message_id) WHERE client_message_id IS NOT NULL DO NOTHING
-         RETURNING id
-       ), d AS (
-         INSERT INTO chat_deliveries (session_id, message_id, channel)
-         SELECT $1, m.id, target.channel FROM m, target
-       ), s AS (
-         UPDATE chat_sessions
-         SET last_message_at = now(),
-             last_message_id = GREATEST(COALESCE(last_message_id, 0), (SELECT id FROM m)),
-             mode = 'human',
-             shared_location = CASE WHEN mode = 'ai' THEN NULL ELSE shared_location END,
-             pending_action = CASE WHEN mode = 'ai' THEN NULL ELSE pending_action END,
-             pending_handoff = CASE WHEN mode = 'ai' THEN NULL ELSE pending_handoff END,
-             human_since = CASE WHEN mode = 'ai' THEN now() ELSE human_since END,
-             away_notice = CASE WHEN mode = 'ai' THEN NULL ELSE away_notice END
-         WHERE id = $1 AND EXISTS (SELECT 1 FROM m)
-       )
-       SELECT (SELECT id::bigint FROM m) AS id,
-              target.channel,
-              (target.mode = 'ai') AS reopened,
-              (target.handoff_thread IS NOT NULL) AS has_thread,
-              ($3::text IS NOT NULL AND target.handoff_thread IS NOT NULL AND NOT EXISTS (SELECT 1 FROM m)) AS duplicate
-       FROM target`,
-      [sessionId, content, idempotencyKey ?? null],
-    );
-    const row = rows[0];
-    if (!row) return null;
-    if (row.id !== null && row.reopened) bumpSessionEpoch(sessionId);
-    return {
-      id: row.id === null ? null : Number(row.id), channel: row.channel, reopened: row.id !== null && row.reopened,
-      hasThread: row.has_thread, duplicate: row.duplicate,
-    };
+    const row = db.transaction(() => {
+      const target = db.get<{ id: string; channel: Channel; mode: Mode; handoff_thread: string | null }>(
+        "SELECT id, channel, mode, handoff_thread FROM chat_sessions WHERE id = ?", sessionId,
+      );
+      if (!target) return null;
+      const hasThread = target.handoff_thread !== null;
+      const key = idempotencyKey ?? null;
+      let id: number | null = null;
+      if (hasThread && !(key !== null && db.get(
+        "SELECT 1 FROM chat_messages WHERE session_id = ? AND client_message_id = ?", target.id, key,
+      ))) {
+        const now = Date.now();
+        id = db.run(
+          "INSERT INTO chat_messages (session_id, role, content, client_message_id, created_at) VALUES (?, 'agent', ?, ?, ?)",
+          target.id, content, key, now,
+        ).lastInsertRowid;
+        db.run("INSERT INTO chat_deliveries (session_id, message_id, channel) VALUES (?, ?, ?)", target.id, id, target.channel);
+        db.run(
+          `UPDATE chat_sessions
+           SET last_message_at = ?1,
+               last_message_id = max(COALESCE(last_message_id, 0), ?2),
+               shared_location = CASE WHEN mode = 'ai' THEN NULL ELSE shared_location END,
+               pending_action = CASE WHEN mode = 'ai' THEN NULL ELSE pending_action END,
+               pending_handoff = CASE WHEN mode = 'ai' THEN NULL ELSE pending_handoff END,
+               human_since = CASE WHEN mode = 'ai' THEN ?1 ELSE human_since END,
+               away_notice = CASE WHEN mode = 'ai' THEN NULL ELSE away_notice END,
+               mode = 'human'
+           WHERE id = ?3`,
+          now, id, target.id,
+        );
+      }
+      return {
+        id, channel: target.channel, reopened: id !== null && target.mode === "ai", hasThread,
+        duplicate: key !== null && hasThread && id === null,
+      };
+    });
+    if (row?.reopened) bumpSessionEpoch(sessionId);
+    return row;
   }
 
-  // Conditionally inserts an assistant reply only if the session is still in AI mode and last_message_id still matches
-  // this turn's user message. Locks the chat_sessions row with FOR UPDATE so PostgreSQL READ COMMITTED re-evaluates
-  // both mode = 'ai' and last_message_id = $8 against the latest committed row after any concurrent writer commits.
+  // Inserts an assistant reply only if the session is still in AI mode and last_message_id still matches this turn's
+  // user message (checked and written in one transaction).
   async function addAssistantMessageIfAi(
     sessionId: string,
     afterMessageId: number,
     content: string,
     reply: { status: "complete" | "aborted" | "error"; model: string; promptTokens?: number; completionTokens?: number; staffNote?: string },
   ): Promise<number | null> {
-    const { rows } = await db.query<{ id: string }>(
-      `WITH s AS (
-         SELECT id FROM chat_sessions
-         WHERE id = $1 AND mode = 'ai' AND last_message_id = $8
-         FOR UPDATE
-       ), m AS (
-         INSERT INTO chat_messages (session_id, role, content, status, model, prompt_tokens, completion_tokens, staff_note)
-         SELECT s.id, 'assistant', $2, $3, $4, $5, $6, $7
-         FROM s
-         RETURNING id
-       ), u AS (
-         UPDATE chat_sessions
-         SET last_message_at = now(),
-             last_message_id = GREATEST(COALESCE(last_message_id, 0), (SELECT id FROM m))
-         WHERE id = $1 AND EXISTS (SELECT 1 FROM m)
-       )
-       SELECT id::bigint AS id FROM m`,
-      [sessionId, content, reply.status, reply.model, reply.promptTokens ?? null, reply.completionTokens ?? null, reply.staffNote ?? null, afterMessageId],
-    );
-    return rows[0] ? Number(rows[0].id) : null;
+    return db.transaction(() => {
+      const session = db.get<{ id: string }>(
+        "SELECT id FROM chat_sessions WHERE id = ? AND mode = 'ai' AND last_message_id = ?", sessionId, afterMessageId,
+      );
+      if (!session) return null;
+      const now = Date.now();
+      const id = db.run(
+        `INSERT INTO chat_messages (session_id, role, content, status, model, prompt_tokens, completion_tokens, staff_note, created_at)
+         VALUES (?, 'assistant', ?, ?, ?, ?, ?, ?, ?)`,
+        session.id, content, reply.status, reply.model, reply.promptTokens ?? null, reply.completionTokens ?? null, reply.staffNote ?? null, now,
+      ).lastInsertRowid;
+      db.run(
+        "UPDATE chat_sessions SET last_message_at = ?, last_message_id = max(COALESCE(last_message_id, 0), ?) WHERE id = ?",
+        now, id, session.id,
+      );
+      return id;
+    });
   }
 
   // Checks whether a session has left AI mode or recorded any newer message after an in-flight turn's user message.
@@ -210,72 +240,55 @@ export function createStore(db: Queryable, hooks: { bumpSessionEpoch(sessionId: 
     sessionId: string,
     afterMessageId: number,
   ): Promise<{ mode: Mode; advanced: boolean } | undefined> {
-    const { rows } = await db.query<{ mode: Mode; advanced: boolean }>(
-      `SELECT mode,
-              (mode <> 'ai' OR last_message_id IS DISTINCT FROM $2) AS advanced
-       FROM chat_sessions
-       WHERE id = $1`,
-      [sessionId, afterMessageId],
+    const row = db.get<{ mode: Mode; advanced: number }>(
+      "SELECT mode, (mode <> 'ai' OR last_message_id IS NOT ?) AS advanced FROM chat_sessions WHERE id = ?",
+      afterMessageId, sessionId,
     );
-    return rows[0];
+    return row && { mode: row.mode, advanced: row.advanced === 1 };
   }
 
   async function setPendingHandoff(id: string, pending: PendingHandoff | null): Promise<boolean> {
     if (pending === null) {
-      await db.query("UPDATE chat_sessions SET pending_handoff = NULL WHERE id = $1", [id]);
+      db.run("UPDATE chat_sessions SET pending_handoff = NULL WHERE id = ?", id);
       return true;
     }
     const stamped: PendingHandoff = { ...pending, createdAt: pending.createdAt ?? Date.now() };
-    const { rows } = await db.query(
-      `UPDATE chat_sessions
-       SET pending_handoff = $2::jsonb, pending_action = NULL
-       WHERE id = $1 AND mode = 'ai'
-       RETURNING id`,
-      [id, JSON.stringify(stamped)],
-    );
-    return rows.length > 0;
+    return db.run(
+      "UPDATE chat_sessions SET pending_handoff = ?, pending_action = NULL WHERE id = ? AND mode = 'ai'",
+      JSON.stringify(stamped), id,
+    ).changes > 0;
   }
 
   // Clears pending_handoff only if the stored row is still expired, so a stale reader never deletes a fresh handoff written concurrently.
   async function clearExpiredPendingHandoff(id: string, idleMinutes: number): Promise<boolean> {
     const staleBefore = Date.now() - idleMinutes * 60_000;
-    const { rows } = await db.query(
-      `UPDATE chat_sessions
-       SET pending_handoff = NULL
-       WHERE id = $1
-         AND pending_handoff IS NOT NULL
-         AND COALESCE((pending_handoff->>'createdAt')::bigint, (EXTRACT(EPOCH FROM last_message_at) * 1000)::bigint, 0) <= $2
-       RETURNING id`,
-      [id, staleBefore],
-    );
-    return rows.length > 0;
+    return db.run(
+      `UPDATE chat_sessions SET pending_handoff = NULL
+       WHERE id = ? AND pending_handoff IS NOT NULL
+         AND COALESCE(CAST(pending_handoff ->> 'createdAt' AS INTEGER), last_message_at, 0) <= ?`,
+      id, staleBefore,
+    ).changes > 0;
   }
 
-  // Atomically claims a pending handoff while the session is still in AI mode with no active (non-expired) pending handoff.
+  // Claims a pending handoff while the session is still in AI mode with no active (non-expired) pending handoff.
   async function claimPendingHandoff(id: string, pending: PendingHandoff, idleMinutes: number): Promise<boolean> {
     const now = Date.now();
     const stamped: PendingHandoff = { ...pending, createdAt: pending.createdAt ?? now };
     const staleBefore = now - idleMinutes * 60_000;
-    const { rows } = await db.query(
-      `UPDATE chat_sessions
-       SET pending_handoff = $2::jsonb, pending_action = NULL
-       WHERE id = $1 AND mode = 'ai'
-         AND (
-           pending_handoff IS NULL
-           OR COALESCE((pending_handoff->>'createdAt')::bigint, (EXTRACT(EPOCH FROM last_message_at) * 1000)::bigint, 0) <= $3
-         )
-       RETURNING id`,
-      [id, JSON.stringify(stamped), staleBefore],
-    );
-    return rows.length > 0;
+    return db.run(
+      `UPDATE chat_sessions SET pending_handoff = ?, pending_action = NULL
+       WHERE id = ? AND mode = 'ai'
+         AND (pending_handoff IS NULL OR COALESCE(CAST(pending_handoff ->> 'createdAt' AS INTEGER), last_message_at, 0) <= ?)`,
+      JSON.stringify(stamped), id, staleBefore,
+    ).changes > 0;
   }
 
   async function setCustomerContact(id: string, contact: string) {
-    await db.query("UPDATE chat_sessions SET customer_contact = $2 WHERE id = $1", [id, contact]);
+    db.run("UPDATE chat_sessions SET customer_contact = ? WHERE id = ?", contact, id);
   }
 
   async function setThread(id: string, thread: string) {
-    await db.query("UPDATE chat_sessions SET handoff_thread = $2 WHERE id = $1", [id, thread]);
+    db.run("UPDATE chat_sessions SET handoff_thread = ? WHERE id = ?", thread, id);
   }
 
   async function addMessage(
@@ -287,18 +300,23 @@ export function createStore(db: Queryable, hooks: { bumpSessionEpoch(sessionId: 
     place?: Place,
     clientMessageId?: string,
   ) {
-    const { rows } = await db.query<{ id: string }>(
-      `WITH m AS (
-         INSERT INTO chat_messages (session_id, role, content, status, model, prompt_tokens, completion_tokens, staff_note, client_message_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $9, $11) RETURNING id
-       ), s AS (UPDATE chat_sessions SET last_message_at = now(),
-           last_message_id = GREATEST(COALESCE(last_message_id, 0), (SELECT id FROM m)),
-           shared_location = COALESCE($10::jsonb, shared_location),
-           pending_action = CASE WHEN $8 THEN NULL ELSE pending_action END WHERE id = $1)
-       SELECT id::bigint AS id FROM m`,
-      [sessionId, role, content, reply?.status ?? null, reply?.model ?? null, reply?.promptTokens ?? null, reply?.completionTokens ?? null, clearAction, reply?.staffNote ?? null, place ?? null, clientMessageId ?? null],
-    );
-    return Number(rows[0].id);
+    return db.transaction(() => {
+      const now = Date.now();
+      const id = db.run(
+        `INSERT INTO chat_messages (session_id, role, content, status, model, prompt_tokens, completion_tokens, staff_note, client_message_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        sessionId, role, content, reply?.status ?? null, reply?.model ?? null, reply?.promptTokens ?? null, reply?.completionTokens ?? null,
+        reply?.staffNote ?? null, clientMessageId ?? null, now,
+      ).lastInsertRowid;
+      db.run(
+        `UPDATE chat_sessions SET last_message_at = ?, last_message_id = max(COALESCE(last_message_id, 0), ?),
+           shared_location = COALESCE(?, shared_location),
+           pending_action = CASE WHEN ? THEN NULL ELSE pending_action END
+         WHERE id = ?`,
+        now, id, place ? JSON.stringify(place) : null, clearAction, sessionId,
+      );
+      return id;
+    });
   }
 
   // Per-session serialization protects the lookup, and the unique index backs
@@ -306,43 +324,35 @@ export function createStore(db: Queryable, hooks: { bumpSessionEpoch(sessionId: 
   // The stored row for a keyed message: delivered once forwarding was confirmed, rejected when the
   // channel definitely did not post it. Neither means the outcome is unknown.
   async function priorForward(sessionId: string, clientId: string) {
-    const { rows } = await db.query<{ id: string; delivered: boolean; rejected: boolean }>(
+    const row = db.get<{ id: number; delivered: number; rejected: number }>(
       `SELECT id, forwarded_at IS NOT NULL AS delivered, forward_rejected_at IS NOT NULL AS rejected
-       FROM chat_messages WHERE session_id = $1 AND client_message_id = $2`,
-      [sessionId, clientId],
+       FROM chat_messages WHERE session_id = ? AND client_message_id = ?`,
+      sessionId, clientId,
     );
-    const row = rows[0];
-    return row && { id: Number(row.id), delivered: row.delivered, rejected: row.rejected };
+    return row && { id: row.id, delivered: row.delivered === 1, rejected: row.rejected === 1 };
   }
 
   // The channel answered that it did not post this keyed message, so a retry may forward it again.
   async function rejectForward(id: number) {
-    await db.query("UPDATE chat_messages SET forward_rejected_at = now() WHERE id = $1 AND forwarded_at IS NULL", [id]);
+    db.run("UPDATE chat_messages SET forward_rejected_at = ? WHERE id = ? AND forwarded_at IS NULL", Date.now(), id);
   }
 
   // A rejected keyed message whose session left human mode stays stored; its key is freed for a new turn.
   async function releaseForwardKey(id: number) {
-    await db.query("UPDATE chat_messages SET client_message_id = NULL WHERE id = $1", [id]);
+    db.run("UPDATE chat_messages SET client_message_id = NULL WHERE id = ?", id);
   }
 
   // An AI turn already has a stored user message when it switches to human mode.
   async function bindForward(sessionId: string, id: number, clientId: string) {
-    const { rows } = await db.query(
-      "UPDATE chat_messages SET client_message_id = $3 WHERE session_id = $1 AND id = $2 AND role = 'user' RETURNING id",
-      [sessionId, id, clientId],
+    const { changes } = db.run(
+      "UPDATE chat_messages SET client_message_id = ? WHERE session_id = ? AND id = ? AND role = 'user'",
+      clientId, sessionId, id,
     );
-    if (!rows.length) throw new Error("Missing customer message for handoff");
+    if (!changes) throw new Error("Missing customer message for handoff");
   }
 
   async function confirmForward(id: number) {
-    await db.query("UPDATE chat_messages SET forwarded_at = now(), forward_rejected_at = NULL WHERE id = $1", [id]);
-  }
-
-  type MessageRow = Omit<StoredMessage, "id"> & { id: string };
-
-  function numericId<T extends MessageRow>(row: T) {
-    const { id, ...rest } = row;
-    return { ...rest, id: Number(id) };
+    db.run("UPDATE chat_messages SET forwarded_at = ?, forward_rejected_at = NULL WHERE id = ?", Date.now(), id);
   }
 
   function listHandoffMessages(sessionId: string) {
@@ -350,86 +360,80 @@ export function createStore(db: Queryable, hooks: { bumpSessionEpoch(sessionId: 
   }
 
   async function listMessages(sessionId: string, limit?: number) {
-    const { rows } = await db.query<MessageRow & { staff_note: string | null }>(
-      `SELECT id::bigint AS id, role, content, staff_note FROM (
-         SELECT id, role, content, staff_note FROM chat_messages WHERE session_id = $1 ORDER BY id DESC LIMIT $2
-       ) recent ORDER BY id`,
-      [sessionId, limit ?? null],
-    );
-    return rows.map(numericId);
+    return db.all<StoredMessage & { staff_note: string | null }>(
+      `SELECT id, role, content, staff_note FROM (
+         SELECT id, role, content, staff_note FROM chat_messages WHERE session_id = ? ORDER BY id DESC LIMIT ?
+       ) ORDER BY id`,
+      sessionId, limit ?? -1,
+    ).map((row) => ({ ...row }));
   }
 
   // Returns the newest N stored messages in chronological order (for supplying context to the model),
   // excluding failed or aborted assistant rows (such as "(no text)").
   async function listRecentMessages(sessionId: string, limit: number) {
-    const { rows } = await db.query<MessageRow>(
-      `SELECT id::bigint AS id, role, content FROM (
+    return db.all<StoredMessage>(
+      `SELECT id, role, content FROM (
          SELECT id, role, content FROM chat_messages
-         WHERE session_id = $1 AND (role <> 'assistant' OR status = 'complete')
-         ORDER BY id DESC LIMIT $2
-       ) recent ORDER BY id ASC`,
-      [sessionId, limit],
-    );
-    return rows.map(numericId);
+         WHERE session_id = ? AND (role <> 'assistant' OR status = 'complete')
+         ORDER BY id DESC LIMIT ?
+       ) ORDER BY id ASC`,
+      sessionId, limit,
+    ).map((row) => ({ ...row }));
   }
 
   // Returns up to the newest `limit` non-error messages (user, complete assistant, agent) in chronological order.
   async function listPublicMessages(sessionId: string, limit = 200) {
-    const { rows } = await db.query<MessageRow & { created_at: Date }>(
-      `SELECT id::bigint AS id, role, content, created_at FROM (
-         SELECT id, role, content, created_at
-         FROM chat_messages
-         WHERE session_id = $1 AND (role <> 'assistant' OR status = 'complete')
-         ORDER BY id DESC
-         LIMIT $2
-       ) recent
-       ORDER BY id ASC`,
-      [sessionId, limit],
-    );
-    return rows.map(numericId);
+    return db.all<StoredMessage & { created_at: number }>(
+      `SELECT id, role, content, created_at FROM (
+         SELECT id, role, content, created_at FROM chat_messages
+         WHERE session_id = ? AND (role <> 'assistant' OR status = 'complete')
+         ORDER BY id DESC LIMIT ?
+       ) ORDER BY id ASC`,
+      sessionId, limit,
+    ).map((row) => ({ ...row, created_at: new Date(row.created_at) }));
   }
 
-  async function lastCompletedReply(sessionId: string) {
-    const { rows } = await db.query(
+  async function lastCompletedReply(sessionId: string): Promise<string | null> {
+    const row = db.get<{ content: string | null }>(
       `SELECT CASE WHEN role = 'assistant' AND status = 'complete' THEN content END AS content
-       FROM chat_messages WHERE session_id = $1 ORDER BY id DESC LIMIT 1`,
-      [sessionId],
+       FROM chat_messages WHERE session_id = ? ORDER BY id DESC LIMIT 1`,
+      sessionId,
     );
-    return rows[0]?.content ?? null;
+    return row?.content ?? null;
   }
 
   async function agentMessagesAfter(sessionId: string, afterId: number) {
-    const { rows } = await db.query<MessageRow>(
-      "SELECT id::bigint AS id, role, content FROM chat_messages WHERE session_id = $1 AND role = 'agent' AND id > $2 ORDER BY id LIMIT $3",
-      [sessionId, afterId, AGENT_PAGE_SIZE],
-    );
-    return rows.map(numericId);
+    return db.all<StoredMessage>(
+      "SELECT id, role, content FROM chat_messages WHERE session_id = ? AND role = 'agent' AND id > ? ORDER BY id LIMIT ?",
+      sessionId, afterId, AGENT_PAGE_SIZE,
+    ).map((row) => ({ ...row }));
   }
 
   // The staff messages after afterId that open chat windows may show, oldest first: those whose delivery was sent
   // (or that have no delivery row), plus inFlight, the ones being delivered right now. The outbox delivers a
   // session's rows strictly in order, so a message is never returned while an earlier one is still pending.
   async function deliveredAgentMessagesAfter(sessionId: string, afterId: number, inFlight: readonly number[] = []) {
-    const { rows } = await db.query<MessageRow>(
-      `SELECT m.id::bigint AS id, m.role, m.content FROM chat_messages m
-       WHERE m.session_id = $1 AND m.role = 'agent' AND m.id > $2
-         AND (m.id = ANY($3::bigint[])
+    return db.all<StoredMessage>(
+      `SELECT m.id, m.role, m.content FROM chat_messages m
+       WHERE m.session_id = ? AND m.role = 'agent' AND m.id > ?
+         AND (m.id IN (SELECT value FROM json_each(?))
            OR NOT EXISTS (SELECT 1 FROM chat_deliveries d WHERE d.message_id = m.id AND d.status <> 'sent'))
-       ORDER BY m.id LIMIT $4`,
-      [sessionId, afterId, [...inFlight], AGENT_PAGE_SIZE],
-    );
-    return rows.map(numericId);
+       ORDER BY m.id LIMIT ?`,
+      sessionId, afterId, JSON.stringify([...inFlight]), AGENT_PAGE_SIZE,
+    ).map((row) => ({ ...row }));
   }
 
   // Expire messages even in long-running chats. A ticket can outlive its chat.
   async function purge(retentionDays: number, channelPurges: readonly ChannelPurge[] = []) {
-    await db.query(`UPDATE chat_sessions SET shared_location = NULL
-      WHERE (shared_location->>'timestamp')::double precision < extract(epoch from now() - make_interval(days => $1)) * 1000`, [retentionDays]);
+    const horizon = Date.now() - retentionDays * DAY_MS;
+    db.run("UPDATE chat_sessions SET shared_location = NULL WHERE CAST(shared_location ->> 'timestamp' AS REAL) < ?", horizon);
     for (const channelPurge of channelPurges) await channelPurge(db, retentionDays);
-    await db.query("DELETE FROM chat_messages WHERE created_at < now() - make_interval(days => $1)", [retentionDays]);
-    await db.query(`DELETE FROM chat_sessions s
-      WHERE last_message_at < now() - make_interval(days => $1)
-        AND NOT EXISTS (SELECT FROM chat_messages WHERE session_id = s.id)`, [retentionDays]);
+    db.run("DELETE FROM chat_messages WHERE created_at < ?", horizon);
+    db.run(
+      `DELETE FROM chat_sessions WHERE last_message_at < ?
+         AND NOT EXISTS (SELECT 1 FROM chat_messages WHERE session_id = chat_sessions.id)`,
+      horizon,
+    );
   }
 
   return { ensureSession, sessionIdByThread, getSession, invalidateDraft, setMode, closeHumanSession, addAgentReply, addAssistantMessageIfAi, hasSessionMovedPast, setPendingHandoff, clearExpiredPendingHandoff, claimPendingHandoff, setCustomerContact, setThread, addMessage, priorForward, rejectForward, releaseForwardKey, bindForward, confirmForward, listHandoffMessages, listMessages, listRecentMessages, listPublicMessages, lastCompletedReply, agentMessagesAfter, deliveredAgentMessagesAfter, purge };

@@ -7,8 +7,8 @@ const HEARTBEAT_MS = 15_000; // each process refreshes its chat_web_streams rows
 const PRESENCE_LOCK_MS = 30_000;
 
 type NoticeKind = "left" | "back" | "hinted";
-type PendingPost = { kind: "left" | "back"; humanSince: string | null | undefined; epoch: number; release: () => void };
-type PendingWrite = { kind: NoticeKind; humanSince: string | null; epoch: number; release: () => void };
+type PendingPost = { kind: "left" | "back"; humanSince: number | null | undefined; epoch: number; release: () => void };
+type PendingWrite = { kind: NoticeKind; humanSince: number | null; epoch: number; release: () => void };
 
 const NOTICE_SQL: Record<NoticeKind, { set: string; when: string }> = {
   left: { set: "'left'", when: "IS NULL" },
@@ -29,8 +29,6 @@ export function createWebPresence(ctx: ChatContext, channelId: string) {
   let heartbeat: NodeJS.Timeout | undefined;
 
   const streams = new Map<string, number>(); // open event streams per session
-  const streamWrites = new Map<string, Promise<void>>(); // per-session serialized chat_web_streams sync
-  const streamWriteDirty = new Set<string>();
   const leaving = new Map<string, NodeJS.Timeout>(); // sessions whose last stream closed less than a minute ago
   const pendingPost = new Map<string, PendingPost>(); // notices whose post failed and should retry on the next sweep
   const pendingWrite = new Map<string, PendingWrite>(); // notices already posted whose DB UPDATE failed and should retry write-only
@@ -48,38 +46,24 @@ export function createWebPresence(ctx: ChatContext, channelId: string) {
     }
   }
 
-  // Serializes chat_web_streams updates per session and coalesces rapid open/close sequences so a DELETE can never
-  // overtake an earlier INSERT and leave a ghost row behind.
+  // Writes the number of open streams of a session to chat_web_streams (one synchronous statement, so the writes of
+  // one session can never overtake each other).
   function syncStreams(sessionId: string): Promise<void> {
-    const existing = streamWrites.get(sessionId);
-    if (existing) {
-      streamWriteDirty.add(sessionId);
-      return existing;
-    }
-    const run = outsideSessionLock(() => (async () => {
-      for (;;) {
-        streamWriteDirty.delete(sessionId);
-        const count = streams.get(sessionId) ?? 0;
-        try {
-          if (count > 0) {
-            await ctx.db.query(
-              `INSERT INTO chat_web_streams (session_id, process_id, streams, seen_at) VALUES ($1, $2, $3, now())
-               ON CONFLICT (session_id, process_id) DO UPDATE SET streams = EXCLUDED.streams, seen_at = now()`,
-              [sessionId, processId, count],
-            );
-          } else {
-            await ctx.db.query("DELETE FROM chat_web_streams WHERE session_id = $1 AND process_id = $2", [sessionId, processId]);
-          }
-        } catch (err) {
-          logError(err);
-        }
-        if (!streamWriteDirty.has(sessionId)) break;
+    const count = streams.get(sessionId) ?? 0;
+    try {
+      if (count > 0) {
+        ctx.db.run(
+          `INSERT INTO chat_web_streams (session_id, process_id, streams, seen_at) VALUES (?, ?, ?, ?)
+           ON CONFLICT (session_id, process_id) DO UPDATE SET streams = excluded.streams, seen_at = excluded.seen_at`,
+          sessionId, processId, count, Date.now(),
+        );
+      } else {
+        ctx.db.run("DELETE FROM chat_web_streams WHERE session_id = ? AND process_id = ?", sessionId, processId);
       }
-    })().finally(() => {
-      if (streamWrites.get(sessionId) === run) streamWrites.delete(sessionId);
-    }));
-    streamWrites.set(sessionId, run);
-    return run;
+    } catch (err) {
+      logError(err);
+    }
+    return Promise.resolve();
   }
 
   // Upserts every currently open stream row of this process through the per-session sync queue, so heartbeat refreshes
@@ -91,20 +75,19 @@ export function createWebPresence(ctx: ChatContext, channelId: string) {
 
   // True when another process has a window of the session open (refreshed within 45 seconds).
   async function othersWatching(sessionId: string) {
-    const { rows } = await ctx.db.query(
-      "SELECT 1 FROM chat_web_streams WHERE session_id = $1 AND process_id <> $2 AND seen_at > now() - interval '45 seconds' LIMIT 1",
-      [sessionId, processId],
-    );
-    return rows.length > 0;
+    return ctx.db.get(
+      "SELECT 1 FROM chat_web_streams WHERE session_id = ? AND process_id <> ? AND seen_at > ? LIMIT 1",
+      sessionId, processId, Date.now() - 45_000,
+    ) !== undefined;
   }
 
-  function humanSinceClause(humanSince: string | null | undefined): { sql: string; params: string[] } {
+  function humanSinceClause(humanSince: number | null | undefined): { sql: string; params: number[] } {
     if (humanSince === undefined) return { sql: "", params: [] };
     if (humanSince === null) return { sql: " AND human_since IS NULL", params: [] };
-    return { sql: " AND human_since = $2::timestamptz", params: [humanSince] };
+    return { sql: " AND human_since = ?", params: [humanSince] };
   }
 
-  function setPendingPost(sessionId: string, kind: "left" | "back", humanSince: string | null | undefined, epoch: number) {
+  function setPendingPost(sessionId: string, kind: "left" | "back", humanSince: number | null | undefined, epoch: number) {
     const prev = pendingPost.get(sessionId);
     const release = pinSessionEpoch(sessionId);
     pendingPost.set(sessionId, { kind, humanSince, epoch, release });
@@ -126,7 +109,7 @@ export function createWebPresence(ctx: ChatContext, channelId: string) {
     }
   }
 
-  function setPendingWrite(sessionId: string, kind: NoticeKind, humanSince: string | null, epoch: number) {
+  function setPendingWrite(sessionId: string, kind: NoticeKind, humanSince: number | null, epoch: number) {
     const prev = pendingWrite.get(sessionId);
     const release = pinSessionEpoch(sessionId);
     pendingWrite.set(sessionId, { kind, humanSince, epoch, release });
@@ -162,9 +145,9 @@ export function createWebPresence(ctx: ChatContext, channelId: string) {
     }
     const { set, when } = NOTICE_SQL[pending.kind];
     const guard = humanSinceClause(pending.humanSince);
-    await ctx.db.query(
-      `UPDATE chat_sessions SET away_notice = ${set} WHERE id = $1 AND mode = 'human' AND away_notice ${when}${guard.sql}`,
-      [sessionId, ...guard.params],
+    ctx.db.run(
+      `UPDATE chat_sessions SET away_notice = ${set} WHERE id = ? AND mode = 'human' AND away_notice ${when}${guard.sql}`,
+      sessionId, ...guard.params,
     );
     deletePendingWrite(sessionId, pending);
   }
@@ -179,7 +162,7 @@ export function createWebPresence(ctx: ChatContext, channelId: string) {
     sessionId: string,
     kind: NoticeKind,
     text: string,
-    expected?: { humanSince?: string | null; epoch?: number },
+    expected?: { humanSince?: number | null; epoch?: number },
   ) {
     const runGen = generation;
     const releasePin = pinSessionEpoch(sessionId);
@@ -189,7 +172,7 @@ export function createWebPresence(ctx: ChatContext, channelId: string) {
     return enqueue(sessionId, async () => {
       let posted = false;
       let postStarted = false;
-      let rowHumanSince: string | null | undefined = expectedHumanSince;
+      let rowHumanSince: number | null | undefined = expectedHumanSince;
       try {
         if (sessionEpoch(sessionId) !== triggerEpoch) {
           clearPendingPost(sessionId, kind, triggerEpoch);
@@ -209,8 +192,8 @@ export function createWebPresence(ctx: ChatContext, channelId: string) {
           clearPendingPost(sessionId, "back", triggerEpoch);
           return;
         }
-        // one process at a time checks, posts and records a notice of this session, so none is posted twice
-        await withSessionLock(ctx.db, `presence:${sessionId}`, PRESENCE_LOCK_MS, ctx.logger, async () => {
+        // the notices of a session are queued, so none is posted twice; a post that hangs is given up after 30 seconds
+        await withSessionLock(`presence:${sessionId}`, PRESENCE_LOCK_MS, ctx.logger, async () => {
           const { db } = ctx;
           const channel = agentOf(ctx);
           // a window open in another process means the customer is there (checked inside the presence lock)
@@ -219,11 +202,10 @@ export function createWebPresence(ctx: ChatContext, channelId: string) {
             return;
           }
           const selectGuard = humanSinceClause(expectedHumanSince);
-          const { rows } = await db.query<{ thread: string | null; human_since?: string | null }>(
-            `SELECT handoff_thread AS thread, human_since::text AS human_since FROM chat_sessions WHERE id = $1 AND mode = 'human' AND away_notice ${when}${selectGuard.sql}`,
-            [sessionId, ...selectGuard.params],
+          const row = db.get<{ thread: string | null; human_since: number | null }>(
+            `SELECT handoff_thread AS thread, human_since FROM chat_sessions WHERE id = ? AND mode = 'human' AND away_notice ${when}${selectGuard.sql}`,
+            sessionId, ...selectGuard.params,
           );
-          const row = rows[0];
           const thread = row?.thread;
           if (!thread) {
             // Only clear a pending retry for this exact notice kind; an unrelated empty query (such as "hinted")
@@ -249,9 +231,9 @@ export function createWebPresence(ctx: ChatContext, channelId: string) {
           posted = true;
           clearPendingPost(sessionId, kind, triggerEpoch);
           const updateGuard = humanSinceClause(humanSince);
-          await db.query(
-            `UPDATE chat_sessions SET away_notice = ${set} WHERE id = $1 AND mode = 'human' AND away_notice ${when}${updateGuard.sql}`,
-            [sessionId, ...updateGuard.params],
+          db.run(
+            `UPDATE chat_sessions SET away_notice = ${set} WHERE id = ? AND mode = 'human' AND away_notice ${when}${updateGuard.sql}`,
+            sessionId, ...updateGuard.params,
           );
         });
       } catch (err) {
@@ -359,14 +341,15 @@ export function createWebPresence(ctx: ChatContext, channelId: string) {
   async function sweepAbsentOnce() {
     if (!ctx.agent) return;
     let absentIds: string[] = [];
-    await withJobLock(ctx.db, `web-presence:${channelId}`, ctx.logger, async () => {
-      await ctx.db.query("DELETE FROM chat_web_streams WHERE seen_at <= now() - interval '45 seconds'");
-      const { rows } = await ctx.db.query<{ id: string }>(
+    await withJobLock(ctx, `web-presence:${channelId}`, ctx.logger, async () => {
+      const now = Date.now();
+      ctx.db.run("DELETE FROM chat_web_streams WHERE seen_at <= ?", now - 45_000);
+      const rows = ctx.db.all<{ id: string }>(
         `SELECT s.id FROM chat_sessions s
-         WHERE s.mode = 'human' AND s.channel = $1 AND s.away_notice IS NULL
-           AND s.human_since <= now() - make_interval(secs => $2)
-           AND NOT EXISTS (SELECT 1 FROM chat_web_streams w WHERE w.session_id = s.id AND w.seen_at > now() - interval '45 seconds')`,
-        [channelId, AWAY_AFTER_MS / 1000],
+         WHERE s.mode = 'human' AND s.channel = ? AND s.away_notice IS NULL
+           AND s.human_since <= ?
+           AND NOT EXISTS (SELECT 1 FROM chat_web_streams w WHERE w.session_id = s.id AND w.seen_at > ?)`,
+        channelId, now - AWAY_AFTER_MS, now - 45_000,
       );
       absentIds = rows.map((r) => r.id);
     });
@@ -420,9 +403,9 @@ export function createWebPresence(ctx: ChatContext, channelId: string) {
   // browsers that are still there end by reconnecting.
   async function start() {
     const runId = ++generation;
-    const { rows } = await ctx.db.query<{ id: string }>(
-      "SELECT id FROM chat_sessions WHERE mode = 'human' AND away_notice IS NULL AND channel = $1",
-      [channelId],
+    const rows = ctx.db.all<{ id: string }>(
+      "SELECT id FROM chat_sessions WHERE mode = 'human' AND away_notice IS NULL AND channel = ?",
+      channelId,
     );
     if (runId !== generation) return;
     for (const s of rows) watch(s.id);
@@ -453,17 +436,14 @@ export function createWebPresence(ctx: ChatContext, channelId: string) {
     pendingPost.clear();
     for (const pending of pendingWrite.values()) pending.release();
     pendingWrite.clear();
-    while (streamWrites.size > 0) {
-      await Promise.allSettled([...streamWrites.values()]);
-      if (generation !== stoppedGeneration) break;
+    try {
+      ctx.db.run("DELETE FROM chat_web_streams WHERE process_id = ?", processId);
+    } catch (err) {
+      logError(err);
     }
-    await outsideSessionLock(() =>
-      ctx.db.query("DELETE FROM chat_web_streams WHERE process_id = $1", [processId]),
-    ).catch(logError);
-    while (last.size > 0 || activeSweep || streamWrites.size > 0) {
+    while (last.size > 0 || activeSweep) {
       await Promise.allSettled([
         ...last.values(),
-        ...streamWrites.values(),
         ...(activeSweep ? [activeSweep] : []),
       ]);
       if (generation !== stoppedGeneration) break;

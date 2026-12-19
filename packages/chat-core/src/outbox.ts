@@ -1,8 +1,8 @@
 import { agentOf, customerOf, type ChatContext } from "./context.js";
 import { outsideSessionLock } from "./locks.js";
 
-const LEASE_MINUTES = 5; // a claimed row is retried after this if its process died while sending
-// one deliver() call is given up after this (well inside the lease, so no other process takes the row meanwhile)
+const LEASE_MINUTES = 5; // a claimed row is retried after this if the process stopped while sending
+// one deliver() call is given up after this (well inside the lease, so the row is not taken again meanwhile)
 const DELIVER_TIMEOUT_MS = 2 * 60_000;
 const BASE_DELAY_MS = 2_000;
 const MAX_DELAY_MS = 5 * 60_000;
@@ -12,9 +12,9 @@ const CONCURRENCY = 4;
 const DEFAULT_FAILED_NOTICE = "The message was saved, but it could not be delivered to the customer.";
 
 type DeliveryRow = {
-  id: string;
+  id: number;
   session_id: string;
-  message_id: string;
+  message_id: number;
   channel: string;
   sent_parts: number;
   attempts: number;
@@ -46,38 +46,43 @@ export function createOutbox(ctx: ChatContext, options: { deliverTimeoutMs?: num
   async function claim(): Promise<DeliveryRow | undefined> {
     const channels = [...ctx.customers.keys()];
     if (channels.length === 0) return undefined;
-    const { rows } = await ctx.db.query<DeliveryRow>(
-      `UPDATE chat_deliveries d
-       SET attempts = d.attempts + 1, next_attempt_at = now() + make_interval(mins => $1)
-       WHERE d.id = (
-         SELECT c.id FROM chat_deliveries c
-         WHERE c.status = 'pending' AND c.next_attempt_at <= now()
-           AND c.channel = ANY($2::text[])
+    return ctx.db.transaction(() => {
+      const now = Date.now();
+      const due = ctx.db.get<{ id: number }>(
+        `SELECT c.id FROM chat_deliveries c
+         WHERE c.status = 'pending' AND c.next_attempt_at <= ?
+           AND c.channel IN (SELECT value FROM json_each(?))
            AND c.id = (SELECT min(p.id) FROM chat_deliveries p WHERE p.session_id = c.session_id AND p.status = 'pending')
          ORDER BY c.next_attempt_at, c.id
-         LIMIT 1
-         FOR UPDATE SKIP LOCKED
-       )
-       RETURNING d.id::text, d.session_id, d.message_id::text, d.channel, d.sent_parts, d.attempts,
-         (extract(epoch from now() - d.created_at) * 1000)::float8 AS age_ms,
-         (SELECT content FROM chat_messages WHERE id = d.message_id) AS content`,
-      [LEASE_MINUTES, channels],
-    );
-    return rows[0];
+         LIMIT 1`,
+        now, JSON.stringify(channels),
+      );
+      if (!due) return undefined;
+      ctx.db.run(
+        "UPDATE chat_deliveries SET attempts = attempts + 1, next_attempt_at = ? WHERE id = ?",
+        now + LEASE_MINUTES * 60_000, due.id,
+      );
+      const row = ctx.db.get<DeliveryRow>(
+        `SELECT d.id, d.session_id, d.message_id, d.channel, d.sent_parts, d.attempts, ? - d.created_at AS age_ms,
+           (SELECT content FROM chat_messages WHERE id = d.message_id) AS content
+         FROM chat_deliveries d WHERE d.id = ?`,
+        now, due.id,
+      );
+      return row && { ...row };
+    });
   }
 
   async function fail(row: DeliveryRow, error: string) {
-    const { rows } = await ctx.db.query<{ thread: string | null }>(
-      `WITH f AS (
-         UPDATE chat_deliveries SET status = 'failed', last_error = $2
-         WHERE id = $1 AND status = 'pending' AND attempts = $3
-         RETURNING session_id
-       )
-       SELECT s.handoff_thread AS thread FROM chat_sessions s JOIN f ON f.session_id = s.id`,
-      [row.id, error, row.attempts],
-    );
+    const rows = ctx.db.transaction(() => {
+      const { changes } = ctx.db.run(
+        "UPDATE chat_deliveries SET status = 'failed', last_error = ? WHERE id = ? AND status = 'pending' AND attempts = ?",
+        error, row.id, row.attempts,
+      );
+      if (!changes) return [];
+      return ctx.db.all<{ thread: string | null }>("SELECT handoff_thread AS thread FROM chat_sessions WHERE id = ?", row.session_id);
+    });
     if (!rows.length) return;
-    ctx.emit({ type: "delivery_failed", sessionId: row.session_id, channel: row.channel, messageId: Number(row.message_id), error });
+    ctx.emit({ type: "delivery_failed", sessionId: row.session_id, channel: row.channel, messageId: row.message_id, error });
     const thread = rows[0].thread;
     if (thread && ctx.agent) {
       await agentOf(ctx).post(thread, ctx.handoff.staff.deliveryFailed ?? DEFAULT_FAILED_NOTICE).catch(logError);
@@ -93,13 +98,13 @@ export function createOutbox(ctx: ChatContext, options: { deliverTimeoutMs?: num
     const ac = new AbortController();
     let timer: NodeJS.Timeout | undefined;
     try {
-      const sending = customer.deliver({ sessionId: row.session_id }, { id: Number(row.message_id), content: row.content }, {
+      const sending = customer.deliver({ sessionId: row.session_id }, { id: row.message_id, content: row.content }, {
         sentParts: row.sent_parts,
         signal: ac.signal,
         onPart: async (sentParts) => {
-          await ctx.db.query(
-            "UPDATE chat_deliveries SET sent_parts = GREATEST(sent_parts, $2) WHERE id = $1 AND status = 'pending' AND attempts = $3",
-            [row.id, sentParts, row.attempts],
+          ctx.db.run(
+            "UPDATE chat_deliveries SET sent_parts = max(sent_parts, ?) WHERE id = ? AND status = 'pending' AND attempts = ?",
+            sentParts, row.id, row.attempts,
           );
         },
       });
@@ -125,20 +130,20 @@ export function createOutbox(ctx: ChatContext, options: { deliverTimeoutMs?: num
       const delay = typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter > 0
         ? retryAfter * 1000
         : Math.min(BASE_DELAY_MS * 2 ** Math.max(0, row.attempts - 1), MAX_DELAY_MS);
-      await ctx.db.query(
-        "UPDATE chat_deliveries SET next_attempt_at = now() + make_interval(secs => $2), last_error = $3 WHERE id = $1 AND status = 'pending' AND attempts = $4",
-        [row.id, delay / 1000, error, row.attempts],
+      ctx.db.run(
+        "UPDATE chat_deliveries SET next_attempt_at = ?, last_error = ? WHERE id = ? AND status = 'pending' AND attempts = ?",
+        Date.now() + delay, error, row.id, row.attempts,
       );
       return;
     } finally {
       clearTimeout(timer);
     }
-    const { rowCount } = await ctx.db.query(
-      "UPDATE chat_deliveries SET status = 'sent', last_error = NULL WHERE id = $1 AND status = 'pending' AND attempts = $2",
-      [row.id, row.attempts],
+    const { changes } = ctx.db.run(
+      "UPDATE chat_deliveries SET status = 'sent', last_error = NULL WHERE id = ? AND status = 'pending' AND attempts = ?",
+      row.id, row.attempts,
     );
-    if (rowCount === 1) {
-      ctx.emit({ type: "agent_reply_delivered", sessionId: row.session_id, channel: row.channel, messageId: Number(row.message_id) });
+    if (changes === 1) {
+      ctx.emit({ type: "agent_reply_delivered", sessionId: row.session_id, channel: row.channel, messageId: row.message_id });
     }
   }
 

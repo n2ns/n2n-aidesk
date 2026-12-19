@@ -46,9 +46,12 @@
       "types": "./dist/alert.d.ts",
       "import": "./dist/alert.js"
     },
-    "./migrations/0001_telegram.sql": "./migrations/0001_telegram.sql",
-    "./migrations/0002_inbound_outbox.sql": "./migrations/0002_inbound_outbox.sql",
-    "./migrations/0003_drop_agent_delivery_columns.sql": "./migrations/0003_drop_agent_delivery_columns.sql"
+    "./migrations": {
+      "types": "./dist/migrations.d.ts",
+      "import": "./dist/migrations.js"
+    },
+    "./migrations/0005_telegram.sql": "./migrations/0005_telegram.sql",
+    "./migrations/0006_telegram_inbound.sql": "./migrations/0006_telegram_inbound.sql"
   },
   "scripts": {
     "build": "tsc",
@@ -64,9 +67,7 @@
   "devDependencies": {
     "@n2ns/chat-web": "^0.1.0",
     "@types/node": "^26.6.12",
-    "@types/pg": "^8.23.1",
     "fastify": "5.12.8",
-    "pg": "^8.23.1",
     "typescript": "^7.0.2"
   }
 }

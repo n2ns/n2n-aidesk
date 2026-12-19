@@ -23,9 +23,8 @@ export function createIdleHandback(ctx: ChatContext) {
     if (activeSweep) return activeSweep;
     const run = (async () => {
       try {
-        // one process at a time hands sessions back; a sweep stuck past the job timeout is given up (stop() then
-        // never waits longer than that)
-        await withJobLock(ctx.db, "idle-handback", ctx.logger, sweepOnce);
+        // a sweep stuck past the job timeout is given up (stop() then never waits longer than that)
+        await withJobLock(ctx, "idle-handback", ctx.logger, sweepOnce);
       } catch (err) {
         logError(err);
       }
@@ -41,10 +40,11 @@ export function createIdleHandback(ctx: ChatContext) {
     {
       {
         const { idleMinutes } = await ctx.turn.settings();
-        const { rows } = await ctx.db.query<{ id: string; thread: string | null; channel: string }>(
+        const rows = ctx.db.all<{ id: string; thread: string | null; channel: string }>(
           `UPDATE chat_sessions SET mode = 'ai', human_since = NULL, away_notice = NULL, pending_handoff = NULL
-           WHERE mode = 'human' AND greatest(last_message_at, human_since) <= now() - make_interval(mins => $1)
-           RETURNING id, handoff_thread AS thread, channel`, [idleMinutes],
+           WHERE mode = 'human' AND max(last_message_at, COALESCE(human_since, last_message_at)) <= ?
+           RETURNING id, handoff_thread AS thread, channel`,
+          Date.now() - idleMinutes * 60_000,
         );
         for (const s of rows) {
           ctx.queue.bumpSessionEpoch(s.id);

@@ -1,14 +1,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import Fastify from "fastify";
-import pg from "pg";
 import { createChat } from "@n2ns/chat-core";
+import { chatContext } from "@n2ns/chat-core/internal";
 import type { AgentChannel, ChatEvent, HandoffPlugin, LlmClient, TurnPlugin } from "@n2ns/chat-core/types";
 import { webChannel } from "../dist/index.js";
+import { tempDatabase } from "./temp-db.ts";
 
-const dbUrl = process.env.CHAT_CORE_TEST_DATABASE_URL;
 const SETTINGS = { ipDaily: 50, sessionDaily: 50, messageMinute: 50, handoffMinute: 50, idleMinutes: 30 };
 
 function turnPlugin(overrides: Partial<TurnPlugin> = {}): TurnPlugin {
@@ -65,28 +64,19 @@ const handoffPlugin: HandoffPlugin = {
   },
 };
 
-async function withSchema(run: (pool: pg.Pool) => Promise<void>) {
-  const schema = `chat_${randomUUID().replace(/-/g, "")}`;
-  const admin = new pg.Client({ connectionString: dbUrl });
-  await admin.connect();
-  await admin.query(`CREATE SCHEMA ${schema}`);
-  const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
+async function withDatabase(run: (databasePath: string) => Promise<void>) {
+  const database = tempDatabase();
   try {
-    for (const file of ["0001_core.sql", "0002_forward_rejected.sql", "0003_deliveries.sql", "0004_web_streams.sql"]) {
-      await pool.query(readFileSync(new URL(`../../chat-core/migrations/${file}`, import.meta.url), "utf8"));
-    }
-    await run(pool);
+    await run(database.path);
   } finally {
-    await pool.end();
-    await admin.query(`DROP SCHEMA ${schema} CASCADE`);
-    await admin.end();
+    database.remove();
   }
 }
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 
-test("createChat without Redis serves the web routes through chat.fastify and reports events after commit", { skip: !dbUrl }, async () => {
-  await withSchema(async (pool) => {
+test("createChat without Redis serves the web routes through chat.fastify and reports events after commit", async () => {
+  await withDatabase(async (databasePath) => {
     const events: ChatEvent[] = [];
     const posts: string[] = [];
     let seenStore: unknown;
@@ -98,7 +88,7 @@ test("createChat without Redis serves the web routes through chat.fastify and re
       postLocation: async () => {},
     };
     const chat = createChat({
-      db: pool,
+      databasePath,
       llm,
       turn: turnPlugin({
         beforeModel: async (turn) => {
@@ -142,8 +132,8 @@ test("createChat without Redis serves the web routes through chat.fastify and re
       assert.ok(completed.latencyMs >= 0);
       // no contact yet: the handoff button asked for it (user, reply, contact prompt)
       assert.deepEqual(handoffRes.json(), { mode: "ai", prompt: "Your phone?" });
-      const { rows } = await pool.query("SELECT count(*)::int AS n FROM chat_messages WHERE session_id = $1", [sessionId]);
-      assert.equal(rows[0].n, 3);
+      const row = chatContext(chat).db.get<{ n: number }>("SELECT count(*) AS n FROM chat_messages WHERE session_id = ?", sessionId);
+      assert.equal(row?.n, 3);
       // the next message starts the handoff, so the throwing handler did not break anything
       const again = await app.inject({ method: "POST", url: "/chat", payload: { sessionId, locale: "en", messages: [{ role: "user", content: "+1 555 010 0123" }] } });
       assert.equal(again.statusCode, 200);
@@ -155,6 +145,7 @@ test("createChat without Redis serves the web routes through chat.fastify and re
       assert.equal(posts.length, 1);
     } finally {
       await app.close();
+      await chat.stop();
     }
   });
 });

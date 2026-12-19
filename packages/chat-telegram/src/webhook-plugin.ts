@@ -50,8 +50,8 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-// PostgreSQL jsonb cannot hold U+0000: a copy of the update with it replaced by U+FFFD in every string and key, so a
-// name or caption with NUL is stored instead of failing the store (which would make Telegram hold up the chat).
+// A copy of the update with U+0000 replaced by U+FFFD in every string and key: the stored update never holds NUL (it was
+// stored this way when it went to PostgreSQL jsonb, which cannot hold it, and is kept the same).
 function withoutNul(value: unknown): unknown {
   if (typeof value === "string") return value.includes("\0") ? value.replaceAll("\0", "\uFFFD") : value;
   if (Array.isArray(value)) return value.map(withoutNul);
@@ -287,8 +287,8 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
     for (const sendNotice of notices) await sendNotice().catch((err) => log.error(err));
   }
 
-  // The private updates of one Telegram chat run one at a time across processes (the chat's own lock, taken first, so
-  // a first message that creates the session is serialized too), and a known customer's update also in the session's
+  // The private updates of one Telegram chat run one at a time (the chat's own queue, entered first, so a first
+  // message that creates the session is serialized too), and a known customer's update also in the session's
   // serialized work, like staff replies and web messages of the same session.
   async function handlePrivateCustomer(msg: TelegramMessage, updateId: number, log: ChatLogger) {
     return ctx.queue.runSerially(`telegram-chat:${msg.chat.id}`, async (chatSignal) => {

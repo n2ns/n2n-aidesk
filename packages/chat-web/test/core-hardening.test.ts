@@ -1,9 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import Fastify from "fastify";
-import pg from "pg";
 import { publish, subscribe } from "./runtime-fixture.ts";
 import { closeHumanMode, forwardToAgent, handoff, recordAgentReply } from "./runtime-fixture.ts";
 import { createOpenAiClient } from "@n2ns/chat-core/llm";
@@ -11,12 +9,14 @@ import { stopPresence } from "./runtime-fixture.ts";
 import { runSerially } from "./runtime-fixture.ts";
 import { chatRoutes, closeChatStreams } from "./runtime-fixture.ts";
 import { createChat } from "@n2ns/chat-core";
-import { deliverNow, fixture, useFixture } from "./runtime-fixture.ts";
+import { chatContext } from "@n2ns/chat-core/internal";
+import { webChannel } from "../dist/index.js";
+import { db, deliverNow, fixture, interceptDb, resetTables, useFixture } from "./runtime-fixture.ts";
+import { tempDatabase } from "./temp-db.ts";
 import { agentMessagesAfter, listRecentMessages, addAssistantMessageIfAi, addMessage, ensureSession, getSession, listMessages, listPublicMessages, setCustomerContact, setMode, setThread } from "./runtime-fixture.ts";
 import { runAiTurn } from "./runtime-fixture.ts";
 import type { LiveEvent } from "@n2ns/chat-core/events";
 import type {
-  ChatDb,
   ChatMessage,
   ChatRedis,
   CoreChatSettings,
@@ -28,8 +28,6 @@ import type {
   StreamEvent,
   TurnPlugin,
 } from "@n2ns/chat-core/types";
-
-const dbUrl = process.env.CHAT_CORE_TEST_DATABASE_URL;
 
 const SETTINGS: CoreChatSettings = {
   ipDaily: 50,
@@ -162,7 +160,7 @@ test("runSerially enforces FIFO order per session (case-insensitive) while allow
   assert.deepEqual(order, ["a1-start", "b1-start", "b1-end", "a1-end", "a2-start", "a2-end"]);
 });
 
-test("runAiTurn closes the upstream LLM generator if addMessage fails after the first chunk", async () => {
+test("runAiTurn closes the upstream LLM generator if addMessage fails after the first chunk", async (t) => {
   let generatorClosed = false;
   const fakeLlm: LlmClient = {
     model: "fake-llm",
@@ -181,18 +179,14 @@ test("runAiTurn closes the upstream LLM generator if addMessage fails after the 
     },
   };
 
-  const failingDb: Pick<ChatDb, "query"> = {
-    async query(sql: string) {
-      if (sql.includes("INSERT INTO chat_messages")) {
-        throw new Error("db insert failed");
-      }
-      return { rows: [], rowCount: 0, command: "", oid: 0, fields: [] } as never;
-    },
-  };
+  interceptDb(t, (sql) => {
+    if (sql.includes("INSERT INTO chat_messages")) {
+      throw new Error("db insert failed");
+    }
+  });
 
   const { channel } = createMemoryChannel();
   useFixture({
-    db: failingDb,
     redis: createFakeRedis(),
     llm: fakeLlm,
     turn: createBaseTurnPlugin(),
@@ -255,35 +249,11 @@ test("closeChatStreams rejects an in-flight GET /events blocked in getSession so
   const releaseLookup = Promise.withResolvers<void>();
   const sid = randomUUID();
   const { channel } = createMemoryChannel();
-
-  useFixture({
-    db: {
-      async query(sql: string) {
-        if (sql.includes("FROM chat_sessions WHERE id = $1")) {
-          lookupStarted.resolve();
-          await releaseLookup.promise;
-          return {
-            rows: [{
-              id: sid,
-              channel: "web",
-              locale: "en",
-              mode: "ai",
-              handoff_thread: null,
-              shared_location: null,
-              draft_version: null,
-              customer_contact: null,
-              pending_handoff: null,
-              last_message_at: new Date(),
-            }],
-            rowCount: 1,
-            command: "",
-            oid: 0,
-            fields: [],
-          } as never;
-        }
-        return { rows: [], rowCount: 0, command: "", oid: 0, fields: [] } as never;
-      },
-    },
+  const database = tempDatabase();
+  let routes: { closeStreams(): void } | undefined;
+  // a Chat of its own whose web routes wait in the session lookup until the test releases it
+  const blocked = createChat({
+    databasePath: database.path,
     redis: createFakeRedis(),
     llm: {
       model: "none",
@@ -292,17 +262,33 @@ test("closeChatStreams rejects an in-flight GET /events blocked in getSession so
     },
     turn: createBaseTurnPlugin(),
     handoff: createMinimalHandoff(),
-    channel,
+    agent: () => channel,
+    customers: [(chat) => {
+      const store = chatContext(chat).store;
+      const getSession = store.getSession;
+      store.getSession = async (id) => {
+        if (id === sid) {
+          lookupStarted.resolve();
+          await releaseLookup.promise;
+        }
+        return getSession(id);
+      };
+      const web = webChannel()(chat);
+      routes = (web as any)[Symbol.for("n2n-chat.web-internals")].routes;
+      return web;
+    }],
+    logger: { error: () => {}, warn: () => {} },
   });
+  await blocked.store.ensureSession(sid, "en", "127.0.0.1");
 
   const app = Fastify();
-  await app.register(chatRoutes);
+  await app.register(blocked.fastify);
   const address = await app.listen({ port: 0, host: "127.0.0.1" });
   try {
     const reqPromise = fetch(`${address}/chat/${sid}/events`);
     await lookupStarted.promise;
 
-    closeChatStreams();
+    routes!.closeStreams();
     const closePromise = app.close();
     releaseLookup.resolve();
 
@@ -313,19 +299,15 @@ test("closeChatStreams rejects an in-flight GET /events blocked in getSession so
       new Promise((_, reject) => setTimeout(() => reject(new Error("app.close() hung on in-flight SSE")), 3000)),
     ]);
   } finally {
-    closeChatStreams();
-    await stopPresence();
+    routes!.closeStreams();
     await app.close().catch(() => {});
+    await blocked.stop();
+    database.remove();
   }
 });
 
-test("core routes harden ordering, mid-turn takeover, channel isolation, server history, and SSE shutdown", { skip: !dbUrl }, async (t) => {
-  const schema = `test_${randomUUID().replace(/-/g, "")}`;
-  const admin = new pg.Client({ connectionString: dbUrl });
-  await admin.connect();
-  await admin.query(`CREATE SCHEMA ${schema}`);
-  const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
-  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0004_web_streams.sql", import.meta.url), "utf8");
+test("core routes harden ordering, mid-turn takeover, channel isolation, server history, and SSE shutdown", async (t) => {
+  resetTables();
   const { channel, posts } = createMemoryChannel();
   const capturedRequests: ModelRequest[] = [];
   let finalizeCalls = 0;
@@ -334,7 +316,8 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
   let historyContentHook: ((content: string, role: "user" | "assistant") => string) | null = null;
   let finalizeHook: TurnPlugin["finalize"] | null = null;
   let countsTowardDailyLimitHook: TurnPlugin["countsTowardDailyLimit"] | null = null;
-  let beforeQueryHook: ((sql: string, values?: unknown[]) => Promise<void>) | null = null;
+  let beforeQueryHook: ((sql: string, values: unknown[]) => void) | null = null;
+  const { outsideTransaction } = interceptDb(t, (sql, values) => beforeQueryHook?.(sql, values));
   let failChannelPost = false;
   let rejectChannelPost = false;
 
@@ -410,12 +393,6 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
     }
   });
   useFixture({
-    db: {
-      async query(text: string, values?: unknown[]) {
-        if (beforeQueryHook) await beforeQueryHook(text, values);
-        return pool.query(text, values);
-      },
-    },
     redis: createFakeRedis(keys => { rateKeys = keys; }),
     llm: fakeLlm,
     turn: turnPlugin,
@@ -425,8 +402,6 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
   await app.register(chatRoutes);
 
   try {
-    await pool.query(coreSql);
-
     // 1. Three concurrent POST /chat requests on the same session persist strictly in arrival order.
     const seqSessionId = randomUUID();
     const firstTurnStarted = Promise.withResolvers<void>();
@@ -512,17 +487,17 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
     assert.deepEqual(takeoverRes.json(), { mode: "human" });
     assert.equal(finalizeCalls, finalizeBeforeTakeover, "finalize must not run for a superseded turn");
     assert.deepEqual(posts, [{ thread: "thr-takeover", text: "Customer: Need help" }]);
-    const { rows: takeoverMsgs } = await pool.query<{ role: string; status: string | null; content: string }>(
-      "SELECT role, status, content FROM chat_messages WHERE session_id = $1 ORDER BY id",
-      [takeoverId],
+    const takeoverMsgs = db.all<{ role: string; status: string | null; content: string }>(
+      "SELECT role, status, content FROM chat_messages WHERE session_id = ? ORDER BY id",
+      takeoverId,
     );
     assert.equal(takeoverMsgs.at(-1)?.role, "assistant");
     assert.equal(takeoverMsgs.at(-1)?.status, "aborted");
     assert.equal(takeoverMsgs.at(-1)?.content, "(no text)");
 
-    // 2b. Real two-connection FOR UPDATE row-lock race (verified via pg_blocking_pids):
-    // blocker holds an uncommitted takeover UPDATE on chat_sessions while addAssistantMessageIfAi queues on FOR UPDATE.
-    // Once blocker commits, READ COMMITTED re-evaluates mode = 'ai', skips insert, writes aborted, forwards, and returns human.
+    // 2b. A takeover committed while the AI reply is being generated (written straight to the database, without the
+    // in-process epoch): addAssistantMessageIfAi re-checks mode = 'ai' in its transaction, skips the insert, writes
+    // aborted, forwards, and returns human.
     const lockId = randomUUID();
     const lockChunk1 = Promise.withResolvers<void>();
     const lockResume = Promise.withResolvers<void>();
@@ -542,50 +517,24 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
     for (let i = 0; i < 50 && (await listMessages(lockId)).length === 0; i++) {
       await new Promise((r) => setTimeout(r, 5));
     }
-    const blocker = new pg.Client({ connectionString: dbUrl, options: `-c search_path=${schema}` });
-    await blocker.connect();
-    try {
-      const { rows: [{ pid: blockerPid }] } = await blocker.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
-      await blocker.query("BEGIN");
-      await blocker.query(
-        "UPDATE chat_sessions SET mode = 'human', handoff_thread = 'thr-lock' WHERE id = $1",
-        [lockId],
-      );
-      lockResume.resolve();
-      let blockedSeen = false;
-      for (let i = 0; i < 100; i++) {
-        const { rows } = await admin.query<{ count: string }>(
-          "SELECT count(*)::text AS count FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
-          [blockerPid],
-        );
-        if (Number(rows[0].count) > 0) {
-          blockedSeen = true;
-          break;
-        }
-        await new Promise((r) => setTimeout(r, 10));
-      }
-      assert.equal(blockedSeen, true, "addAssistantMessageIfAi must queue on the chat_sessions FOR UPDATE row lock");
-      await blocker.query("COMMIT");
-    } finally {
-      await blocker.end().catch(() => {});
-    }
+    db.run("UPDATE chat_sessions SET mode = 'human', handoff_thread = 'thr-lock' WHERE id = ?", lockId);
+    lockResume.resolve();
     streamHook = null;
     const lockRes = await lockReq;
     assert.equal(lockRes.statusCode, 200);
     assert.deepEqual(lockRes.json(), { mode: "human" });
     assert.deepEqual(posts, [{ thread: "thr-lock", text: "Customer: Lock race message" }]);
-    const { rows: lockMsgs } = await pool.query<{ role: string; status: string | null; content: string }>(
-      "SELECT role, status, content FROM chat_messages WHERE session_id = $1 ORDER BY id",
-      [lockId],
-    );
+    const lockMsgs = db.all<{ role: string; status: string | null; content: string }>(
+      "SELECT role, status, content FROM chat_messages WHERE session_id = ? ORDER BY id",
+      lockId,
+    ).map((row) => ({ ...row }));
     assert.deepEqual(lockMsgs, [
       { role: "user", status: null, content: "Lock race message" },
       { role: "assistant", status: "aborted", content: "(no text)" },
     ]);
 
-    // 2b-ii. Real two-connection FOR UPDATE row-lock race: while addAssistantMessageIfAi waits on the lock,
-    // blocker reopens with an agent message (updating last_message_id) and closes back to ai.
-    // Re-evaluating last_message_id = $userMessageId catches this and returns 409 with an aborted row.
+    // 2b-ii. While the reply is generated, a reopen with an agent message (updating last_message_id) and a close back to
+    // ai are committed. Re-checking last_message_id = userMessageId catches this and returns 409 with an aborted row.
     const lockReopenCloseId = randomUUID();
     const lockRcChunk1 = Promise.withResolvers<void>();
     const lockRcResume = Promise.withResolvers<void>();
@@ -604,50 +553,30 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
     for (let i = 0; i < 50 && (await listMessages(lockReopenCloseId)).length === 0; i++) {
       await new Promise((r) => setTimeout(r, 5));
     }
-    const rcBlocker = new pg.Client({ connectionString: dbUrl, options: `-c search_path=${schema}` });
-    await rcBlocker.connect();
-    try {
-      const { rows: [{ pid: rcPid }] } = await rcBlocker.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
-      await rcBlocker.query("BEGIN");
-      const { rows: [{ id: agentMsgId }] } = await rcBlocker.query<{ id: number }>(
-        "INSERT INTO chat_messages (session_id, role, content) VALUES ($1, 'agent', 'Quick agent note') RETURNING id::int AS id",
-        [lockReopenCloseId],
+    db.transaction(() => {
+      const agentMsgId = db.run(
+        "INSERT INTO chat_messages (session_id, role, content) VALUES (?, 'agent', 'Quick agent note')",
+        lockReopenCloseId,
+      ).lastInsertRowid;
+      db.run(
+        "UPDATE chat_sessions SET mode = 'human', handoff_thread = 'thr-rc', last_message_id = ? WHERE id = ?",
+        agentMsgId, lockReopenCloseId,
       );
-      await rcBlocker.query(
-        "UPDATE chat_sessions SET mode = 'human', handoff_thread = 'thr-rc', last_message_id = $2 WHERE id = $1",
-        [lockReopenCloseId, agentMsgId],
-      );
-      await rcBlocker.query("UPDATE chat_sessions SET mode = 'ai' WHERE id = $1", [lockReopenCloseId]);
-      lockRcResume.resolve();
-      let rcBlocked = false;
-      for (let i = 0; i < 100; i++) {
-        const { rows } = await admin.query<{ count: string }>(
-          "SELECT count(*)::text AS count FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
-          [rcPid],
-        );
-        if (Number(rows[0].count) > 0) {
-          rcBlocked = true;
-          break;
-        }
-        await new Promise((r) => setTimeout(r, 10));
-      }
-      assert.equal(rcBlocked, true, "addAssistantMessageIfAi must queue behind reopen-close transaction");
-      await rcBlocker.query("COMMIT");
-    } finally {
-      await rcBlocker.end().catch(() => {});
-    }
+      db.run("UPDATE chat_sessions SET mode = 'ai' WHERE id = ?", lockReopenCloseId);
+    });
+    lockRcResume.resolve();
     streamHook = null;
     const lockRcRes = await lockRcReq;
     assert.equal(lockRcRes.statusCode, 409);
-    const { rows: lockRcMsgs } = await pool.query<{ role: string; status: string | null }>(
-      "SELECT role, status FROM chat_messages WHERE session_id = $1 ORDER BY id",
-      [lockReopenCloseId],
+    const lockRcMsgs = db.all<{ role: string; status: string | null }>(
+      "SELECT role, status FROM chat_messages WHERE session_id = ? ORDER BY id",
+      lockReopenCloseId,
     );
     assert.equal(lockRcMsgs.at(-1)?.role, "assistant");
     assert.equal(lockRcMsgs.at(-1)?.status, "aborted");
 
-    // 2b-iii. Real two-connection FOR UPDATE row-lock race: while addAssistantMessageIfAi waits on the lock,
-    // another transaction inserts a newer user message for the same session (updating last_message_id while staying in ai).
+    // 2b-iii. While the reply is generated, a newer user message for the same session is committed (updating
+    // last_message_id while staying in ai): 409 with an aborted row.
     const lockNewUserId = randomUUID();
     const lockNuChunk1 = Promise.withResolvers<void>();
     const lockNuResume = Promise.withResolvers<void>();
@@ -666,51 +595,27 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
     for (let i = 0; i < 50 && (await listMessages(lockNewUserId)).length === 0; i++) {
       await new Promise((r) => setTimeout(r, 5));
     }
-    const nuBlocker = new pg.Client({ connectionString: dbUrl, options: `-c search_path=${schema}` });
-    await nuBlocker.connect();
-    try {
-      const { rows: [{ pid: nuPid }] } = await nuBlocker.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
-      await nuBlocker.query("BEGIN");
-      const { rows: [{ id: newerUserId }] } = await nuBlocker.query<{ id: number }>(
-        "INSERT INTO chat_messages (session_id, role, content) VALUES ($1, 'user', 'Newer user turn') RETURNING id::int AS id",
-        [lockNewUserId],
-      );
-      await nuBlocker.query(
-        "UPDATE chat_sessions SET last_message_id = $2 WHERE id = $1",
-        [lockNewUserId, newerUserId],
-      );
-      lockNuResume.resolve();
-      let nuBlocked = false;
-      for (let i = 0; i < 100; i++) {
-        const { rows } = await admin.query<{ count: string }>(
-          "SELECT count(*)::text AS count FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
-          [nuPid],
-        );
-        if (Number(rows[0].count) > 0) {
-          nuBlocked = true;
-          break;
-        }
-        await new Promise((r) => setTimeout(r, 10));
-      }
-      assert.equal(nuBlocked, true, "addAssistantMessageIfAi must queue behind concurrent user-message transaction");
-      await nuBlocker.query("COMMIT");
-    } finally {
-      await nuBlocker.end().catch(() => {});
-    }
+    db.transaction(() => {
+      const newerUserId = db.run(
+        "INSERT INTO chat_messages (session_id, role, content) VALUES (?, 'user', 'Newer user turn')",
+        lockNewUserId,
+      ).lastInsertRowid;
+      db.run("UPDATE chat_sessions SET last_message_id = ? WHERE id = ?", newerUserId, lockNewUserId);
+    });
+    lockNuResume.resolve();
     streamHook = null;
     const lockNuRes = await lockNuReq;
     assert.equal(lockNuRes.statusCode, 409);
-    const { rows: lockNuMsgs } = await pool.query<{ role: string; status: string | null }>(
-      "SELECT role, status FROM chat_messages WHERE session_id = $1 ORDER BY id",
-      [lockNewUserId],
+    const lockNuMsgs = db.all<{ role: string; status: string | null }>(
+      "SELECT role, status FROM chat_messages WHERE session_id = ? ORDER BY id",
+      lockNewUserId,
     );
     assert.equal(lockNuMsgs.at(-1)?.role, "assistant");
     assert.equal(lockNuMsgs.at(-1)?.status, "aborted");
 
-    // 2b-iv. Reverse lock-order regression: hold session row lock, queue agent reopen (locks before allocating id)
-    // ahead of /chat user addMessage (allocates smaller id before waiting for session lock), then release lock and
-    // close back to ai mid-generation. GREATEST() prevents last_message_id from regressing to the smaller user id,
-    // so the stale AI reply is still aborted (409).
+    // 2b-iv. An agent reopen recorded mid-generation keeps last_message_id at MAX(chat_messages.id); closing back to ai
+    // without bumping the in-process epoch still makes the database guard reject the stale AI reply, and the in-flight
+    // request answers 409.
     const monoId = randomUUID();
     await ensureSession(monoId, "en", "203.0.113.10");
     await setThread(monoId, "thr-mono");
@@ -718,93 +623,42 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
     const monoResume = Promise.withResolvers<void>();
     streamHook = () =>
       (async function* () {
-        yield { type: "text", text: "Stale AI reply after reverse lock order" };
+        yield { type: "text", text: "Stale AI reply after reopen" };
         monoMidTurn.resolve();
         await monoResume.promise;
       })();
-    const monoBlocker = new pg.Client({ connectionString: dbUrl, options: `-c search_path=${schema}` });
-    await monoBlocker.connect();
-    let agentReplyPromise: ReturnType<typeof recordAgentReply>;
-    let monoChatPromise: Promise<{ statusCode: number }>;
-    try {
-      const { rows: [{ pid: monoPid }] } = await monoBlocker.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
-      await monoBlocker.query("BEGIN");
-      await monoBlocker.query("SELECT id FROM chat_sessions WHERE id = $1 FOR UPDATE", [monoId]);
-
-      // Queue agent reopen first (waits on session row lock BEFORE allocating chat_messages.id).
-      agentReplyPromise = recordAgentReply(monoId, "Agent queued first");
-      let agentWaiterPid: number | null = null;
-      for (let i = 0; i < 100; i++) {
-        const { rows } = await admin.query<{ pid: number }>(
-          "SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
-          [monoPid],
-        );
-        if (rows.length === 1) {
-          agentWaiterPid = rows[0].pid;
-          break;
-        }
-        await new Promise((r) => setTimeout(r, 10));
-      }
-      assert.ok(agentWaiterPid !== null, "agent reply must queue on the session row lock first");
-
-      // Queue /chat second: addMessage allocates a smaller chat_messages.id first, then waits on the tuple lock
-      // held by the queued agent reply (or directly on monoBlocker).
-      monoChatPromise = app.inject({
-        method: "POST",
-        url: "/chat",
-        payload: { sessionId: monoId, locale: "en", messages: [{ role: "user", content: "User queued second" }] },
-      });
-      let addMsgBlocked = false;
-      for (let i = 0; i < 100; i++) {
-        const { rows } = await admin.query<{ count: string }>(
-          `SELECT count(*)::text AS count FROM pg_stat_activity
-           WHERE pid <> $2 AND ($1 = ANY(pg_blocking_pids(pid)) OR $2 = ANY(pg_blocking_pids(pid)))`,
-          [monoPid, agentWaiterPid],
-        );
-        if (Number(rows[0].count) >= 1) {
-          addMsgBlocked = true;
-          break;
-        }
-        await new Promise((r) => setTimeout(r, 10));
-      }
-      assert.equal(addMsgBlocked, true, "addMessage must also queue behind the session row lock");
-
-      await monoBlocker.query("COMMIT");
-    } finally {
-      await monoBlocker.end().catch(() => {});
-    }
-    const monoAgentSaved = await agentReplyPromise!;
-    assert.ok(monoAgentSaved && "reopened" in monoAgentSaved && monoAgentSaved.reopened === true);
-    // Wait until addMessage has committed and runAiTurn is paused mid-generation.
+    const monoChatPromise = app.inject({
+      method: "POST",
+      url: "/chat",
+      payload: { sessionId: monoId, locale: "en", messages: [{ role: "user", content: "User during reopen" }] },
+    });
     await monoMidTurn.promise;
+    const monoAgentSaved = await recordAgentReply(monoId, "Agent during the turn");
+    assert.ok(monoAgentSaved && "reopened" in monoAgentSaved && monoAgentSaved.reopened === true);
     const monoBeforeClose = await listMessages(monoId);
     const monoUserMsg = monoBeforeClose.find((m) => m.role === "user");
     assert.ok(monoUserMsg, "user message must be committed");
-    assert.ok(
-      monoUserMsg.id < monoAgentSaved.id,
-      `expected reverse lock-order allocation (user id ${monoUserMsg.id} < agent id ${monoAgentSaved.id})`,
-    );
-    const { rows: [monoCheck] } = await pool.query<{ last_message_id: string | null; max_id: string | null }>(
-      `SELECT s.last_message_id::text, (SELECT max(id)::text FROM chat_messages WHERE session_id = $1) AS max_id
-       FROM chat_sessions s WHERE s.id = $1`,
-      [monoId],
-    );
+    const monoCheck = db.get<{ last_message_id: number | null; max_id: number | null }>(
+      `SELECT s.last_message_id, (SELECT max(id) FROM chat_messages WHERE session_id = ?) AS max_id
+       FROM chat_sessions s WHERE s.id = ?`,
+      monoId, monoId,
+    )!;
     assert.equal(monoCheck.last_message_id, monoCheck.max_id, "last_message_id must never regress below MAX(chat_messages.id)");
     // Close back to ai mid-generation without bumping in-process epoch, then verify both the DB guard
     // (independent of in-process epoch) and the in-flight /chat request reject the stale AI reply.
-    await pool.query("UPDATE chat_sessions SET mode = 'ai' WHERE id = $1", [monoId]);
+    db.run("UPDATE chat_sessions SET mode = 'ai' WHERE id = ?", monoId);
     assert.equal(
       await addAssistantMessageIfAi(monoId, monoUserMsg.id, "Direct DB stale reply check", { status: "complete", model: "test" }),
       null,
       "addAssistantMessageIfAi must reject stale userMessageId even without in-process epoch bump",
     );
     monoResume.resolve();
-    const monoRes = await monoChatPromise!;
+    const monoRes = await monoChatPromise;
     streamHook = null;
     assert.equal(monoRes.statusCode, 409);
-    const { rows: monoMsgs } = await pool.query<{ role: string; status: string | null }>(
-      "SELECT role, status FROM chat_messages WHERE session_id = $1 ORDER BY id",
-      [monoId],
+    const monoMsgs = db.all<{ role: string; status: string | null }>(
+      "SELECT role, status FROM chat_messages WHERE session_id = ? ORDER BY id",
+      monoId,
     );
     assert.equal(monoMsgs.at(-1)?.role, "assistant");
     assert.equal(monoMsgs.at(-1)?.status, "aborted");
@@ -813,8 +667,8 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
     // if externally taken over when the error happens, re-check routes to takeover path.
     const saveErrId = randomUUID();
     let saveErrThrown = false;
-    beforeQueryHook = async (sql) => {
-      if (!saveErrThrown && sql.includes("AND last_message_id = $8")) {
+    beforeQueryHook = (sql) => {
+      if (!saveErrThrown && sql.includes("AND mode = 'ai' AND last_message_id = ?")) {
         saveErrThrown = true;
         throw new Error("simulated insert error");
       }
@@ -832,13 +686,13 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
     const saveErrTakeoverId = randomUUID();
     let saveErrTakeoverThrown = false;
     posts.length = 0;
-    beforeQueryHook = async (sql) => {
-      if (!saveErrTakeoverThrown && sql.includes("AND last_message_id = $8")) {
+    beforeQueryHook = (sql) => {
+      if (!saveErrTakeoverThrown && sql.includes("AND mode = 'ai' AND last_message_id = ?")) {
         saveErrTakeoverThrown = true;
-        await pool.query(
-          "UPDATE chat_sessions SET mode = 'human', handoff_thread = 'thr-err-takeover' WHERE id = $1",
-          [saveErrTakeoverId],
-        );
+        // the takeover is committed by someone else, so the failed transaction does not undo it
+        outsideTransaction(() => {
+          db.run("UPDATE chat_sessions SET mode = 'human', handoff_thread = 'thr-err-takeover' WHERE id = ?", saveErrTakeoverId);
+        });
         throw new Error("simulated insert error after takeover");
       }
     };
@@ -889,10 +743,10 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
     posts.length = 0;
     const missingThreadErrors: unknown[] = [];
     let noThreadRaced = false;
-    beforeQueryHook = async (sql) => {
-      if (!noThreadRaced && sql.includes("AND last_message_id = $8")) {
+    beforeQueryHook = (sql) => {
+      if (!noThreadRaced && sql.includes("AND mode = 'ai' AND last_message_id = ?")) {
         noThreadRaced = true;
-        await pool.query("UPDATE chat_sessions SET mode = 'human', handoff_thread = NULL WHERE id = $1", [noThreadTakeoverId]);
+        db.run("UPDATE chat_sessions SET mode = 'human', handoff_thread = NULL WHERE id = ?", noThreadTakeoverId);
       }
     };
     const noThreadResult = await runAiTurn({
@@ -915,13 +769,10 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
     const failFwdId = randomUUID();
     let failFwdRaced = false;
     failChannelPost = true;
-    beforeQueryHook = async (sql) => {
-      if (!failFwdRaced && sql.includes("AND last_message_id = $8")) {
+    beforeQueryHook = (sql) => {
+      if (!failFwdRaced && sql.includes("AND mode = 'ai' AND last_message_id = ?")) {
         failFwdRaced = true;
-        await pool.query(
-          "UPDATE chat_sessions SET mode = 'human', handoff_thread = 'thr-fail-fwd' WHERE id = $1",
-          [failFwdId],
-        );
+        db.run("UPDATE chat_sessions SET mode = 'human', handoff_thread = 'thr-fail-fwd' WHERE id = ?", failFwdId);
       }
     };
     const failFwdRes = await app.inject({
@@ -939,10 +790,7 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
     const beforeId = randomUUID();
     posts.length = 0;
     beforeModelHook = async (turn) => {
-      await pool.query(
-        "UPDATE chat_sessions SET mode = 'human', handoff_thread = 'thr-before' WHERE id = $1",
-        [turn.session.id],
-      );
+      db.run("UPDATE chat_sessions SET mode = 'human', handoff_thread = 'thr-before' WHERE id = ?", turn.session.id);
       return { result: { kind: "reply", text: "Short-circuit AI reply" } };
     };
     const beforeRes = await app.inject({
@@ -985,10 +833,7 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
     const abortCtrl = new AbortController();
     finalizeHook = async () => {
       abortCtrl.abort();
-      await pool.query(
-        "UPDATE chat_sessions SET mode = 'human', handoff_thread = 'thr-keep-abort' WHERE id = $1",
-        [keepAbortId],
-      );
+      db.run("UPDATE chat_sessions SET mode = 'human', handoff_thread = 'thr-keep-abort' WHERE id = ?", keepAbortId);
       return { text: "Order submitted", status: "complete", handoff: false, keepOnAbort: true };
     };
     const keepAbortTurn = await runAiTurn({
@@ -1005,9 +850,9 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
     finalizeHook = null;
     assert.deepEqual(keepAbortTurn, { kind: "forwarded" });
     assert.deepEqual(posts, [{ thread: "thr-keep-abort", text: "Customer: Confirm order" }]);
-    const { rows: keepAbortMsgs } = await pool.query<{ role: string; status: string | null }>(
-      "SELECT role, status FROM chat_messages WHERE session_id = $1 ORDER BY id",
-      [keepAbortId],
+    const keepAbortMsgs = db.all<{ role: string; status: string | null }>(
+      "SELECT role, status FROM chat_messages WHERE session_id = ? ORDER BY id",
+      keepAbortId,
     );
     assert.equal(keepAbortMsgs.at(-1)?.status, "aborted");
 
@@ -1124,10 +969,10 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
     const abaRes = await abaReq;
     assert.equal(abaRes.statusCode, 409);
     assert.equal(finalizeCalls, finalizeBeforeAba);
-    const { rows: abaMsgs } = await pool.query<{ role: string; status: string | null }>(
-      "SELECT role, status FROM chat_messages WHERE session_id = $1 ORDER BY id",
-      [abaId],
-    );
+    const abaMsgs = db.all<{ role: string; status: string | null }>(
+      "SELECT role, status FROM chat_messages WHERE session_id = ? ORDER BY id",
+      abaId,
+    ).map((row) => ({ ...row }));
     assert.deepEqual(abaMsgs, [
       { role: "user", status: null },
       { role: "assistant", status: "aborted" },
@@ -1136,10 +981,7 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
 
     // 4. Web channel access boundary: non-web sessions return 404 across all 4 routes and are never modified.
     const tgId = randomUUID();
-    await pool.query(
-      "INSERT INTO chat_sessions (id, channel, locale) VALUES ($1, 'telegram', 'fr')",
-      [tgId],
-    );
+    db.run("INSERT INTO chat_sessions (id, channel, locale) VALUES (?, 'telegram', 'fr')", tgId);
     assert.equal(await ensureSession(tgId, "en", "203.0.113.50"), undefined);
     assert.equal((await getSession(tgId))?.locale, "fr");
 
@@ -1207,11 +1049,8 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
     // Optional historyContent restores stored history for model context without altering the current turn's message.
     const stripId = randomUUID();
     capturedRequests.length = 0;
-    await pool.query("INSERT INTO chat_sessions (id, channel, locale) VALUES ($1, 'web', 'en')", [stripId]);
-    await pool.query(
-      "INSERT INTO chat_messages (session_id, role, content) VALUES ($1, 'user', 'Stored question\n[meta: stored-only]')",
-      [stripId],
-    );
+    db.run("INSERT INTO chat_sessions (id, channel, locale) VALUES (?, 'web', 'en')", stripId);
+    db.run("INSERT INTO chat_messages (session_id, role, content) VALUES (?, 'user', 'Stored question\n[meta: stored-only]')", stripId);
     historyContentHook = (content, role) => (role === "user" ? content.replace(/\n\[meta: [^\n]+\]$/, "") : content);
     try {
       const stripRes = await app.inject({
@@ -1295,7 +1134,7 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
         await setThread(id, thread);
         await setMode(id, "human");
         const count = posts.length;
-        beforeQueryHook = async sql => { if (sql.includes("INSERT INTO chat_messages")) throw Error("storage down"); };
+        beforeQueryHook = sql => { if (sql.includes("INSERT INTO chat_messages")) throw Error("storage down"); };
         const failed = await postUser(id, key);
         beforeQueryHook = null;
         assert.equal(posts.length, count);
@@ -1378,8 +1217,8 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
         yield { type: "text", text: "Connecting now" };
         yield { type: "handoff" };
       };
-      beforeQueryHook = async (sql, args) => {
-        if (sql.includes("INSERT INTO chat_messages") && args?.[1] === "assistant") throw Error("storage down");
+      beforeQueryHook = (sql, args) => {
+        if (sql.includes("INSERT INTO chat_messages") && args[1] === "assistant") throw Error("storage down");
       };
       const key = randomUUID();
       const result = await postUser(id, key);
@@ -1412,7 +1251,7 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
       const key = randomUUID();
       await app.inject({ method: "POST", url: "/chat/handoff", payload: { sessionId: id, locale: "en" } });
       const count = posts.length;
-      beforeQueryHook = async sql => { if (sql.includes("INSERT INTO chat_messages")) throw Error("storage down"); };
+      beforeQueryHook = sql => { if (sql.includes("INSERT INTO chat_messages")) throw Error("storage down"); };
       const result = await postUser(id, key);
       beforeQueryHook = null;
       assert.equal(posts.length, count);
@@ -1425,7 +1264,9 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
     await t.test("handoff passes only the last 100 messages in order", async () => {
       const id = randomUUID();
       await ensureSession(id, "en", "127.0.0.1");
-      await pool.query("INSERT INTO chat_messages(session_id,role,content) SELECT $1,'user','row-'||i FROM generate_series(1,101) i", [id]);
+      db.transaction(() => {
+        for (let i = 1; i <= 101; i++) db.run("INSERT INTO chat_messages (session_id, role, content) VALUES (?, 'user', ?)", id, `row-${i}`);
+      });
       await handoff(id);
       assert.doesNotMatch(posts.at(-1)!.text, /row-1\b/);
       assert.match(posts.at(-1)!.text, /row-2[\s\S]*row-101/);
@@ -1433,7 +1274,10 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
     await t.test("message IDs above int32 remain numbers on all store paths", async () => {
       const id = randomUUID();
       await ensureSession(id, "en", "127.0.0.1");
-      await pool.query("ALTER TABLE chat_messages ALTER COLUMN id RESTART WITH 2147483648");
+      // the next chat_messages id is 2147483648
+      if (db.run("UPDATE sqlite_sequence SET seq = 2147483647 WHERE name = 'chat_messages'").changes === 0) {
+        db.run("INSERT INTO sqlite_sequence (name, seq) VALUES ('chat_messages', 2147483647)");
+      }
       await setThread(id, "bigint-thread");
       const first = await addMessage(id, "user", "Hello");
       assert.equal(first, 2147483648);
@@ -1449,7 +1293,9 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
     await t.test("SSE pages through agent history in order", async () => {
       const id = randomUUID();
       await ensureSession(id, "en", "127.0.0.1");
-      await pool.query("INSERT INTO chat_messages(session_id,role,content) SELECT $1,'agent',i::text FROM generate_series(1,205) i", [id]);
+      db.transaction(() => {
+        for (let i = 1; i <= 205; i++) db.run("INSERT INTO chat_messages (session_id, role, content) VALUES (?, 'agent', ?)", id, String(i));
+      });
       assert.equal((await agentMessagesAfter(id, 0)).length, 100);
       const response = await fetch(`${address}/chat/${id}/events`, { signal: AbortSignal.timeout(3000) });
       const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
@@ -1467,7 +1313,7 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
       await ensureSession(id, "en", "127.0.0.1");
       await addMessage(id, "agent", "offline");
       const next = await addMessage(id, "agent", "live");
-      beforeQueryHook = async sql => {
+      beforeQueryHook = sql => {
         if (!sql.includes("role = 'agent'")) return;
         publish(id, { type: "mode", mode: "human" });
         publish(id, { type: "message", id: next });
@@ -1518,7 +1364,7 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
       const id = randomUUID();
       await ensureSession(id, "en", "127.0.0.1");
       let burstQueued = false;
-      beforeQueryHook = async (sql) => {
+      beforeQueryHook = (sql) => {
         if (!sql.includes("role = 'agent'")) return;
         for (let i = 0; i < 60; i++) publish(id, { type: "mode", mode: i % 2 ? "human" : "ai" });
       };
@@ -1650,26 +1496,35 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
     closeChatStreams();
     await stopPresence();
     await app.close().catch(() => {});
-    await pool.end();
-    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});
-    await admin.end().catch(() => {});
   }
 });
 
-test("two chats in one process keep their own sessions, live events and storage", async () => {
+test("two chats in one process keep their own sessions, live events and storage", async (t) => {
   const queries: string[][] = [[], []];
-  const make = (i: number) => createChat({
-    db: { query: async (text: string) => { queries[i].push(text); return { rows: [], rowCount: 0 }; }, connect: async () => { throw new Error("unused"); } },
-    llm: fixture.llm,
-    turn: createBaseTurnPlugin(),
-  });
+  const databases = [tempDatabase(), tempDatabase()];
+  const make = (i: number) => {
+    const chat = createChat({ databasePath: databases[i].path, llm: fixture.llm, turn: createBaseTurnPlugin() });
+    const chatDb = chatContext(chat).db;
+    for (const method of ["all", "get", "run"] as const) {
+      const original = chatDb[method] as (sql: string, ...params: unknown[]) => unknown;
+      t.mock.method(chatDb, method, (sql: string, ...params: unknown[]) => {
+        queries[i].push(sql);
+        return original.call(chatDb, sql, ...params);
+      });
+    }
+    return chat;
+  };
   const [a, b] = [make(0), make(1)];
-  await a.store.getSession(randomUUID());
-  assert.equal(queries[0].length, 1);
-  assert.equal(queries[1].length, 0);
-  await b.store.getSession(randomUUID());
-  assert.equal(queries[1].length, 1);
-  await Promise.all([a.stop(), b.stop()]);
+  try {
+    await a.store.getSession(randomUUID());
+    assert.equal(queries[0].length, 1);
+    assert.equal(queries[1].length, 0);
+    await b.store.getSession(randomUUID());
+    assert.equal(queries[1].length, 1);
+  } finally {
+    await Promise.all([a.stop(), b.stop()]);
+    for (const database of databases) database.remove();
+  }
 });
 
 test("tool calls count when the stream ends with finish_reason stop or without a finish reason", async t => {

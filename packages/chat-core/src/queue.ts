@@ -2,7 +2,7 @@
 
 export type SessionQueue = ReturnType<typeof createSessionQueue>;
 
-// lock: runs the work holding the session's cross-process lock (see locks.ts); without it the queue is per process only.
+// lock: runs one session's work with its time limit (see locks.ts); without it the work has no time limit.
 export function createSessionQueue(lock?: <T>(sessionId: string, fn: (signal: AbortSignal) => Promise<T>) => Promise<T>) {
   const pending = new Map<string, Promise<void>>();
   const pinnedEpochs = new Map<string, number>(); // epochs for sessions with active observers (never evicted while pinned)
@@ -55,7 +55,7 @@ export function createSessionQueue(lock?: <T>(sessionId: string, fn: (signal: Ab
     };
   }
 
-  // Serializes async operations for the same session: in this process by a queue, across processes by the lock.
+  // Serializes async operations for the same session.
   // Callers must not nest runSerially for the same sessionId.
   async function runSerially<T>(sessionId: string, fn: (signal?: AbortSignal) => Promise<T>): Promise<T> {
     const key = normalizeId(sessionId);
@@ -65,7 +65,6 @@ export function createSessionQueue(lock?: <T>(sessionId: string, fn: (signal: Ab
     pending.set(key, turn.promise);
     try {
       if (previous) await previous;
-      // queued here first, so requests of one session in this process do not hold connections waiting for the lock
       return await (lock ? lock(key, (signal) => fn(signal)) : fn());
     } finally {
       turn.resolve();

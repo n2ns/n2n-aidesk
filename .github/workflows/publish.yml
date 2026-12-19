@@ -13,18 +13,6 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:17
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
     steps:
       - uses: actions/checkout@v6
 
@@ -73,22 +61,8 @@ jobs:
       - run: npm run build
       - run: npm run typecheck
 
-      # Create 2 empty test databases: chat_core_test (shared sequentially by chat-core and chat-web),
-      # and chat_telegram_test (chat-telegram).
-      - name: Create test databases
-        env:
-          PGHOST: localhost
-          PGUSER: postgres
-          PGPASSWORD: postgres
-        run: |
-          createdb chat_core_test
-          createdb chat_telegram_test
-
-      - name: Test
-        env:
-          CHAT_CORE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/chat_core_test
-          CHAT_TELEGRAM_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/chat_telegram_test
-        run: npm test
+      # The tests use temporary SQLite files.
+      - run: npm test
 
       # A rerun after a later package failed skips the versions already on npm.
       - name: Publish packages

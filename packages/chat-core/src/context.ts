@@ -1,3 +1,4 @@
+import type { ChatDatabase } from "./db.js";
 import type { LiveEvents } from "./events.js";
 import type { Handoffs } from "./handoff.js";
 import type { IdleHandback } from "./idle.js";
@@ -8,12 +9,12 @@ import type { ChatRateLimiter } from "./rate-limit.js";
 import type { ChatStore } from "./store.js";
 import type { Turns } from "./turn.js";
 import type {
-  AgentChannel, ChannelPresence, ChatDb, ChatEventSink, ChatLogger, ChatRedis, CustomerChannel, HandoffPlugin, LlmClient, TurnPlugin,
+  AgentChannel, ChannelPresence, ChatEventSink, ChatLogger, ChatRedis, CustomerChannel, HandoffPlugin, LlmClient, TurnPlugin,
 } from "./types.js";
 
 // Everything one Chat instance holds. Modules receive it instead of reading a global runtime.
 export type ChatContext = {
-  db: ChatDb;
+  db: ChatDatabase;
   redis?: ChatRedis;
   llm: LlmClient;
   turn: TurnPlugin;

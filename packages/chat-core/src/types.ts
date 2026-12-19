@@ -1,20 +1,8 @@
 // Contracts shared by the generic chat core and the site plugin / channels built on it.
+import type { ChatDatabase } from "./db.js";
 import type { ChatStore } from "./store.js";
 
-export type { ChatStore };
-
-// Subset of pg.Pool / pg.Client used by the chat core and channel stores. Declared structurally so
-// consumers do not need @types/pg. Message ids are bigint in SQL and plain numbers in JS (exact up to 2^53).
-export type ChatQuery = <R extends Record<string, unknown> = Record<string, any>>(
-  text: string,
-  values?: unknown[],
-) => Promise<{ rows: R[]; rowCount: number | null }>;
-
-// One connection taken from the pool; release(true) destroys it instead of returning it.
-export type ChatDbClient = { query: ChatQuery; release(destroy?: boolean | Error): void };
-
-// A pg.Pool satisfies it. connect() is used for session locks and LISTEN.
-export type ChatDb = { query: ChatQuery; connect(): Promise<ChatDbClient> };
+export type { ChatDatabase, ChatStore };
 
 // Subset of the node-redis client used by core/rate-limit.ts.
 export type ChatRedis = {
@@ -346,9 +334,7 @@ export interface CustomerChannel {
   start?(): Promise<void>;
   stop?(): Promise<void>;
   // deletes the channel's own records older than the retention horizon (called by the daily purge)
-  purge?(db: Pick<ChatDb, "query">, retentionDays: number): Promise<void>;
-  // the channel package's numbered SQL files, applied by chat.migrate() after the core's
-  readonly migrations?: { package: string; dir: URL };
+  purge?(db: ChatDatabase, retentionDays: number): Promise<void>;
 }
 
 // The staff desk: where conversations handed to a person go. A thread is the channel's own id, kept as text in
@@ -365,7 +351,5 @@ export interface AgentChannel {
   // registered by chat.fastify
   readonly routes?: ChatRoutes;
   // deletes the channel's own records older than the retention horizon (called by the daily purge)
-  purge?(db: Pick<ChatDb, "query">, retentionDays: number): Promise<void>;
-  // the channel package's numbered SQL files, applied by chat.migrate() after the core's
-  readonly migrations?: { package: string; dir: URL };
+  purge?(db: ChatDatabase, retentionDays: number): Promise<void>;
 }

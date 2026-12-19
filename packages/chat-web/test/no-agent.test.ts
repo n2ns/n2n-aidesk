@@ -1,14 +1,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import Fastify from "fastify";
-import pg from "pg";
 import { createChat } from "@n2ns/chat-core";
+import { chatContext } from "@n2ns/chat-core/internal";
 import type { LlmClient, StreamEvent, TurnPlugin } from "@n2ns/chat-core/types";
 import { webChannel } from "../dist/index.js";
+import { tempDatabase } from "./temp-db.ts";
 
-const dbUrl = process.env.CHAT_CORE_TEST_DATABASE_URL;
 const SETTINGS = { ipDaily: 100, sessionDaily: 100, messageMinute: 100, handoffMinute: 100, idleMinutes: 30 };
 
 // what the fake model does for the next turn
@@ -49,27 +48,23 @@ const llm: LlmClient = {
   async json() { return { content: "{}", promptTokens: 0, completionTokens: 0 }; },
 };
 
-test("a chat without an agent channel never asks for contact or leaves a pending handoff", { skip: !dbUrl }, async (t) => {
-  const schema = `na_${randomUUID().replace(/-/g, "")}`;
-  const admin = new pg.Pool({ connectionString: dbUrl });
-  await admin.query(`CREATE SCHEMA ${schema}`);
-  const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
+test("a chat without an agent channel never asks for contact or leaves a pending handoff", async (t) => {
+  const database = tempDatabase();
   const warnings: string[] = [];
   const errors: unknown[] = [];
   const chat = createChat({
-    db: pool, llm, turn: turnPlugin(), customers: [webChannel()],
+    databasePath: database.path, llm, turn: turnPlugin(), customers: [webChannel()],
     logger: { error: (e) => { errors.push(e); }, warn: (m) => { warnings.push(m); } },
   });
   const app = Fastify();
   try {
-    await chat.migrate();
     await app.register(chat.fastify);
     await app.ready();
     const send = (sessionId: string, content: string) => app.inject({
       method: "POST", url: "/chat", payload: { sessionId, locale: "en", messages: [{ role: "user", content }] },
     });
     const pending = async (sessionId: string) =>
-      (await pool.query("SELECT mode, pending_handoff FROM chat_sessions WHERE id = $1", [sessionId])).rows[0];
+      ({ ...chatContext(chat).db.get("SELECT mode, pending_handoff FROM chat_sessions WHERE id = ?", sessionId) });
 
     await t.test("POST /chat/handoff answers 409 chat_handoff_unavailable and the next message gets an AI reply", async () => {
       script = "reply";
@@ -110,8 +105,7 @@ test("a chat without an agent channel never asks for contact or leaves a pending
     });
   } finally {
     await app.close();
-    await pool.end();
-    await admin.query(`DROP SCHEMA ${schema} CASCADE`);
-    await admin.end();
+    await chat.stop();
+    database.remove();
   }
 });

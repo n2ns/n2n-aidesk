@@ -1,17 +1,21 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import Fastify, { type FastifyInstance } from "fastify";
-import pg from "pg";
 import { createChat, type ChatOptions } from "@n2ns/chat-core";
+import { chatContext } from "@n2ns/chat-core/internal";
 import type { HandoffPlugin, LlmClient, TurnPlugin } from "@n2ns/chat-core/types";
 import { telegramAgent } from "../dist/agent.js";
 import { createTelegramBot } from "../dist/bot.js";
 import { telegramCustomer, type TelegramCustomerOptions } from "../dist/customer.js";
+import { TELEGRAM_MIGRATIONS } from "../dist/migrations.js";
 import { TELEGRAM_BOT_TEXTS, TELEGRAM_NOTICES } from "../dist/texts.js";
 import { telegramWebhook } from "../dist/webhook.js";
 
-const dbUrl = process.env.CHAT_TELEGRAM_TEST_DATABASE_URL;
 const SUPPORT = -100800;
 const SECRET = "review-secret";
 
@@ -56,25 +60,18 @@ type SetupOptions = {
   agent?: boolean;
   customer?: boolean;
   customerTexts?: TelegramCustomerOptions["texts"];
+  // the supportChatId given to telegramAgent (default: the support group's id)
+  supportChatId?: string;
   llm?: LlmClient;
   // answers a Bot API call instead of the default success
   respond?: (method: string, body: Record<string, any>) => Response | undefined | Promise<Response | undefined>;
   chatOptions?: Partial<ChatOptions>;
 };
 
-// One schema per test: a chat built from the public roles, mounted on a Fastify app.
+// One SQLite file per test: a chat built from the public roles, mounted on a Fastify app.
 async function setup(t: TestContext, options: SetupOptions = {}) {
-  const schema = `tg_review_${Date.now()}_${Math.floor(Math.random() * 1e6)}`;
-  const admin = new pg.Client({ connectionString: dbUrl });
-  await admin.connect();
-  await admin.query(`CREATE SCHEMA ${schema}`);
-  const pools: pg.Pool[] = [];
-  const newPool = () => {
-    const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
-    pools.push(pool);
-    return pool;
-  };
-  const pool = newPool();
+  const dir = mkdtempSync(join(tmpdir(), "n2n-chat-test-"));
+  const databasePath = join(dir, "chat.db");
   const sent: Sent[] = [];
   t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
     const method = String(url).split("/").at(-1)!;
@@ -96,17 +93,16 @@ async function setup(t: TestContext, options: SetupOptions = {}) {
   };
   const locales = options.locales ?? ["en"];
   const apps: FastifyInstance[] = [];
-  // a chat and its app; call again for a second "process" on the same database
-  const start = async (db: pg.Pool = pool, migrate = false) => {
+  // a chat and its app
+  const start = async () => {
     const bot = createTelegramBot({ token: "t", chatId: String(SUPPORT) });
     const webhook = telegramWebhook({ bot, secret: SECRET });
     const chat = createChat({
-      db, llm, turn: turnPlugin(locales), logger,
-      ...(options.agent === false ? {} : { handoff: handoffPlugin, agent: telegramAgent({ bot, supportChatId: String(SUPPORT), webhook }) }),
+      databasePath, migrations: [TELEGRAM_MIGRATIONS], llm, turn: turnPlugin(locales), logger,
+      ...(options.agent === false ? {} : { handoff: handoffPlugin, agent: telegramAgent({ bot, supportChatId: options.supportChatId ?? String(SUPPORT), webhook }) }),
       customers: options.customer === false ? [] : [telegramCustomer({ bot, webhook, ...(options.customerTexts ? { texts: options.customerTexts } : {}) })],
       ...options.chatOptions,
     });
-    if (migrate) await chat.migrate();
     const app = Fastify();
     apps.push(app);
     await app.register(chat.fastify);
@@ -116,12 +112,23 @@ async function setup(t: TestContext, options: SetupOptions = {}) {
     });
     return { chat, app, post };
   };
-  const first = await start(pool, true);
+  const first = await start();
+  // the test's own connection to the chat's database file (it stays usable after the chat stopped)
+  const sqlite = new DatabaseSync(databasePath);
+  sqlite.exec("PRAGMA foreign_keys = ON");
+  sqlite.exec("PRAGMA busy_timeout = 5000");
+  const db = {
+    all: <R = Record<string, any>>(query: string, ...params: SQLInputValue[]) => sqlite.prepare(query).all(...params).map((row) => ({ ...row }) as R),
+    get: <R = Record<string, any>>(query: string, ...params: SQLInputValue[]) => {
+      const row = sqlite.prepare(query).get(...params);
+      return row && ({ ...row } as R);
+    },
+    run: (query: string, ...params: SQLInputValue[]) => sqlite.prepare(query).run(...params),
+  };
   t.after(async () => {
     for (const app of apps) await app.close();
-    for (const p of pools) await p.end();
-    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});
-    await admin.end();
+    sqlite.close();
+    rmSync(dir, { recursive: true, force: true });
   });
   const privateMessage = (updateId: number, chatId: number, message: Record<string, unknown>) => ({
     update_id: updateId, message: { chat: { id: chatId, type: "private" }, from: { id: chatId, is_bot: false }, ...message },
@@ -133,19 +140,28 @@ async function setup(t: TestContext, options: SetupOptions = {}) {
   // a session handed to staff in topic threadId
   const humanSession = async (threadId: number, telegramChatId = threadId + 10_000) => {
     const id = randomUUID();
-    await pool.query(
-      "INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since) VALUES ($1, 'telegram', 'en', 'human', $2, now())",
-      [id, String(threadId)],
+    db.run(
+      "INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since) VALUES (?, 'telegram', 'en', 'human', ?, ?)",
+      id, String(threadId), Date.now(),
     );
-    await pool.query("INSERT INTO chat_telegram_customers (session_id, telegram_chat_id) VALUES ($1, $2)", [id, telegramChatId]);
+    db.run("INSERT INTO chat_telegram_customers (session_id, telegram_chat_id) VALUES (?, ?)", id, telegramChatId);
     return id;
   };
-  const modeOf = async (sessionId: string) =>
-    (await pool.query<{ mode: string }>("SELECT mode FROM chat_sessions WHERE id = $1", [sessionId])).rows[0].mode;
-  return { ...first, start, newPool, pool, apps, sent, errors, privateMessage, topicMessage, humanSession, modeOf };
+  const modeOf = async (sessionId: string) => db.get<{ mode: string }>("SELECT mode FROM chat_sessions WHERE id = ?", sessionId)!.mode;
+  // holds the session's serialized work (as a request of the session in progress would) until release() is called
+  const holdSession = (sessionId: string) => {
+    const release = Promise.withResolvers<void>();
+    const held = Promise.withResolvers<void>();
+    const done = chatContext(first.chat).queue.runSerially(sessionId, async () => {
+      held.resolve();
+      await release.promise;
+    });
+    return { held: held.promise, release: async () => { release.resolve(); await done; } };
+  };
+  return { ...first, start, db, apps, sent, errors, privateMessage, topicMessage, humanSession, modeOf, holdSession };
 }
 
-test("item 1: NUL characters outside message.text are stored and the update is handled", { skip: !dbUrl }, async (t) => {
+test("item 1: NUL characters outside message.text are stored and the update is handled", async (t) => {
   const s = await setup(t);
   const res = await s.post(s.privateMessage(1001, 501, {
     from: { id: 501, is_bot: false, first_name: "Bad\u0000Name" },
@@ -154,9 +170,9 @@ test("item 1: NUL characters outside message.text are stored and the update is h
   }));
   assert.equal(res.statusCode, 200);
   assert.deepEqual(s.sent.filter((m) => m.chatId === 501).map((m) => m.text), ["AI(hello)"]);
-  const { rows: [stored] } = await s.pool.query("SELECT status, payload FROM chat_telegram_inbound WHERE telegram_update_id = 1001");
+  const stored = s.db.get("SELECT status, payload FROM chat_telegram_inbound WHERE telegram_update_id = 1001")!;
   assert.equal(stored.status, "done");
-  assert.equal(stored.payload.message.from.first_name, "Bad\uFFFDName");
+  assert.equal(JSON.parse(stored.payload).message.from.first_name, "Bad\uFFFDName");
 
   // a photo with a caption containing NUL in a private chat: answered as unsupported
   const photo = await s.post(s.privateMessage(1002, 501, { caption: "cap\u0000tion", photo: [{ file_id: "f" }] }));
@@ -167,14 +183,14 @@ test("item 1: NUL characters outside message.text are stored and the update is h
   const sessionId = await s.humanSession(55);
   const reply = await s.post(s.topicMessage(1003, 55, { from: { id: 9, is_bot: false, first_name: "Staff\u0000" }, text: "Staff reply" }));
   assert.equal(reply.statusCode, 200);
-  const { rows } = await s.pool.query("SELECT content FROM chat_messages WHERE session_id = $1 AND role = 'agent'", [sessionId]);
+  const rows = s.db.all("SELECT content FROM chat_messages WHERE session_id = ? AND role = 'agent'", sessionId);
   assert.deepEqual(rows.map((r) => r.content), ["Staff reply"]);
   const groupPhoto = await s.post(s.topicMessage(1004, 55, { caption: "x\u0000", photo: [{ file_id: "f" }] }));
   assert.equal(groupPhoto.statusCode, 200);
   assert.equal(s.sent.at(-1)?.text, TELEGRAM_NOTICES.en.humanNonText);
 });
 
-test("item 2: the first message and a concurrent retry of it in another process create one session and one AI answer", { skip: !dbUrl, timeout: 20_000 }, async (t) => {
+test("item 2: the first message and a concurrent redelivery of it after its lease ran out create one session and one AI answer", { timeout: 20_000 }, async (t) => {
   let llmCalls = 0;
   const started = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
@@ -191,36 +207,34 @@ test("item 2: the first message and a concurrent retry of it in another process 
       async json() { return { content: "{}", promptTokens: 0, completionTokens: 0 }; },
     },
   });
-  const other = await s.start(s.newPool());
   const update = s.privateMessage(2001, 601, { text: "first" });
   const first = s.post(update);
   await started.promise;
-  // the first handling's lease runs out while it waits for the model: another process takes the update
-  await s.pool.query("UPDATE chat_telegram_inbound SET locked_until = now() - interval '1 second', next_attempt_at = now()");
-  const retry = other.post(update);
+  // the first handling's lease runs out while it waits for the model: a redelivery of the update takes it again
+  s.db.run("UPDATE chat_telegram_inbound SET locked_until = ?, next_attempt_at = ?", Date.now() - 1000, Date.now());
+  const retry = s.post(update);
   await new Promise((resolve) => setTimeout(resolve, 200));
   release.resolve();
   assert.equal((await first).statusCode, 200);
   assert.equal((await retry).statusCode, 200);
-  const { rows } = await s.pool.query("SELECT session_id FROM chat_telegram_customers WHERE telegram_chat_id = 601");
+  const rows = s.db.all("SELECT session_id FROM chat_telegram_customers WHERE telegram_chat_id = 601");
   assert.equal(rows.length, 1);
   assert.equal(llmCalls, 1);
   assert.deepEqual(s.sent.filter((m) => m.chatId === 601).map((m) => m.text), ["AI(first)"]);
 });
 
-test("item 3: /close queued behind a reopening reply closes the reopened handoff", { skip: !dbUrl }, async (t) => {
+test("item 3: /close queued behind a reopening reply closes the reopened handoff", async (t) => {
   const s = await setup(t);
   const sessionId = await s.humanSession(56);
   // the first /close waits for the session (busy elsewhere) while the next two updates arrive
-  const holder = await s.pool.connect();
-  await holder.query("SELECT pg_advisory_lock(hashtextextended($1, 0))", [`n2n-chat:${sessionId}`]);
+  const holder = s.holdSession(sessionId);
+  await holder.held;
   const pending = [];
   for (const [id, text] of [[3001, "/close"], [3002, "One more thing"], [3003, "/close"]] as const) {
     pending.push(s.post(s.topicMessage(id, 56, { text })));
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  await holder.query("SELECT pg_advisory_unlock(hashtextextended($1, 0))", [`n2n-chat:${sessionId}`]);
-  holder.release();
+  await holder.release();
   const results = await Promise.all(pending);
   assert.deepEqual(results.map((r) => r.statusCode), [200, 200, 200]);
   assert.equal(await s.modeOf(sessionId), "ai", "the second /close closes the handoff the reply reopened");
@@ -228,33 +242,32 @@ test("item 3: /close queued behind a reopening reply closes the reopened handoff
   assert.deepEqual(notices, [TELEGRAM_NOTICES.en.closed, TELEGRAM_NOTICES.en.reopenedTelegram, TELEGRAM_NOTICES.en.closed]);
 });
 
-test("item 3: /close waiting for the session while another process closes and reopens it closes the current handoff", { skip: !dbUrl }, async (t) => {
+test("item 3: /close waiting for the session while other work of the session closes and reopens it closes the current handoff", async (t) => {
   const s = await setup(t);
   const sessionId = await s.humanSession(57);
-  // another process holds the session's lock while it closes and reopens the handoff
-  const holder = await s.pool.connect();
-  await holder.query("SELECT pg_advisory_lock(hashtextextended($1, 0))", [`n2n-chat:${sessionId}`]);
+  // other work of the session holds it while it closes and reopens the handoff
+  const holder = s.holdSession(sessionId);
+  await holder.held;
   const close = s.post(s.topicMessage(3101, 57, { text: "/close" }));
   await new Promise((resolve) => setTimeout(resolve, 200));
-  await holder.query("UPDATE chat_sessions SET human_since = now() + interval '1 second' WHERE id = $1", [sessionId]);
-  await holder.query("SELECT pg_advisory_unlock(hashtextextended($1, 0))", [`n2n-chat:${sessionId}`]);
-  holder.release();
+  s.db.run("UPDATE chat_sessions SET human_since = human_since + 1000 WHERE id = ?", sessionId);
+  await holder.release();
   assert.equal((await close).statusCode, 200);
   assert.equal(await s.modeOf(sessionId), "ai");
   assert.equal(s.sent.at(-1)?.text, TELEGRAM_NOTICES.en.closed);
 });
 
-test("item 3: /close of a session already with the AI records nothing, so it does not count as a close", { skip: !dbUrl }, async (t) => {
+test("item 3: /close of a session already with the AI records nothing, so it does not count as a close", async (t) => {
   const s = await setup(t);
   const sessionId = await s.humanSession(58);
-  await s.pool.query("UPDATE chat_sessions SET mode = 'ai', human_since = NULL WHERE id = $1", [sessionId]);
+  s.db.run("UPDATE chat_sessions SET mode = 'ai', human_since = NULL WHERE id = ?", sessionId);
   assert.equal((await s.post(s.topicMessage(3201, 58, { text: "/close" }))).statusCode, 200);
-  const { rows } = await s.pool.query("SELECT 1 FROM chat_telegram_closes WHERE session_id = $1", [sessionId]);
+  const rows = s.db.all("SELECT 1 FROM chat_telegram_closes WHERE session_id = ?", sessionId);
   assert.equal(rows.length, 0);
   assert.equal(s.sent.length, 0);
 });
 
-test("item 4: a private reply refused with 429 is retried after Telegram's retry_after", { skip: !dbUrl }, async (t) => {
+test("item 4: a private reply refused with 429 is retried after Telegram's retry_after", async (t) => {
   let limited = true;
   const s = await setup(t, {
     respond: (method) => limited && method === "sendMessage"
@@ -262,15 +275,16 @@ test("item 4: a private reply refused with 429 is retried after Telegram's retry
       : undefined,
   });
   assert.equal((await s.post(s.privateMessage(4001, 641, { text: "/start" }))).statusCode, 200);
-  const { rows: [row] } = await s.pool.query<{ wait_s: number; status: string }>(
-    "SELECT extract(epoch from next_attempt_at - now())::float8 AS wait_s, status FROM chat_telegram_inbound WHERE telegram_update_id = 4001",
-  );
+  const stored = s.db.get<{ next_attempt_at: number; status: string }>(
+    "SELECT next_attempt_at, status FROM chat_telegram_inbound WHERE telegram_update_id = 4001",
+  )!;
+  const row = { wait_s: (stored.next_attempt_at - Date.now()) / 1000, status: stored.status };
   assert.equal(row.status, "pending");
   assert.ok(row.wait_s > 35 && row.wait_s <= 40, `waits retry_after (40 s), got ${row.wait_s}`);
   limited = false;
 });
 
-test("item 5a: region locales use the built-in en and zh texts and match Telegram language codes", { skip: !dbUrl }, async (t) => {
+test("item 5a: region locales use the built-in en and zh texts and match Telegram language codes", async (t) => {
   const s = await setup(t, { locales: ["en-US", "zh-CN"] });
   await s.post(s.privateMessage(5001, 651, { from: { id: 651, is_bot: false, language_code: "zh-hans" }, text: "/start" }));
   await s.post(s.privateMessage(5002, 652, { from: { id: 652, is_bot: false, language_code: "zh" }, text: "/start" }));
@@ -279,21 +293,21 @@ test("item 5a: region locales use the built-in en and zh texts and match Telegra
   assert.deepEqual(s.sent.map((m) => m.text), [
     TELEGRAM_BOT_TEXTS.welcome.zh, TELEGRAM_BOT_TEXTS.welcome.zh, TELEGRAM_BOT_TEXTS.welcome.en, TELEGRAM_BOT_TEXTS.welcome.en,
   ]);
-  const { rows } = await s.pool.query("SELECT locale FROM chat_sessions ORDER BY locale");
+  const rows = s.db.all("SELECT locale FROM chat_sessions ORDER BY locale");
   assert.deepEqual(rows.map((r) => r.locale), ["en-US", "en-US", "zh-CN", "zh-CN"]);
 });
 
-test("item 5b: a session whose stored locale the site no longer has answers /start in the site's first language", { skip: !dbUrl }, async (t) => {
+test("item 5b: a session whose stored locale the site no longer has answers /start in the site's first language", async (t) => {
   const s = await setup(t);
   const id = randomUUID();
-  await s.pool.query("INSERT INTO chat_sessions (id, channel, locale) VALUES ($1, 'telegram', 'fr')", [id]);
-  await s.pool.query("INSERT INTO chat_telegram_customers (session_id, telegram_chat_id) VALUES ($1, 661)", [id]);
+  s.db.run("INSERT INTO chat_sessions (id, channel, locale) VALUES (?, 'telegram', 'fr')", id);
+  s.db.run("INSERT INTO chat_telegram_customers (session_id, telegram_chat_id) VALUES (?, 661)", id);
   assert.equal((await s.post(s.privateMessage(5101, 661, { text: "/start" }))).statusCode, 200);
   assert.deepEqual(s.sent.map((m) => m.text), [TELEGRAM_BOT_TEXTS.welcome.en]);
   assert.deepEqual(s.errors, []);
 });
 
-test("item 5c: without an agent, /human answers the configurable noHuman text, other locales falling back to the first", { skip: !dbUrl }, async (t) => {
+test("item 5c: without an agent, /human answers the configurable noHuman text, other locales falling back to the first", async (t) => {
   const km = { welcome: { km: "w" }, unsupported: { km: "u" }, unavailable: { km: "unavailable km" }, humanActive: { km: "h" }, myLocation: { km: "l" } };
   const s = await setup(t, { agent: false, locales: ["en", "km"], customerTexts: { ...km, noHuman: { en: "No staff here." } } });
   await s.post(s.privateMessage(5201, 671, { text: "/human" }));
@@ -302,7 +316,7 @@ test("item 5c: without an agent, /human answers the configurable noHuman text, o
   assert.equal(TELEGRAM_BOT_TEXTS.noHuman.zh, "当前暂未开启人工客服。");
 });
 
-test("item 6: service messages in a topic (title change, pin, topic closed or reopened) post no notice", { skip: !dbUrl }, async (t) => {
+test("item 6: service messages in a topic (title change, pin, topic closed or reopened) post no notice", async (t) => {
   const s = await setup(t);
   await s.humanSession(59);
   const service = [
@@ -320,9 +334,9 @@ test("item 6: service messages in a topic (title change, pin, topic closed or re
   assert.deepEqual(s.sent, []);
 });
 
-test("item 8: the same chat registered on a new Fastify instance mounts the webhook there too", { skip: !dbUrl }, async (t) => {
+test("item 8: the same chat registered on a new Fastify instance mounts the webhook there too", async (t) => {
   const s = await setup(t);
-  await s.app.close();
+  // the first instance stays open: closing it stops the chat, and a stopped chat cannot be used again
   const app = Fastify();
   s.apps.push(app);
   await app.register(s.chat.fastify);
@@ -336,52 +350,39 @@ test("item 8: the same chat registered on a new Fastify instance mounts the webh
   assert.deepEqual(s.sent.map((m) => m.text), [TELEGRAM_BOT_TEXTS.welcome.en]);
 });
 
-test("item 8: telegramAgent trims supportChatId", { skip: !dbUrl }, async (t) => {
-  const s = await setup(t, { customer: false });
-  const bot = createTelegramBot({ token: "t", chatId: String(SUPPORT) });
-  const webhook = telegramWebhook({ bot, secret: SECRET });
-  const chat = createChat({
-    db: s.pool, llm: { model: "none", stream: async () => (async function* () {})(), json: async () => ({ content: "{}", promptTokens: 0, completionTokens: 0 }) },
-    turn: turnPlugin(["en"]), handoff: handoffPlugin, agent: telegramAgent({ bot, supportChatId: ` ${SUPPORT} `, webhook }),
-  });
-  const app = Fastify();
-  s.apps.push(app);
-  await app.register(chat.fastify);
-  await app.ready();
+test("item 8: telegramAgent trims supportChatId", async (t) => {
+  const s = await setup(t, { customer: false, supportChatId: ` ${SUPPORT} ` });
   const sessionId = await s.humanSession(81);
-  const res = await app.inject({
-    method: "POST", url: "/telegram/webhook", headers: { "x-telegram-bot-api-secret-token": SECRET },
-    payload: s.topicMessage(8101, 81, { text: "Reply in a trimmed group" }),
-  });
+  const res = await s.post(s.topicMessage(8101, 81, { text: "Reply in a trimmed group" }));
   assert.equal(res.statusCode, 200);
-  const { rows } = await s.pool.query("SELECT content FROM chat_messages WHERE session_id = $1 AND role = 'agent'", [sessionId]);
+  const rows = s.db.all("SELECT content FROM chat_messages WHERE session_id = ? AND role = 'agent'", sessionId);
   assert.deepEqual(rows.map((r) => r.content), ["Reply in a trimmed group"]);
 });
 
-test("item 9: the webhook answers 401 to a missing or wrong secret and stores nothing", { skip: !dbUrl }, async (t) => {
+test("item 9: the webhook answers 401 to a missing or wrong secret and stores nothing", async (t) => {
   const s = await setup(t);
   const update = s.privateMessage(9001, 901, { text: "/start" });
   assert.equal((await s.post(update, "wrong-secret")).statusCode, 401);
   const missing = await s.app.inject({ method: "POST", url: "/telegram/webhook", payload: update });
   assert.equal(missing.statusCode, 401);
-  const { rows } = await s.pool.query("SELECT 1 FROM chat_telegram_inbound");
+  const rows = s.db.all("SELECT 1 FROM chat_telegram_inbound");
   assert.equal(rows.length, 0);
   assert.deepEqual(s.sent, []);
 });
 
-test("item 9: an anonymous admin's reply is stored with a reminder; other sender_chat posts and bots are ignored", { skip: !dbUrl }, async (t) => {
+test("item 9: an anonymous admin's reply is stored with a reminder; other sender_chat posts and bots are ignored", async (t) => {
   const s = await setup(t);
   const sessionId = await s.humanSession(91);
   const anonymous = { from: { id: 1087968824, is_bot: true, username: "GroupAnonymousBot" }, sender_chat: { id: SUPPORT, type: "supergroup" } };
   assert.equal((await s.post(s.topicMessage(9101, 91, { ...anonymous, text: "Anonymous reply" }))).statusCode, 200);
   assert.equal((await s.post(s.topicMessage(9102, 91, { from: { id: 136817688, is_bot: true, username: "Channel_Bot" }, sender_chat: { id: -100123, type: "channel" }, text: "From a channel" }))).statusCode, 200);
   assert.equal((await s.post(s.topicMessage(9103, 91, { from: { id: 77, is_bot: true, username: "other_bot" }, text: "From a bot" }))).statusCode, 200);
-  const { rows } = await s.pool.query("SELECT content FROM chat_messages WHERE session_id = $1 AND role = 'agent'", [sessionId]);
+  const rows = s.db.all("SELECT content FROM chat_messages WHERE session_id = ? AND role = 'agent'", sessionId);
   assert.deepEqual(rows.map((r) => r.content), ["Anonymous reply"]);
   assert.deepEqual(s.sent.filter((m) => m.chatId === String(SUPPORT)).map((m) => m.text), [TELEGRAM_NOTICES.en.anonymousAdminReminder]);
 });
 
-test("item 9: onReady starts the retry sweep and onClose stops it", { skip: !dbUrl }, async (t) => {
+test("item 9: onReady starts the retry sweep and onClose stops it", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval"] });
   // the first send to each chat fails
   const failed = new Set<unknown>();
@@ -392,10 +393,10 @@ test("item 9: onReady starts the retry sweep and onClose stops it", { skip: !dbU
   });
   const pause = () => new Promise((resolve) => setImmediate(resolve)).then(() => new Promise((resolve) => setTimeout(resolve, 200)));
   const status = async (id: number) =>
-    (await s.pool.query<{ status: string }>("SELECT status FROM chat_telegram_inbound WHERE telegram_update_id = $1", [id])).rows[0].status;
+    s.db.get<{ status: string }>("SELECT status FROM chat_telegram_inbound WHERE telegram_update_id = ?", id)!.status;
   await s.post(s.privateMessage(9201, 921, { text: "/start" }));
   assert.equal(await status(9201), "pending");
-  await s.pool.query("UPDATE chat_telegram_inbound SET next_attempt_at = now()");
+  s.db.run("UPDATE chat_telegram_inbound SET next_attempt_at = ?", Date.now());
   t.mock.timers.tick(5_000);
   await pause();
   assert.equal(await status(9201), "done", "the sweep retried the update while the app is up");
@@ -404,36 +405,36 @@ test("item 9: onReady starts the retry sweep and onClose stops it", { skip: !dbU
   await s.post(s.privateMessage(9202, 922, { text: "/start" }));
   assert.equal(await status(9202), "pending");
   await s.app.close();
-  await s.pool.query("UPDATE chat_telegram_inbound SET next_attempt_at = now()");
+  s.db.run("UPDATE chat_telegram_inbound SET next_attempt_at = ?", Date.now());
   t.mock.timers.tick(15_000);
   await pause();
   assert.equal(await status(9202), "pending", "no sweep after the app closed");
 });
 
-test("item 9: finishInbound and failInbound of an expired lease leave a newer attempt alone", { skip: !dbUrl }, async (t) => {
+test("item 9: finishInbound and failInbound of an expired lease leave a newer attempt alone", async (t) => {
   const s = await setup(t);
   const { createTelegramStore } = await import("../dist/store.js");
-  const store = createTelegramStore(s.pool, { bumpSessionEpoch: () => 1, emit: () => {} });
+  const store = createTelegramStore(chatContext(s.chat).db, { bumpSessionEpoch: () => 1, emit: () => {} });
   await store.storeInbound(9301, { update_id: 9301 });
   assert.equal((await store.claimInbound(9301, 5, false))?.attempts, 1);
-  await s.pool.query("UPDATE chat_telegram_inbound SET locked_until = now() - interval '1 second'");
+  s.db.run("UPDATE chat_telegram_inbound SET locked_until = ?", Date.now() - 1000);
   assert.equal((await store.claimInbound(9301, 5, false))?.attempts, 2);
   await store.finishInbound(9301, 1);
   assert.equal(await store.failInbound(9301, "stale", 1), false);
-  const { rows: [row] } = await s.pool.query("SELECT status, last_error, locked_until > now() AS locked FROM chat_telegram_inbound");
-  assert.deepEqual(row, { status: "pending", last_error: null, locked: true });
+  const row = s.db.get("SELECT status, last_error, locked_until > ? AS locked FROM chat_telegram_inbound", Date.now())!;
+  assert.deepEqual(row, { status: "pending", last_error: null, locked: 1 });
   await store.finishInbound(9301, 2);
-  const { rows: [done] } = await s.pool.query("SELECT status FROM chat_telegram_inbound");
+  const done = s.db.get("SELECT status FROM chat_telegram_inbound")!;
   assert.equal(done.status, "done");
 });
 
-test("item 9: a chat with only the customer role ignores support-group messages", { skip: !dbUrl }, async (t) => {
+test("item 9: a chat with only the customer role ignores support-group messages", async (t) => {
   const s = await setup(t, { agent: false });
   const sessionId = await s.humanSession(95);
   assert.equal((await s.post(s.topicMessage(9501, 95, { text: "Staff reply" }))).statusCode, 200);
   assert.equal((await s.post(s.topicMessage(9502, 95, { text: "/close" }))).statusCode, 200);
   assert.equal((await s.post(s.topicMessage(9503, 95, { photo: [{ file_id: "f" }] }))).statusCode, 200);
-  const { rows } = await s.pool.query("SELECT 1 FROM chat_messages WHERE session_id = $1", [sessionId]);
+  const rows = s.db.all("SELECT 1 FROM chat_messages WHERE session_id = ?", sessionId);
   assert.equal(rows.length, 0);
   assert.equal(await s.modeOf(sessionId), "human");
   assert.deepEqual(s.sent, []);

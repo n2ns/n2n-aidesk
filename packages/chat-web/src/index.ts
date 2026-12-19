@@ -22,8 +22,8 @@ export function webChannel(options: WebChannelOptions = {}) {
     const channel: CustomerChannel = {
       id,
       capabilities: { presence: true, asksContactBeforeHandoff: true },
-      // the message is already stored: tell the open chat windows of every process, which read it from the database
-      // (the others get it when they reconnect); a failed NOTIFY leaves the row pending, so the outbox retries
+      // the message is already stored: tell the open chat windows of the session, which read it from the database
+      // (windows that are not open get it when they reconnect)
       deliver: async (target, message) => {
         await ctx.live.notify(target.sessionId, { type: "message", id: message.id });
       },

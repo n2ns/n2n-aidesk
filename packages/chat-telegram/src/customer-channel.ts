@@ -13,11 +13,9 @@ export function telegramCustomerChannel({ bot }: { bot: Pick<TelegramBot, "sendT
       id: "telegram",
       capabilities: { presence: false, asksContactBeforeHandoff: false },
       deliver: async (target, message, progress) => {
-        const { rows } = await ctx.db.query<{ chat_id: string }>(
-          "SELECT telegram_chat_id::text AS chat_id FROM chat_telegram_customers WHERE session_id = $1",
-          [target.sessionId],
-        );
-        const chatId = rows[0] ? Number(rows[0].chat_id) : undefined;
+        const chatId = ctx.db.get<{ chat_id: number }>(
+          "SELECT telegram_chat_id AS chat_id FROM chat_telegram_customers WHERE session_id = ?", target.sessionId,
+        )?.chat_id;
         if (chatId === undefined) throw new DeliveryError("The session has no Telegram chat", { permanent: true });
         try {
           await bot.sendToChat(chatId, message.content, { skipParts: progress.sentParts, onPartSent: progress.onPart });

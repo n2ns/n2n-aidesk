@@ -14,8 +14,8 @@ import {
   TRANSFER_TO_HUMAN_TOOL,
   translateReply,
 } from "../dist/helpers/index.js";
-import type { AgentChannel, ChatDb, ChatRedis, ChatStore, LlmClient, ModelRequest, StreamEvent, ToolProvider, TurnInput } from "../dist/types.js";
-import { runAiTurn, useFixture } from "./runtime-fixture.ts";
+import type { AgentChannel, ChatRedis, ChatStore, LlmClient, ModelRequest, StreamEvent, ToolProvider, TurnInput } from "../dist/types.js";
+import { ctx, runAiTurn, useFixture } from "./runtime-fixture.ts";
 
 test("TRANSFER_TO_HUMAN_TOOL defines a parameterless function tool", () => {
   assert.equal(TRANSFER_TO_HUMAN_TOOL.name, "transfer_to_human");
@@ -373,43 +373,9 @@ test("createBasicTurnPlugin runs a full turn with only a system prompt and suppo
   assert.equal(notices.code, "chat_rate_limit");
   assert.match(notices.message, /频繁/);
 
-  // Run an end-to-end turn through runAiTurn with minimal in-memory DB & fake LLM.
-  let nextMsgId = 10;
-  const savedMessages: { id: number; role: string; content: string; status: string | null }[] = [];
-  const db: ChatDb = {
-    async connect() {
-      throw new Error("unexpected connect in unit test");
-    },
-    async query(sql, values = []) {
-      if (sql.includes("FROM chat_messages WHERE session_id = $1 ORDER BY id DESC LIMIT 1")) {
-        return { rows: [], rowCount: 0 };
-      }
-      if (sql.includes("INSERT INTO chat_messages") && sql.includes("FOR UPDATE")) {
-        const id = ++nextMsgId;
-        savedMessages.push({
-          id,
-          role: "assistant",
-          content: String(values[1]),
-          status: String(values[2]),
-        });
-        return { rows: [{ id: String(id) } as never], rowCount: 1 };
-      }
-      if (sql.includes("INSERT INTO chat_messages")) {
-        const id = ++nextMsgId;
-        savedMessages.push({
-          id,
-          role: String(values[1]),
-          content: String(values[2]),
-          status: (values[3] as string | null) ?? null,
-        });
-        return { rows: [{ id: String(id) } as never], rowCount: 1 };
-      }
-      if (sql.includes("mode <> 'ai'")) {
-        return { rows: [{ mode: "ai", advanced: false } as never], rowCount: 1 };
-      }
-      return { rows: [], rowCount: 0 };
-    },
-  };
+  // Run an end-to-end turn through runAiTurn with the test chat's SQLite database & a fake LLM.
+  const sessionId = "00000000-0000-4000-8000-000000000001";
+  await ctx.store.ensureSession(sessionId, "en", null, "web");
 
   let capturedSystem = "";
   let capturedTools: string[] = [];
@@ -437,7 +403,6 @@ test("createBasicTurnPlugin runs a full turn with only a system prompt and suppo
   };
 
   useFixture({
-    db,
     redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
     llm,
     turn: turnPlugin,
@@ -447,7 +412,7 @@ test("createBasicTurnPlugin runs a full turn with only a system prompt and suppo
 
   const result = await runAiTurn({
     session: {
-      id: "00000000-0000-4000-8000-000000000001",
+      id: sessionId,
       channel: "web",
       locale: "en",
       mode: "ai",
@@ -468,6 +433,7 @@ test("createBasicTurnPlugin runs a full turn with only a system prompt and suppo
   assert.deepEqual(result, { kind: "reply", text: "Acme is open 9am-5pm." });
   assert.equal(capturedSystem, "You are Acme's support assistant.");
   assert.deepEqual(capturedTools, ["transfer_to_human"]);
+  const savedMessages = ctx.db.all<{ role: string; content: string }>("SELECT role, content FROM chat_messages WHERE session_id = ? ORDER BY id", sessionId);
   assert.equal(savedMessages.length, 2);
   assert.equal(savedMessages[0].role, "user");
   assert.equal(savedMessages[1].content, "Acme is open 9am-5pm.");
@@ -524,27 +490,6 @@ test("createBasicTurnPlugin runs a full turn with only a system prompt and suppo
 });
 
 test("createBasicTurnPlugin executes multi-round ToolProvider calls with native tool messages, enforces maxToolRounds, and handles tool errors without 502", async () => {
-  const createMemoryDb = (): ChatDb => {
-    let nextId = 1;
-    return {
-      async connect() {
-        throw new Error("unexpected connect");
-      },
-      async query(sql) {
-        if (sql.includes("FROM chat_messages WHERE session_id = $1 ORDER BY id DESC LIMIT 1")) {
-          return { rows: [], rowCount: 0 };
-        }
-        if (sql.includes("INSERT INTO chat_messages")) {
-          return { rows: [{ id: String(++nextId) } as never], rowCount: 1 };
-        }
-        if (sql.includes("mode <> 'ai'")) {
-          return { rows: [{ mode: "ai", advanced: false } as never], rowCount: 1 };
-        }
-        return { rows: [], rowCount: 0 };
-      },
-    };
-  };
-
   const baseSession = {
     id: "00000000-0000-4000-8000-000000000002",
     channel: "web",
@@ -554,6 +499,7 @@ test("createBasicTurnPlugin executes multi-round ToolProvider calls with native 
     shared_location: null,
     draft_version: null,
   };
+  await ctx.store.ensureSession(baseSession.id, "en", null, "web");
 
   // 1. Multi-round tool calls (2 rounds of tools -> final reply) using native assistant tool_calls + role: "tool".
   const requests: ModelRequest[] = [];
@@ -613,7 +559,6 @@ test("createBasicTurnPlugin executes multi-round ToolProvider calls with native 
   });
 
   useFixture({
-    db: createMemoryDb(),
     redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
     llm: multiRoundLlm,
     turn: turnPlugin,
@@ -677,7 +622,6 @@ test("createBasicTurnPlugin executes multi-round ToolProvider calls with native 
     maxToolRounds: 2,
   });
   useFixture({
-    db: createMemoryDb(),
     redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
     llm: infiniteToolLlm,
     turn: cappedPlugin,
@@ -736,7 +680,6 @@ test("createBasicTurnPlugin executes multi-round ToolProvider calls with native 
     toolProvider: failingProvider,
   });
   useFixture({
-    db: createMemoryDb(),
     redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
     llm: errorRecoverLlm,
     turn: errPlugin,
@@ -784,7 +727,6 @@ test("createBasicTurnPlugin executes multi-round ToolProvider calls with native 
     toolProvider: listFailProvider,
   });
   useFixture({
-    db: createMemoryDb(),
     redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
     llm: listFailLlm,
     turn: listFailPlugin,
@@ -809,27 +751,6 @@ test("createBasicTurnPlugin executes multi-round ToolProvider calls with native 
 });
 
 test("independent review findings 2, 3, 4 in createBasicTurnPlugin", async () => {
-  const createMemoryDb = (): ChatDb => {
-    let nextId = 1;
-    return {
-      async connect() {
-        throw new Error("unexpected connect");
-      },
-      async query(sql) {
-        if (sql.includes("FROM chat_messages WHERE session_id = $1 ORDER BY id DESC LIMIT 1")) {
-          return { rows: [], rowCount: 0 };
-        }
-        if (sql.includes("INSERT INTO chat_messages")) {
-          return { rows: [{ id: String(++nextId) } as never], rowCount: 1 };
-        }
-        if (sql.includes("mode <> 'ai'")) {
-          return { rows: [{ mode: "ai", advanced: false } as never], rowCount: 1 };
-        }
-        return { rows: [], rowCount: 0 };
-      },
-    };
-  };
-
   const baseSession = {
     id: "00000000-0000-4000-8000-000000000003",
     channel: "web",
@@ -839,6 +760,7 @@ test("independent review findings 2, 3, 4 in createBasicTurnPlugin", async () =>
     shared_location: null,
     draft_version: null,
   };
+  await ctx.store.ensureSession(baseSession.id, "en", null, "web");
 
   // Finding 2: custom `tools` without `finalize` must still throw even when `toolProvider` is set.
   const dummyProvider: ToolProvider = { async list() { return []; }, async call() { return { text: "" }; } };
@@ -926,7 +848,6 @@ test("independent review findings 2, 3, 4 in createBasicTurnPlugin", async () =>
     toolProvider: schemaProvider,
   });
   useFixture({
-    db: createMemoryDb(),
     redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
     llm: schemaLlm,
     turn: schemaPlugin,
@@ -984,7 +905,6 @@ test("independent review findings 2, 3, 4 in createBasicTurnPlugin", async () =>
     toolProvider: listFailingProvider,
   });
   useFixture({
-    db: createMemoryDb(),
     redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
     llm: hallucinatingLlm,
     turn: listFailPlugin,
@@ -1049,7 +969,6 @@ test("independent review findings 2, 3, 4 in createBasicTurnPlugin", async () =>
     maxToolCallsPerRound: 2,
   });
   useFixture({
-    db: createMemoryDb(),
     redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
     llm: batchLlm,
     turn: batchPlugin,
@@ -1122,7 +1041,6 @@ test("independent review findings 2, 3, 4 in createBasicTurnPlugin", async () =>
     toolTimeoutMs: 40,
   });
   useFixture({
-    db: createMemoryDb(),
     redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
     llm: timeoutLlm,
     turn: timeoutPlugin,
@@ -1180,7 +1098,6 @@ test("independent review findings 2, 3, 4 in createBasicTurnPlugin", async () =>
     toolProvider: hugeErrProvider,
   });
   useFixture({
-    db: createMemoryDb(),
     redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
     llm: hugeErrLlm,
     turn: hugeErrPlugin,

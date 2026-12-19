@@ -1,15 +1,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { test } from "node:test";
-import pg from "pg";
+import { test, type TestContext } from "node:test";
 import { closeHumanMode, handoff, recordAgentReply } from "./runtime-fixture.ts";
 import { agentReplied, returnIdle, startPresence, stopPresence, streamClosed, streamOpened, watch } from "./runtime-fixture.ts";
 import { bumpSessionEpoch, runSerially, sessionEpoch } from "./runtime-fixture.ts";
 import { admitChatRequest } from "./runtime-fixture.ts";
 import { nextDayBoundary, type ChatRateOptions, type ChatRateRejection } from "@n2ns/chat-core/rate-limit";
 import { runAiTurn } from "./runtime-fixture.ts";
-import { useFixture } from "./runtime-fixture.ts";
+import { db, interceptDb, resetTables, useFixture } from "./runtime-fixture.ts";
 import type { ChatRuntime } from "./runtime-fixture.ts";
 import type { ChatRedis, HandoffPlugin, RateLimitOptions, RateLimitRejection, TurnPlugin } from "@n2ns/chat-core/types";
 
@@ -21,76 +19,51 @@ const _checkOptionsRev: RateLimitOptions = _checkOptions;
 void _checkRejectionRev;
 void _checkOptionsRev;
 
-function makePresenceRuntime(opts: {
-  sessions: Map<string, { mode: "ai" | "human"; away_notice: string | null; handoff_thread: string | null; human_since?: string | null }>;
-  post: (thread: string, text: string) => Promise<void>;
-  idleIds?: () => string[];
-  settings?: () => Promise<{ ipDaily: number; sessionDaily: number; messageMinute: number; handoffMinute: number; idleMinutes: number }>;
-  beforeAwayUpdate?: (sql: string, values: unknown[]) => Promise<void> | void;
-}): ChatRuntime {
-  const { sessions, post, idleIds, settings, beforeAwayUpdate } = opts;
-  const matchesHumanSince = (sql: string, values: unknown[], humanSince: string | null) => {
-    if (sql.includes("human_since = $2")) return humanSince !== null && humanSince === values[1];
-    if (sql.includes("human_since IS NULL")) return humanSince === null;
-    return true;
-  };
-  return {
-    db: {
-      async query(sql: string, values: unknown[] = []) {
-        if (sql.includes("SELECT id FROM chat_sessions")) {
-          const rows = [...sessions.entries()]
-            .filter(([, s]) => s.mode === "human" && s.away_notice === null)
-            .map(([id]) => ({ id }));
-          return { rows, rowCount: rows.length };
-        }
-        if (sql.includes("UPDATE chat_sessions SET mode = 'ai'")) {
-          const ids = idleIds ? idleIds() : [];
-          const rows: Array<{ id: string; thread: string | null; channel: string }> = [];
-          for (const id of ids) {
-            const s = sessions.get(id);
-            if (s && s.mode === "human") {
-              s.mode = "ai";
-              s.away_notice = null;
-              s.human_since = null;
-              rows.push({ id, thread: s.handoff_thread, channel: "web" });
-            }
-          }
-          return { rows, rowCount: rows.length };
-        }
-        if (sql.includes("SELECT handoff_thread AS thread")) {
-          const id = String(values[0]);
-          const s = sessions.get(id);
-          if (!s || s.mode !== "human") return { rows: [], rowCount: 0 };
-          const humanSince = s.human_since === undefined ? "2026-01-01 00:00:00.000000+00" : s.human_since;
-          const matches =
-            matchesHumanSince(sql, values, humanSince) && (
-              (sql.includes("away_notice IS NULL") && s.away_notice === null) ||
-              (sql.includes("away_notice IS NOT NULL") && s.away_notice !== null) ||
-              (sql.includes("away_notice = 'left'") && s.away_notice === "left")
-            );
-          return matches ? { rows: [{ thread: s.handoff_thread, human_since: humanSince }], rowCount: 1 } : { rows: [], rowCount: 0 };
-        }
-        if (sql.includes("UPDATE chat_sessions SET away_notice =")) {
-          if (beforeAwayUpdate) await beforeAwayUpdate(sql, values);
-          const id = String(values[0]);
-          const s = sessions.get(id);
-          if (!s || s.mode !== "human") return { rows: [], rowCount: 0 };
-          const humanSince = s.human_since === undefined ? "2026-01-01 00:00:00.000000+00" : s.human_since;
-          const matches =
-            matchesHumanSince(sql, values, humanSince) && (
-              (sql.includes("away_notice IS NULL") && s.away_notice === null) ||
-              (sql.includes("away_notice IS NOT NULL") && s.away_notice !== null) ||
-              (sql.includes("away_notice = 'left'") && s.away_notice === "left")
-            );
-          if (!matches) return { rows: [], rowCount: 0 };
-          if (sql.includes("SET away_notice = 'left'")) s.away_notice = "left";
-          else if (sql.includes("SET away_notice = 'hinted'")) s.away_notice = "hinted";
-          else if (sql.includes("SET away_notice = NULL")) s.away_notice = null;
-          return { rows: [{ thread: s.handoff_thread }], rowCount: 1 };
-        }
-        return { rows: [], rowCount: 0 };
-      },
+type SessionSeed = { mode: "ai" | "human"; away_notice: string | null; handoff_thread: string | null; human_since?: number | null };
+
+// The sessions of a presence test, kept in the test Chat's database (emptied first); a session given without
+// human_since went to a person just now.
+function dbSessions(entries: [string, SessionSeed][] = []) {
+  resetTables();
+  const sessions = {
+    get(id: string): SessionSeed | undefined {
+      const row = db.get<SessionSeed>("SELECT mode, away_notice, handoff_thread, human_since FROM chat_sessions WHERE id = ?", id);
+      return row && { ...row };
     },
+    set(id: string, s: SessionSeed) {
+      db.run(
+        `INSERT INTO chat_sessions (id, channel, locale, mode, away_notice, handoff_thread, human_since) VALUES (?, 'web', 'en', ?, ?, ?, ?)
+         ON CONFLICT (id) DO UPDATE SET mode = excluded.mode, away_notice = excluded.away_notice,
+           handoff_thread = excluded.handoff_thread, human_since = excluded.human_since`,
+        id, s.mode, s.away_notice, s.handoff_thread, s.human_since === undefined ? Date.now() : s.human_since,
+      );
+      return sessions;
+    },
+  };
+  for (const [id, s] of entries) sessions.set(id, s);
+  return sessions;
+}
+
+function makePresenceRuntime(opts: {
+  sessions: ReturnType<typeof dbSessions>;
+  post: (thread: string, text: string) => Promise<void>;
+  // sessions in which nobody has written for longer than the idle interval (30 minutes)
+  idleIds?: string[];
+  settings?: () => Promise<{ ipDaily: number; sessionDaily: number; messageMinute: number; handoffMinute: number; idleMinutes: number }>;
+  // runs before each away_notice UPDATE of the test t (throwing fails it)
+  beforeAwayUpdate?: { t: TestContext; hook: (sql: string, values: unknown[]) => void };
+}): ChatRuntime {
+  const { post, idleIds, settings, beforeAwayUpdate } = opts;
+  const idleSince = Date.now() - 31 * 60_000;
+  for (const id of idleIds ?? []) {
+    db.run("UPDATE chat_sessions SET last_message_at = ?, human_since = ? WHERE id = ?", idleSince, idleSince, id);
+  }
+  if (beforeAwayUpdate) {
+    interceptDb(beforeAwayUpdate.t, (sql, values) => {
+      if (sql.includes("UPDATE chat_sessions SET away_notice =")) beforeAwayUpdate.hook(sql, values);
+    });
+  }
+  return {
     redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
     llm: {
       model: "none",
@@ -122,7 +95,7 @@ function makePresenceRuntime(opts: {
 
 test("failed offline notice does not set away_notice early and retries on the next sweep without duplicates", async (t) => {
   const sessionId = "sess-retry-left";
-  const sessions = new Map<string, { mode: "ai" | "human"; away_notice: string | null; handoff_thread: string | null }>([
+  const sessions = dbSessions([
     [sessionId, { mode: "human", away_notice: null, handoff_thread: "thread-1" }],
   ]);
   const posted: Array<{ thread: string; text: string }> = [];
@@ -181,7 +154,7 @@ test("failed offline notice does not set away_notice early and retries on the ne
 test("stopPresence awaits in-flight notice and idle sweep posts", async () => {
   const sNotice = "sess-inflight-notice";
   const sIdle = "sess-inflight-idle";
-  const sessions = new Map<string, { mode: "ai" | "human"; away_notice: string | null; handoff_thread: string | null }>([
+  const sessions = dbSessions([
     [sNotice, { mode: "human", away_notice: "left", handoff_thread: "thread-notice" }],
     [sIdle, { mode: "human", away_notice: null, handoff_thread: "thread-idle" }],
   ]);
@@ -201,7 +174,7 @@ test("stopPresence awaits in-flight notice and idle sweep posts", async () => {
 
   useFixture(makePresenceRuntime({
     sessions,
-    idleIds: () => [sIdle],
+    idleIds: [sIdle],
     post: async (thread) => {
       if (thread === "thread-notice") {
         noticePostStarted();
@@ -317,28 +290,15 @@ async function flushAsync() {
   for (let i = 0; i < 30; i++) await new Promise((resolve) => setImmediate(resolve));
 }
 
-const dbUrl = process.env.CHAT_CORE_TEST_DATABASE_URL;
-
-test("offline notice retry persists away_notice only after post succeeds in PostgreSQL", { skip: !dbUrl }, async (t) => {
-  const schema = `presence_test_${randomUUID().replace(/-/g, "")}`;
-  const admin = new pg.Client({ connectionString: dbUrl });
-  await admin.connect();
-  await admin.query(`CREATE SCHEMA ${schema}`);
-  const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
-  const migrationSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0004_web_streams.sql", import.meta.url), "utf8");
+test("offline notice retry persists away_notice only after post succeeds in the database", async (t) => {
   const sessionId = randomUUID();
   const posted: Array<{ thread: string; text: string }> = [];
   let failPost = true;
 
-  try {
-    await pool.query(migrationSql);
-    await pool.query(
-      "INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since) VALUES ($1, 'web', 'en', 'human', 'pg-thread-1', now())",
-      [sessionId],
-    );
+  {
+    dbSessions([[sessionId, { mode: "human", away_notice: null, handoff_thread: "pg-thread-1" }]]);
 
     useFixture({
-      db: pool,
       redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
       llm: {
         model: "none",
@@ -377,7 +337,7 @@ test("offline notice retry persists away_notice only after post succeeds in Post
       let notifyError!: () => void;
       const firstError = new Promise<void>((r) => { notifyError = r; });
       // Earlier tests of this file leave open streams in this process whose heartbeat upserts fail here (their
-      // session ids are not UUIDs); only the failed post of the notice under test counts.
+      // sessions are no longer in the database); only the failed post of the notice under test counts.
       await startPresence({ error: (e: unknown) => { if ((e as Error)?.message === "Simulated channel error") notifyError(); } });
       t.mock.timers.tick(60_000);
       await firstError;
@@ -385,16 +345,16 @@ test("offline notice retry persists away_notice only after post succeeds in Post
       await new Promise((r) => setImmediate(r));
       await returnIdle();
 
-      // Notice failed: away_notice is still NULL in PostgreSQL.
-      const before = await pool.query<{ away_notice: string | null }>("SELECT away_notice FROM chat_sessions WHERE id = $1", [sessionId]);
-      assert.equal(before.rows[0]?.away_notice, null);
+      // Notice failed: away_notice is still NULL in the database.
+      const before = db.get<{ away_notice: string | null }>("SELECT away_notice FROM chat_sessions WHERE id = ?", sessionId);
+      assert.equal(before?.away_notice, null);
       assert.equal(posted.length, 0);
 
       // Next sweep retries the failed offline notice, posts once, and marks 'left'.
       failPost = false;
       await returnIdle();
-      const after = await pool.query<{ away_notice: string | null }>("SELECT away_notice FROM chat_sessions WHERE id = $1", [sessionId]);
-      assert.equal(after.rows[0]?.away_notice, "left");
+      const after = db.get<{ away_notice: string | null }>("SELECT away_notice FROM chat_sessions WHERE id = ?", sessionId);
+      assert.equal(after?.away_notice, "left");
       assert.deepEqual(posted, [{ thread: "pg-thread-1", text: "Customer left." }]);
 
       // Another sweep does not duplicate the notice.
@@ -404,16 +364,12 @@ test("offline notice retry persists away_notice only after post succeeds in Post
       await stopPresence();
       t.mock.timers.reset();
     }
-  } finally {
-    await pool.end();
-    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
-    await admin.end();
   }
 });
 
 test("defect 1: agentReplied returning no row does not drop a pending failed left retry", async (t) => {
   const sessionId = "sess-defect-1";
-  const sessions = new Map<string, { mode: "ai" | "human"; away_notice: string | null; handoff_thread: string | null }>([
+  const sessions = dbSessions([
     [sessionId, { mode: "human", away_notice: null, handoff_thread: "thread-d1" }],
   ]);
   const posted: Array<{ thread: string; text: string }> = [];
@@ -521,7 +477,7 @@ test("defect 2: rate-limit fallback updates existing keys at capacity without ev
 test("defect 3: left post succeeding with failed DB update retries only the DB write, sends back on reconnect, and never duplicates left", async (t) => {
   const sReconnect = "sess-defect-3-reconnect";
   const sSweep = "sess-defect-3-sweep";
-  const sessions = new Map<string, { mode: "ai" | "human"; away_notice: string | null; handoff_thread: string | null }>([
+  const sessions = dbSessions([
     [sReconnect, { mode: "human", away_notice: null, handoff_thread: "thread-d3-a" }],
     [sSweep, { mode: "human", away_notice: null, handoff_thread: "thread-d3-b" }],
   ]);
@@ -533,11 +489,14 @@ test("defect 3: left post succeeding with failed DB update retries only the DB w
     post: async (thread, text) => {
       posted.push({ thread, text });
     },
-    beforeAwayUpdate: (_sql, values) => {
-      const id = String(values[0]);
-      if (failUpdateFor.delete(id)) {
-        throw new Error("Simulated DB update failure after channel.post");
-      }
+    beforeAwayUpdate: {
+      t,
+      hook: (_sql, values) => {
+        const id = String(values[0]);
+        if (failUpdateFor.delete(id)) {
+          throw new Error("Simulated DB update failure after channel.post");
+        }
+      },
     },
   }));
 
@@ -594,7 +553,7 @@ test("defect 3: left post succeeding with failed DB update retries only the DB w
 
 test("defect 4: failed back notice retries on next sweep and agentReplied does not send notThere while connected", async () => {
   const sessionId = "sess-defect-4";
-  const sessions = new Map<string, { mode: "ai" | "human"; away_notice: string | null; handoff_thread: string | null }>([
+  const sessions = dbSessions([
     [sessionId, { mode: "human", away_notice: "left", handoff_thread: "thread-d4" }],
   ]);
   const posted: Array<{ thread: string; text: string }> = [];
@@ -634,7 +593,7 @@ test("defect 4: failed back notice retries on next sweep and agentReplied does n
 
 test("defect 5: idle notice uses the per-session queue so a pending left cannot be posted after idle", async (t) => {
   const sessionId = "sess-defect-5";
-  const sessions = new Map<string, { mode: "ai" | "human"; away_notice: string | null; handoff_thread: string | null }>([
+  const sessions = dbSessions([
     [sessionId, { mode: "human", away_notice: null, handoff_thread: "thread-d5" }],
   ]);
   const posted: string[] = [];
@@ -645,7 +604,7 @@ test("defect 5: idle notice uses the per-session queue so a pending left cannot 
 
   useFixture(makePresenceRuntime({
     sessions,
-    idleIds: () => [sessionId],
+    idleIds: [sessionId],
     post: async (_thread, text) => {
       if (text === "Customer left.") {
         leftStartedResolve();
@@ -677,7 +636,7 @@ test("defect 5: idle notice uses the per-session queue so a pending left cannot 
 });
 
 test("defect 6: periodic sweep skips ticks while a previous returnIdle sweep is still in flight", async (t) => {
-  const sessions = new Map<string, { mode: "ai" | "human"; away_notice: string | null; handoff_thread: string | null }>();
+  const sessions = dbSessions();
   let settingsCalls = 0;
   let releaseSecondSweep!: () => void;
   const secondSweepGate = new Promise<void>((r) => { releaseSecondSweep = r; });
@@ -718,8 +677,9 @@ test("defect 6: periodic sweep skips ticks while a previous returnIdle sweep is 
 
 test("stale pendingPost for an earlier human_since episode is dropped without posting to a new episode", async (t) => {
   const sessionId = "sess-episode-post";
-  const sessions = new Map<string, { mode: "ai" | "human"; away_notice: string | null; handoff_thread: string | null; human_since?: string | null }>([
-    [sessionId, { mode: "human", away_notice: null, handoff_thread: "thread-ep", human_since: "2026-01-01 00:00:01.000000+00" }],
+  const episode1 = Date.now() - 119_000;
+  const sessions = dbSessions([
+    [sessionId, { mode: "human", away_notice: null, handoff_thread: "thread-ep", human_since: episode1 }],
   ]);
   const posted: string[] = [];
   let failPost = true;
@@ -747,7 +707,7 @@ test("stale pendingPost for an earlier human_since episode is dropped without po
       mode: "human",
       away_notice: null,
       handoff_thread: "thread-ep",
-      human_since: "2026-01-01 00:02:00.000000+00",
+      human_since: episode1 + 119_000,
     });
 
     // Sweep must drop the stale pendingPost from episode 1 instead of posting to episode 2.
@@ -760,31 +720,34 @@ test("stale pendingPost for an earlier human_since episode is dropped without po
   }
 });
 
-function makePgHandoffRuntime(pool: pg.Pool, opts: {
+// A presence runtime on the test Chat's database whose away_notice = 'left' writes fail while shouldFailAwayWrite()
+// says so, and which calls onAfterBackSelect right after a "back" notice found its session.
+function makeHandoffRuntime(t: TestContext, opts: {
   shouldFailAwayWrite: () => boolean;
   onAwayWriteError?: () => void;
-  onAfterBackSelect?: () => Promise<void>;
+  onAfterBackSelect?: () => void;
   post: (thread: string, text: string) => Promise<void>;
 }): ChatRuntime {
-  return {
-    db: {
-      async query(sql: string, params?: unknown[]) {
-        if (opts.shouldFailAwayWrite() && sql.includes("UPDATE chat_sessions SET away_notice = 'left'")) {
-          if (opts.onAwayWriteError) queueMicrotask(opts.onAwayWriteError);
-          throw new Error("Simulated DB outage on away_notice write");
-        }
-        const result = await pool.query(sql, params);
-        if (
-          opts.onAfterBackSelect &&
-          sql.includes("SELECT handoff_thread AS thread") &&
-          sql.includes("away_notice IS NOT NULL") &&
-          result.rows.length > 0
-        ) {
-          await opts.onAfterBackSelect();
-        }
-        return result;
-      },
+  interceptDb(
+    t,
+    (sql) => {
+      if (opts.shouldFailAwayWrite() && sql.includes("UPDATE chat_sessions SET away_notice = 'left'")) {
+        if (opts.onAwayWriteError) queueMicrotask(opts.onAwayWriteError);
+        throw new Error("Simulated DB outage on away_notice write");
+      }
     },
+    (sql, _params, result) => {
+      if (
+        opts.onAfterBackSelect &&
+        sql.includes("SELECT handoff_thread AS thread") &&
+        sql.includes("away_notice IS NOT NULL") &&
+        result !== undefined
+      ) {
+        opts.onAfterBackSelect();
+      }
+    },
+  );
+  return {
     redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
     llm: {
       model: "none",
@@ -829,13 +792,7 @@ function makePgHandoffRuntime(pool: pg.Pool, opts: {
   } as ChatRuntime;
 }
 
-test("case A: stale pendingWrite='left' after closeHumanMode + recordAgentReply reopen does not corrupt new episode", { skip: !dbUrl }, async (t) => {
-  const schema = `presence_case_a_${randomUUID().replace(/-/g, "")}`;
-  const admin = new pg.Client({ connectionString: dbUrl });
-  await admin.connect();
-  await admin.query(`CREATE SCHEMA ${schema}`);
-  const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
-  const migrationSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0004_web_streams.sql", import.meta.url), "utf8");
+test("case A: stale pendingWrite='left' after closeHumanMode + recordAgentReply reopen does not corrupt new episode", async (t) => {
   const sessionId = randomUUID();
   const posted: string[] = [];
   let failAwayWrite = true;
@@ -843,13 +800,9 @@ test("case A: stale pendingWrite='left' after closeHumanMode + recordAgentReply 
   const awayErr = new Promise<void>((r) => { awayErrResolve = r; });
 
   try {
-    await pool.query(migrationSql);
-    await pool.query(
-      "INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since) VALUES ($1, 'web', 'en', 'human', 'pg-thread-a', now() - interval '2 minutes')",
-      [sessionId],
-    );
+    dbSessions([[sessionId, { mode: "human", away_notice: null, handoff_thread: "pg-thread-a", human_since: Date.now() - 120_000 }]]);
 
-    useFixture(makePgHandoffRuntime(pool, {
+    useFixture(makeHandoffRuntime(t, {
       shouldFailAwayWrite: () => failAwayWrite,
       onAwayWriteError: () => awayErrResolve(),
       post: async (_thread, text) => { posted.push(text); },
@@ -872,11 +825,11 @@ test("case A: stale pendingWrite='left' after closeHumanMode + recordAgentReply 
 
       // Next sweep must drop the stale pendingWrite from Episode 1 instead of setting away_notice='left' on Episode 2.
       await returnIdle();
-      const afterSweep = await pool.query<{ mode: string; away_notice: string | null }>(
-        "SELECT mode, away_notice FROM chat_sessions WHERE id = $1",
-        [sessionId],
-      );
-      assert.deepEqual(afterSweep.rows[0], { mode: "human", away_notice: null });
+      const afterSweep = { ...db.get<{ mode: string; away_notice: string | null }>(
+        "SELECT mode, away_notice FROM chat_sessions WHERE id = ?",
+        sessionId,
+      ) };
+      assert.deepEqual(afterSweep, { mode: "human", away_notice: null });
 
       // A staff reply during Episode 2's 60s grace period must NOT post premature "Customer offline.".
       await recordAgentReply(sessionId, "Are you still there?");
@@ -888,29 +841,21 @@ test("case A: stale pendingWrite='left' after closeHumanMode + recordAgentReply 
       await new Promise((r) => setImmediate(r));
       await stopPresence();
       assert.deepEqual(posted, ["Customer left.", "Customer left."]);
-      const finalRow = await pool.query<{ away_notice: string | null }>(
-        "SELECT away_notice FROM chat_sessions WHERE id = $1",
-        [sessionId],
-      );
-      assert.equal(finalRow.rows[0]?.away_notice, "left");
+      const finalRow = { ...db.get<{ away_notice: string | null }>(
+        "SELECT away_notice FROM chat_sessions WHERE id = ?",
+        sessionId,
+      ) };
+      assert.equal(finalRow.away_notice, "left");
     } finally {
       await stopPresence();
       t.mock.timers.reset();
     }
   } finally {
-    await pool.end();
-    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
-    await admin.end();
+    resetTables();
   }
 });
 
-test("case B: stale pendingWrite='left' + pendingPost='back' after closeHumanMode + new handoff does not post spurious back", { skip: !dbUrl }, async (t) => {
-  const schema = `presence_case_b_${randomUUID().replace(/-/g, "")}`;
-  const admin = new pg.Client({ connectionString: dbUrl });
-  await admin.connect();
-  await admin.query(`CREATE SCHEMA ${schema}`);
-  const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
-  const migrationSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0004_web_streams.sql", import.meta.url), "utf8");
+test("case B: stale pendingWrite='left' + pendingPost='back' after closeHumanMode + new handoff does not post spurious back", async (t) => {
   const sessionId = randomUUID();
   const posted: string[] = [];
   let failAwayWrite = true;
@@ -918,13 +863,9 @@ test("case B: stale pendingWrite='left' + pendingPost='back' after closeHumanMod
   const nextAwayErr = () => new Promise<void>((r) => { errWaiters.push(r); });
 
   try {
-    await pool.query(migrationSql);
-    await pool.query(
-      "INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since) VALUES ($1, 'web', 'en', 'human', 'pg-thread-b', now() - interval '2 minutes')",
-      [sessionId],
-    );
+    dbSessions([[sessionId, { mode: "human", away_notice: null, handoff_thread: "pg-thread-b", human_since: Date.now() - 120_000 }]]);
 
-    useFixture(makePgHandoffRuntime(pool, {
+    useFixture(makeHandoffRuntime(t, {
       shouldFailAwayWrite: () => failAwayWrite,
       onAwayWriteError: () => { errWaiters.shift()?.(); },
       post: async (_thread, text) => { posted.push(text); },
@@ -954,30 +895,22 @@ test("case B: stale pendingWrite='left' + pendingPost='back' after closeHumanMod
       // Next sweep must drop both stale pendingWrite and stale pendingPost from Episode 1 without posting "Customer returned.".
       await returnIdle();
       assert.deepEqual(posted, []);
-      const afterSweep = await pool.query<{ mode: string; away_notice: string | null }>(
-        "SELECT mode, away_notice FROM chat_sessions WHERE id = $1",
-        [sessionId],
-      );
-      assert.deepEqual(afterSweep.rows[0], { mode: "human", away_notice: null });
+      const afterSweep = { ...db.get<{ mode: string; away_notice: string | null }>(
+        "SELECT mode, away_notice FROM chat_sessions WHERE id = ?",
+        sessionId,
+      ) };
+      assert.deepEqual(afterSweep, { mode: "human", away_notice: null });
     } finally {
       streamClosed(sessionId);
       await stopPresence();
       t.mock.timers.reset();
     }
   } finally {
-    await pool.end();
-    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
-    await admin.end();
+    resetTables();
   }
 });
 
-test("re-review 1a: new episode left after closeHumanMode + reopen does not inherit stale pendingWrite humanSince", { skip: !dbUrl }, async (t) => {
-  const schema = `presence_r1a_${randomUUID().replace(/-/g, "")}`;
-  const admin = new pg.Client({ connectionString: dbUrl });
-  await admin.connect();
-  await admin.query(`CREATE SCHEMA ${schema}`);
-  const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
-  const migrationSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0004_web_streams.sql", import.meta.url), "utf8");
+test("re-review 1a: new episode left after closeHumanMode + reopen does not inherit stale pendingWrite humanSince", async (t) => {
   const sessionId = randomUUID();
   const posted: string[] = [];
   let failAwayWrite = true;
@@ -985,13 +918,9 @@ test("re-review 1a: new episode left after closeHumanMode + reopen does not inhe
   const nextAwayErr = () => new Promise<void>((r) => { errWaiters.push(r); });
 
   try {
-    await pool.query(migrationSql);
-    await pool.query(
-      "INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since) VALUES ($1, 'web', 'en', 'human', 'pg-thread-r1a', now() - interval '2 minutes')",
-      [sessionId],
-    );
+    dbSessions([[sessionId, { mode: "human", away_notice: null, handoff_thread: "pg-thread-r1a", human_since: Date.now() - 120_000 }]]);
 
-    useFixture(makePgHandoffRuntime(pool, {
+    useFixture(makeHandoffRuntime(t, {
       shouldFailAwayWrite: () => failAwayWrite,
       onAwayWriteError: () => { errWaiters.shift()?.(); },
       post: async (_thread, text) => { posted.push(text); },
@@ -1023,29 +952,21 @@ test("re-review 1a: new episode left after closeHumanMode + reopen does not inhe
       await returnIdle();
       await returnIdle();
       assert.deepEqual(posted, ["Customer left.", "Customer left."]);
-      const finalRow = await pool.query<{ away_notice: string | null }>(
-        "SELECT away_notice FROM chat_sessions WHERE id = $1",
-        [sessionId],
-      );
-      assert.equal(finalRow.rows[0]?.away_notice, "left");
+      const finalRow = { ...db.get<{ away_notice: string | null }>(
+        "SELECT away_notice FROM chat_sessions WHERE id = ?",
+        sessionId,
+      ) };
+      assert.equal(finalRow.away_notice, "left");
     } finally {
       await stopPresence();
       t.mock.timers.reset();
     }
   } finally {
-    await pool.end();
-    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
-    await admin.end();
+    resetTables();
   }
 });
 
-test("re-review 1b: flushPendingWrite failure on an external episode change does not bind new left to the old human_since", { skip: !dbUrl }, async (t) => {
-  const schema = `presence_r1b_${randomUUID().replace(/-/g, "")}`;
-  const admin = new pg.Client({ connectionString: dbUrl });
-  await admin.connect();
-  await admin.query(`CREATE SCHEMA ${schema}`);
-  const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
-  const migrationSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0004_web_streams.sql", import.meta.url), "utf8");
+test("re-review 1b: flushPendingWrite failure on an external episode change does not bind new left to the old human_since", async (t) => {
   const sessionId = randomUUID();
   const posted: string[] = [];
   let failAwayWrite = true;
@@ -1053,13 +974,9 @@ test("re-review 1b: flushPendingWrite failure on an external episode change does
   const nextAwayErr = () => new Promise<void>((r) => { errWaiters.push(r); });
 
   try {
-    await pool.query(migrationSql);
-    await pool.query(
-      "INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since) VALUES ($1, 'web', 'en', 'human', 'pg-thread-r1b', now() - interval '2 minutes')",
-      [sessionId],
-    );
+    dbSessions([[sessionId, { mode: "human", away_notice: null, handoff_thread: "pg-thread-r1b", human_since: Date.now() - 120_000 }]]);
 
-    useFixture(makePgHandoffRuntime(pool, {
+    useFixture(makeHandoffRuntime(t, {
       shouldFailAwayWrite: () => failAwayWrite,
       onAwayWriteError: () => { errWaiters.shift()?.(); },
       post: async (_thread, text) => { posted.push(text); },
@@ -1075,11 +992,8 @@ test("re-review 1b: flushPendingWrite failure on an external episode change does
       await new Promise((r) => setImmediate(r));
       assert.deepEqual(posted, ["Customer left."]);
 
-      // Simulate an external process closing and reopening Episode 2 (new human_since, no local epoch bump).
-      await pool.query(
-        "UPDATE chat_sessions SET mode = 'human', human_since = now(), away_notice = NULL WHERE id = $1",
-        [sessionId],
-      );
+      // Simulate Episode 1 closing and Episode 2 opening behind the presence's back (new human_since, no local epoch bump).
+      db.run("UPDATE chat_sessions SET mode = 'human', human_since = ?, away_notice = NULL WHERE id = ?", Date.now(), sessionId);
 
       // Episode 2: nobody connects for 60s; flushPendingWrite throws on the old Episode 1 write.
       const e2 = nextAwayErr();
@@ -1092,29 +1006,21 @@ test("re-review 1b: flushPendingWrite failure on an external episode change does
       failAwayWrite = false;
       await returnIdle();
       assert.deepEqual(posted, ["Customer left.", "Customer left."]);
-      const finalRow = await pool.query<{ away_notice: string | null }>(
-        "SELECT away_notice FROM chat_sessions WHERE id = $1",
-        [sessionId],
-      );
-      assert.equal(finalRow.rows[0]?.away_notice, "left");
+      const finalRow = { ...db.get<{ away_notice: string | null }>(
+        "SELECT away_notice FROM chat_sessions WHERE id = ?",
+        sessionId,
+      ) };
+      assert.equal(finalRow.away_notice, "left");
     } finally {
       await stopPresence();
       t.mock.timers.reset();
     }
   } finally {
-    await pool.end();
-    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
-    await admin.end();
+    resetTables();
   }
 });
 
-test("re-review 2: failed back retry aborts before channel.post when session closes and reopens after SELECT", { skip: !dbUrl }, async (t) => {
-  const schema = `presence_r2_${randomUUID().replace(/-/g, "")}`;
-  const admin = new pg.Client({ connectionString: dbUrl });
-  await admin.connect();
-  await admin.query(`CREATE SCHEMA ${schema}`);
-  const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
-  const migrationSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0004_web_streams.sql", import.meta.url), "utf8");
+test("re-review 2: failed back retry aborts before channel.post when session closes and reopens after SELECT", async (t) => {
   const sessionId = randomUUID();
   const posted: string[] = [];
   let failFirstBackPost = true;
@@ -1123,21 +1029,20 @@ test("re-review 2: failed back retry aborts before channel.post when session clo
   const firstBackFailed = new Promise<void>((r) => { firstBackFailedResolve = r; });
 
   try {
-    await pool.query(migrationSql);
-    await pool.query(
-      "INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since, away_notice) VALUES ($1, 'web', 'en', 'human', 'pg-thread-r2', now() - interval '2 minutes', 'left')",
-      [sessionId],
-    );
+    dbSessions([[sessionId, { mode: "human", away_notice: "left", handoff_thread: "pg-thread-r2", human_since: Date.now() - 120_000 }]]);
 
-    useFixture(makePgHandoffRuntime(pool, {
+    useFixture(makeHandoffRuntime(t, {
       shouldFailAwayWrite: () => false,
-      onAfterBackSelect: async () => {
+      onAfterBackSelect: () => {
         if (!closeAndReopenOnRetrySelect) return;
         closeAndReopenOnRetrySelect = false;
         // Session passed Episode 1's human_since SELECT, then closes and reopens as Episode 2 before channel.post runs.
-        assert.equal(await closeHumanMode(sessionId), true);
-        assert.equal(await handoff(sessionId), true);
-        posted.length = 0; // inspect only notices posted after Episode 2's handoff summary
+        // The SELECT and the post are now in one synchronous stretch, so the close (back to ai) and the new handoff are
+        // written here directly, each with its epoch bump as closeHumanMode and handoff do.
+        db.run("UPDATE chat_sessions SET mode = 'ai', human_since = NULL, away_notice = NULL WHERE id = ?", sessionId);
+        bumpSessionEpoch(sessionId);
+        db.run("UPDATE chat_sessions SET mode = 'human', human_since = ? WHERE id = ?", Date.now(), sessionId);
+        bumpSessionEpoch(sessionId);
       },
       post: async (_thread, text) => {
         if (failFirstBackPost && text === "Customer returned.") {
@@ -1165,19 +1070,11 @@ test("re-review 2: failed back retry aborts before channel.post when session clo
       await stopPresence();
     }
   } finally {
-    await pool.end();
-    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
-    await admin.end();
+    resetTables();
   }
 });
 
-test("epoch eviction of 10000 other sessions does not drop a pending left post or pending away_notice write", { skip: !dbUrl }, async (t) => {
-  const schema = `presence_epoch_evict_${randomUUID().replace(/-/g, "")}`;
-  const admin = new pg.Client({ connectionString: dbUrl });
-  await admin.connect();
-  await admin.query(`CREATE SCHEMA ${schema}`);
-  const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
-  const migrationSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0004_web_streams.sql", import.meta.url), "utf8");
+test("epoch eviction of 10000 other sessions does not drop a pending left post or pending away_notice write", async (t) => {
   const sPost = randomUUID();
   const sWrite = randomUUID();
   const posted: Array<{ thread: string; text: string }> = [];
@@ -1189,13 +1086,12 @@ test("epoch eviction of 10000 other sessions does not drop a pending left post o
   const writeErr = new Promise<void>((r) => { writeErrResolve = r; });
 
   try {
-    await pool.query(migrationSql);
-    await pool.query(
-      "INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread) VALUES ($1, 'web', 'en', 'ai', 'pg-evict-post'), ($2, 'web', 'en', 'ai', 'pg-evict-write')",
-      [sPost, sWrite],
-    );
+    dbSessions([
+      [sPost, { mode: "ai", away_notice: null, handoff_thread: "pg-evict-post", human_since: null }],
+      [sWrite, { mode: "ai", away_notice: null, handoff_thread: "pg-evict-write", human_since: null }],
+    ]);
 
-    useFixture(makePgHandoffRuntime(pool, {
+    useFixture(makeHandoffRuntime(t, {
       shouldFailAwayWrite: () => failAwayWrite,
       onAwayWriteError: () => { writeErrResolve(); },
       post: async (thread, text) => {
@@ -1239,9 +1135,9 @@ test("epoch eviction of 10000 other sessions does not drop a pending left post o
         { thread: "pg-evict-write", text: "Customer left." },
         { thread: "pg-evict-post", text: "Customer left." },
       ]);
-      const { rows } = await pool.query<{ id: string; away_notice: string | null }>(
-        "SELECT id, away_notice FROM chat_sessions WHERE id = ANY($1) ORDER BY id",
-        [[sPost, sWrite]],
+      const rows = db.all<{ id: string; away_notice: string | null }>(
+        "SELECT id, away_notice FROM chat_sessions WHERE id IN (?, ?) ORDER BY id",
+        sPost, sWrite,
       );
       for (const r of rows) {
         assert.equal(r.away_notice, "left", `expected away_notice='left' for ${r.id}`);
@@ -1258,9 +1154,7 @@ test("epoch eviction of 10000 other sessions does not drop a pending left post o
       t.mock.timers.reset();
     }
   } finally {
-    await pool.end();
-    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
-    await admin.end();
+    resetTables();
   }
 });
 
@@ -1293,40 +1187,9 @@ test("direct runAiTurn pins its session epoch across 10001 unrelated bumps and r
   const initialEpoch = bumpSessionEpoch(sid);
   assert.ok(initialEpoch > 0);
 
+  resetTables();
+  db.run("INSERT INTO chat_sessions (id, channel, locale, mode) VALUES (?, 'telegram', 'en', 'ai')", sid);
   useFixture({
-    db: {
-      async query(sql: string) {
-        if (sql.includes("FROM chat_messages") && sql.includes("role = 'assistant'")) {
-          return { rows: [], rowCount: 0 };
-        }
-        if (sql.includes("INSERT INTO chat_messages") && !sql.includes("WITH s AS")) {
-          return { rows: [{ id: "101" }], rowCount: 1 };
-        }
-        if (sql.includes("WITH s AS")) {
-          return { rows: [{ id: "102" }], rowCount: 1 };
-        }
-        if (sql.includes("FROM chat_sessions")) {
-          return {
-            rows: [{
-              id: sid,
-              channel: "telegram",
-              locale: "en",
-              mode: "ai",
-              handoff_thread: null,
-              last_message_id: "101",
-              pending_action: null,
-              shared_location: null,
-              customer_contact: null,
-              pending_handoff: null,
-              human_since: null,
-              away_notice: null,
-            }],
-            rowCount: 1,
-          };
-        }
-        return { rows: [], rowCount: 0 };
-      },
-    },
     redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
     llm: {
       model: "fake-llm",
@@ -1420,7 +1283,7 @@ test("direct runAiTurn pins its session epoch across 10001 unrelated bumps and r
 
 test("presence enqueue does not leak notice epoch pin or break queue when a prior job rejects", async () => {
   const sid = `enqueue-reject-${randomUUID()}`;
-  const sessions = new Map<string, { mode: "ai" | "human"; away_notice: string | null; handoff_thread: string | null }>([
+  const sessions = dbSessions([
     [sid, { mode: "human", away_notice: "left", handoff_thread: "thread-rej" }],
   ]);
   const posted: string[] = [];
@@ -1476,7 +1339,7 @@ test("presence enqueue does not leak notice epoch pin or break queue when a prio
 test("throwing logger.error does not prevent registering pendingPost or pendingWrite retries", async (t) => {
   const sPost = `log-throw-post-${randomUUID()}`;
   const sWrite = `log-throw-write-${randomUUID()}`;
-  const sessions = new Map<string, { mode: "ai" | "human"; away_notice: string | null; handoff_thread: string | null }>([
+  const sessions = dbSessions([
     [sPost, { mode: "human", away_notice: null, handoff_thread: "thread-log-post" }],
     [sWrite, { mode: "human", away_notice: null, handoff_thread: "thread-log-write" }],
   ]);
@@ -1493,11 +1356,14 @@ test("throwing logger.error does not prevent registering pendingPost or pendingW
       }
       posted.push({ thread, text });
     },
-    beforeAwayUpdate: (_sql, values) => {
-      if (String(values[0]) === sWrite && failUpdate) {
-        failUpdate = false;
-        throw new Error("Simulated DB update failure");
-      }
+    beforeAwayUpdate: {
+      t,
+      hook: (_sql, values) => {
+        if (String(values[0]) === sWrite && failUpdate) {
+          failUpdate = false;
+          throw new Error("Simulated DB update failure");
+        }
+      },
     },
   }));
 
@@ -1530,7 +1396,7 @@ test("throwing logger.error does not prevent registering pendingPost or pendingW
 
 test("a left notice whose post outlived the presence lock is recorded but never posted again", async (t) => {
   const sessionId = "sess-lock-timeout-left";
-  const sessions = new Map<string, { mode: "ai" | "human"; away_notice: string | null; handoff_thread: string | null }>([
+  const sessions = dbSessions([
     [sessionId, { mode: "human", away_notice: null, handoff_thread: "thread-lock-timeout" }],
   ]);
   const posted: string[] = [];

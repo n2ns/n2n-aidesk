@@ -1,10 +1,13 @@
-// Test-only compatibility layer: one Chat per test process whose dependencies delegate to a swappable fixture,
-// plus runAiTurn bound to that Chat.
+// Test-only compatibility layer: one Chat per test process, on a temporary SQLite database, whose dependencies
+// delegate to a swappable fixture, plus runAiTurn bound to that Chat.
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after } from "node:test";
 import { createChat } from "../dist/chat.js";
 import { chatContext } from "../dist/internal.js";
-import type { ChatDb } from "../dist/types.js";
 
-type Runtime = { db: any; redis?: any; llm: any; turn: any; handoff: any; channel?: any };
+type Runtime = { redis?: any; llm: any; turn: any; handoff: any; channel?: any };
 
 export const fixture = {} as Runtime;
 const delegate = (key: keyof Runtime) => new Proxy({}, {
@@ -13,23 +16,15 @@ const delegate = (key: keyof Runtime) => new Proxy({}, {
     return typeof value === "function" ? value.bind(fixture[key]) : value;
   },
 });
-const db = {
-  query: (text: string, values?: unknown[]) => fixture.db.query(text, values),
-  connect: () => connectTo(fixture.db),
-} as ChatDb;
 
-// Fake databases of the unit tests have no connect(): hand out a client that runs on them and holds no real lock.
-function connectTo(target: any) {
-  if (typeof target?.connect === "function") return target.connect();
-  return Promise.resolve({
-    query: async (text: string, values?: unknown[]) =>
-      /pg_(try_)?advisory_(un)?lock/.test(text) ? { rows: [{ ok: true, unlocked: true }], rowCount: 1 } : target.query(text, values),
-    release() {},
-  });
-}
+const dir = mkdtempSync(join(tmpdir(), "n2n-chat-test-"));
+after(async () => {
+  await chat.stop();
+  rmSync(dir, { recursive: true, force: true });
+});
 
 export const chat = createChat({
-  db,
+  databasePath: join(dir, "chat.db"),
   redis: delegate("redis") as any,
   llm: delegate("llm") as any,
   turn: delegate("turn") as any,

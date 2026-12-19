@@ -1,7 +1,7 @@
 import type { ChatContext } from "./context.js";
+import { CORE_MIGRATIONS, openDatabase, type ChatDatabase } from "./db.js";
 import { createLiveEvents } from "./events.js";
-import { outsideSessionLock, routedDb, withJobLock, withSessionLock } from "./locks.js";
-import { CORE_MIGRATIONS, migrate, type MigrationSet } from "./migrate.js";
+import { outsideSessionLock, withJobLock, withSessionLock } from "./locks.js";
 import { createOutbox } from "./outbox.js";
 import { createHandoffs } from "./handoff.js";
 import { registerContext } from "./internal.js";
@@ -14,7 +14,7 @@ import { createRateLimiter } from "./rate-limit.js";
 import { createStore, type ChatStore } from "./store.js";
 import { createTurns } from "./turn.js";
 import type {
-  AgentChannel, ChatDb, ChatEvent, ChatEventSink, ChatLogger, ChatRedis, ChatRoutes, CustomerChannel, HandoffPlugin, LlmClient, TurnPlugin,
+  AgentChannel, ChatEvent, ChatEventSink, ChatLogger, ChatRedis, ChatRoutes, CustomerChannel, HandoffPlugin, LlmClient, TurnPlugin,
 } from "./types.js";
 
 const DAY_MS = 86_400_000;
@@ -22,8 +22,12 @@ const DAY_MS = 86_400_000;
 const PURGE_TIMEOUT_MS = 30 * 60_000;
 
 export type ChatOptions = {
-  // a pg.Pool (query + connect), or createChatDb(pool), which host and plugin code should use for their own queries
-  db: ChatDb;
+  // the SQLite database file (created with its directory when missing; ":memory:" for a database in memory). The schema
+  // is created and upgraded by createChat.
+  databasePath: string;
+  // the SQL migration directories of channel packages (such as TELEGRAM_MIGRATIONS from @n2ns/chat-telegram/migrations),
+  // numbered after the core's; give every directory the program can use, whether or not its channel is configured
+  migrations?: readonly URL[];
   // optional: without it, rate limits count per process
   redis?: ChatRedis;
   llm: LlmClient;
@@ -36,8 +40,8 @@ export type ChatOptions = {
   customers?: ((chat: Chat) => CustomerChannel)[];
   // purge horizon for conversations and channel records (default 365)
   retentionDays?: number;
-  // longest time one session's serialized work (one AI turn with its checks) may hold the session lock; past it the
-  // lock and its connection are released and the request answers 502 (default 120000)
+  // longest time one session's serialized work (one AI turn with its checks) may take; past it the next work of the
+  // session may start and the request answers 502 (default 120000)
   sessionLockTimeoutMs?: number;
   // defaults to console
   logger?: ChatLogger;
@@ -58,12 +62,10 @@ export interface Chat {
   agentReply(thread: string, text: string, idempotencyKey?: string): Promise<AgentReplyResult>;
   // staff ended human support in a thread (serialized per session)
   closeHuman(thread: string): Promise<CloseHumanResult>;
-  // applies the SQL files of the core and of every channel package not yet applied (see n2n_chat_migrations); returns
-  // the files it applied. A host with its own migration tool applies the same files in the same order instead.
-  migrate(): Promise<string[]>;
   // starts the idle handback sweep, the channels and the daily purge
   start(): Promise<void>;
-  // ends open SSE streams, waits for in-flight background work and stops timers; does not close the pool or Redis
+  // ends open SSE streams, waits for in-flight background work, stops timers and closes the database; does not close
+  // Redis
   stop(): Promise<void>;
 }
 
@@ -88,10 +90,16 @@ export function createChat(options: ChatOptions): Chat {
     });
   };
   const lockTimeout = options.sessionLockTimeoutMs ?? 120_000;
-  const db = routedDb(options.db);
-  const queue = createSessionQueue((sessionId, fn) => withSessionLock(options.db, sessionId, lockTimeout, logger, fn));
+  const db = openDatabase(options.databasePath);
+  try {
+    db.migrate([CORE_MIGRATIONS, ...(options.migrations ?? [])]);
+  } catch (err) {
+    db.close();
+    throw err;
+  }
+  const queue = createSessionQueue((sessionId, fn) => withSessionLock(sessionId, lockTimeout, logger, fn));
   const ctx = {
-    db,
+    db: db as ChatDatabase,
     redis: options.redis,
     llm: options.llm,
     turn: options.turn,
@@ -100,7 +108,7 @@ export function createChat(options: ChatOptions): Chat {
     retentionDays,
     emit,
     queue,
-    live: createLiveEvents(db, logger),
+    live: createLiveEvents(logger),
     store: createStore(db, { bumpSessionEpoch: queue.bumpSessionEpoch, emit }),
     rateLimit: createRateLimiter(options.redis),
     customers: new Map(),
@@ -119,7 +127,7 @@ export function createChat(options: ChatOptions): Chat {
     if (purging) return purging;
     const channelPurges = [ctx.agent, ...ctx.customers.values()]
       .flatMap((channel) => (channel?.purge ? [channel.purge.bind(channel)] : []));
-    purging = withJobLock(options.db, "purge", logger, () => ctx.store.purge(retentionDays, channelPurges), PURGE_TIMEOUT_MS)
+    purging = withJobLock(ctx, "purge", logger, () => ctx.store.purge(retentionDays, channelPurges), PURGE_TIMEOUT_MS)
       .then(() => {}, (err) => logger.error(err))
       .finally(() => { purging = undefined; });
     return purging;
@@ -131,14 +139,6 @@ export function createChat(options: ChatOptions): Chat {
     requestHandoff: (input) => ctx.inbound.requestHandoff(input),
     agentReply: (thread, text, idempotencyKey) => ctx.inbound.agentReply(thread, text, idempotencyKey),
     closeHuman: (thread) => ctx.inbound.closeHuman(thread),
-    migrate: async () => {
-      const sets: MigrationSet[] = [CORE_MIGRATIONS];
-      for (const channel of [...ctx.customers.values(), ctx.agent]) {
-        const set = channel?.migrations;
-        if (set && !sets.some((s) => s.package === set.package)) sets.push(set);
-      }
-      return migrate(options.db, sets, logger);
-    },
     fastify: Object.assign(async (app: any) => {
       for (const customer of ctx.customers.values()) if (customer.routes) await app.register(customer.routes);
       if (ctx.agent?.routes) await app.register(ctx.agent.routes);
@@ -148,7 +148,6 @@ export function createChat(options: ChatOptions): Chat {
     async start() {
       if (started) return;
       started = true;
-      await ctx.live.listen();
       await ctx.idle.start();
       ctx.outbox.start();
       for (const customer of ctx.customers.values()) await customer.start?.();
@@ -159,6 +158,7 @@ export function createChat(options: ChatOptions): Chat {
     async stop() {
       if (!started) {
         for (const customer of ctx.customers.values()) await customer.stop?.();
+        db.close();
         return;
       }
       started = false;
@@ -167,16 +167,21 @@ export function createChat(options: ChatOptions): Chat {
       await ctx.outbox.stop();
       for (const customer of ctx.customers.values()) await customer.stop?.();
       await ctx.idle.stop();
-      await ctx.live.unlisten();
       await purging;
+      db.close();
     },
   };
   registerContext(chat, ctx);
-  ctx.agent = options.agent?.(chat);
-  for (const factory of options.customers ?? []) {
-    const customer = factory(chat);
-    if (ctx.customers.has(customer.id)) throw new Error(`createChat: two customer channels use the id "${customer.id}"`);
-    ctx.customers.set(customer.id, customer);
+  try {
+    ctx.agent = options.agent?.(chat);
+    for (const factory of options.customers ?? []) {
+      const customer = factory(chat);
+      if (ctx.customers.has(customer.id)) throw new Error(`createChat: two customer channels use the id "${customer.id}"`);
+      ctx.customers.set(customer.id, customer);
+    }
+  } catch (err) {
+    db.close();
+    throw err;
   }
   return chat;
 }

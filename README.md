@@ -15,10 +15,10 @@ n2n-chat provides online AI customer support for websites.
 
 | Package | Path | Purpose | Dependencies |
 | --- | --- | --- | --- |
-| `@n2ns/chat-core` | [`packages/chat-core`](./packages/chat-core) | `createChat()`: session and message storage, OpenAI-compatible LLM client, single-turn AI orchestration, human handoff, per-session serialization across processes, idle handback, rate limits (Redis or in-process), the delivery outbox, events, the migration runner, the customer and agent channel interfaces, optional `helpers`, and `migrations/` (`0001` to `0004`) | `ajv` (`^8.20.0`); Peer: `pg` (`^8.0.0`) |
+| `@n2ns/chat-core` | [`packages/chat-core`](./packages/chat-core) | `createChat()`: session and message storage in SQLite (`node:sqlite`), OpenAI-compatible LLM client, single-turn AI orchestration, human handoff, per-session serialization, idle handback, rate limits (Redis or in-process), the delivery outbox, events, the schema migrations, the customer and agent channel interfaces, optional `helpers`, and `migrations/` (`0001` to `0004`) | `ajv` (`^8.20.0`) |
 | `@n2ns/chat-tools` | [`packages/chat-tools`](./packages/chat-tools) | Site business-logic `ToolProvider` adapters: Streamable HTTP MCP client (`createMcpToolProvider`) and OpenAPI 3.x HTTP tool adapter (`createOpenApiToolProvider`) with shared-secret Bearer auth, origin pinning, timeouts and response size limits | `@n2ns/chat-core` (`^0.1.0`), `@modelcontextprotocol/sdk` (`^1.32.3`), `ajv` (`^8.20.0`) |
 | `@n2ns/chat-web` | [`packages/chat-web`](./packages/chat-web) | The web customer channel: `POST /chat`, `POST /chat/handoff`, `GET /chat/:sessionId/messages`, the SSE stream `GET /chat/:sessionId/events` ([protocol](./docs/protocol.md)), and web presence notices (left / back / not there) | `@n2ns/chat-core` (`^0.1.0`); Peer: `fastify` (`^5.0.0`) |
-| `@n2ns/chat-telegram` | [`packages/chat-telegram`](./packages/chat-telegram) | Telegram roles: the support supergroup's forum topics as the staff desk (`/agent`), private chats with the bot as a customer channel (`/customer`), one webhook for both (`/webhook`), operations alerts (`/alert`), the Bot API client (`/bot`), built-in `en`/`zh` texts, and `migrations/` (`0001_telegram.sql`, `0002_inbound_outbox.sql`, `0003_drop_agent_delivery_columns.sql`) | `@n2ns/chat-core` (`^0.1.0`); Peer: `fastify` (`^5.0.0`) |
+| `@n2ns/chat-telegram` | [`packages/chat-telegram`](./packages/chat-telegram) | Telegram roles: the support supergroup's forum topics as the staff desk (`/agent`), private chats with the bot as a customer channel (`/customer`), one webhook for both (`/webhook`), operations alerts (`/alert`), the Bot API client (`/bot`), built-in `en`/`zh` texts, and `migrations/` (`0005_telegram.sql`, `0006_telegram_inbound.sql`, exported as `TELEGRAM_MIGRATIONS` from `/migrations`) | `@n2ns/chat-core` (`^0.1.0`); Peer: `fastify` (`^5.0.0`) |
 | `@n2ns/chat-widget` | [`packages/chat-widget`](./packages/chat-widget) | Framework-agnostic React chat widget (`ChatWidget`) with built-in `en`/`zh` texts and overridable CSS variables (`styles.css`) targeting the `@n2ns/chat-web` routes | Peer: `react` (`^19.0.0`), `react-dom` (`^19.0.0`) |
 | `@n2ns/chat-embed` | [`packages/chat-embed`](./packages/chat-embed) | One `<script>` file that mounts the widget in a Shadow DOM on any page, React bundled in | none at runtime |
 
@@ -29,9 +29,8 @@ The repository is an npm workspaces monorepo (`packages/*`) with one root `packa
 Install the packages from npm. Node.js 24 or later is required on the server.
 
 ```bash
-# Server: storage and AI turns (PostgreSQL) and the web channel's routes (Fastify)
-npm i @n2ns/chat-core @n2ns/chat-web fastify pg @fastify/cors @fastify/rate-limit
-npm i -D @types/pg # for TypeScript projects
+# Server: storage (SQLite) and AI turns, and the web channel's routes (Fastify)
+npm i @n2ns/chat-core @n2ns/chat-web fastify @fastify/cors @fastify/rate-limit
 
 # Optional: Telegram support-group handoff channel and private customer bot
 npm i @n2ns/chat-telegram
@@ -40,7 +39,7 @@ npm i @n2ns/chat-telegram
 npm i @n2ns/chat-widget react react-dom
 ```
 
-`fastify`, `pg`, `react` and `react-dom` are peer dependencies: install them once in the host application so every package uses the same copy. Linking the packages from a local checkout (`file:` dependencies or `npm link`) resolves them from the checkout's own `node_modules` instead, which can load a second `react` in frontend bundlers and conflicting `fastify` type declarations.
+`fastify`, `react` and `react-dom` are peer dependencies: install them once in the host application so every package uses the same copy. Linking the packages from a local checkout (`file:` dependencies or `npm link`) resolves them from the checkout's own `node_modules` instead, which can load a second `react` in frontend bundlers and conflicting `fastify` type declarations.
 
 ## Quick Start
 
@@ -50,20 +49,20 @@ A site with AI answers, a web chat window, and human handoff to a Telegram suppo
 import Fastify from "fastify";
 import cors from "@fastify/cors";
 import rateLimit from "@fastify/rate-limit";
-import pg from "pg";
 import { createChat, createOpenAiClient } from "@n2ns/chat-core";
 import { createBasicTurnPlugin, createDefaultHandoffPlugin } from "@n2ns/chat-core/helpers";
 import { webChannel } from "@n2ns/chat-web";
 import { createTelegramBot } from "@n2ns/chat-telegram/bot";
 import { telegramAgent } from "@n2ns/chat-telegram/agent";
+import { TELEGRAM_MIGRATIONS } from "@n2ns/chat-telegram/migrations";
 import { telegramWebhook } from "@n2ns/chat-telegram/webhook";
 
 const env = process.env;
-const db = new pg.Pool({ connectionString: env.DATABASE_URL, max: 20 });
 const bot = createTelegramBot({ token: env.TELEGRAM_BOT_TOKEN!, chatId: env.SUPPORT_CHAT_ID! });
 
 const chat = createChat({
-  db,
+  databasePath: "/var/lib/n2n-chat/chat.db", // created with its schema on first start
+  migrations: [TELEGRAM_MIGRATIONS],
   llm: createOpenAiClient({ baseUrl: "https://api.openai.com/v1", apiKey: env.OPENAI_API_KEY!, model: "gpt-4o-mini", maxTokens: 800 }),
   // the site's knowledge lives in the system prompt (or in your own TurnPlugin)
   turn: createBasicTurnPlugin({ locales: ["en", "zh"], system: "You answer questions about Example Ltd. …" }),
@@ -71,7 +70,6 @@ const chat = createChat({
   agent: telegramAgent({ bot, supportChatId: env.SUPPORT_CHAT_ID!, webhook: telegramWebhook({ bot, secret: env.TELEGRAM_WEBHOOK_SECRET! }) }),
   customers: [webChannel()],
 });
-await chat.migrate();
 
 const app = Fastify({ trustProxy: true });
 await app.register(cors, { origin: ["https://www.example.com"] });
@@ -106,7 +104,7 @@ If your site only needs AI answers without a staff desk:
 
 ```ts
 const chat = createChat({
-  db,
+  databasePath: "/var/lib/n2n-chat/chat.db",
   llm: createOpenAiClient({ baseUrl: "https://api.openai.com/v1", apiKey: env.OPENAI_API_KEY!, model: "gpt-4o-mini", maxTokens: 800 }),
   turn: createBasicTurnPlugin({
     locales: ["en", "zh"],
@@ -214,7 +212,7 @@ See the runnable Laravel integration example in [`examples/laravel`](./examples/
 
 ## Package Relationships
 
-- `@n2ns/chat-core` provides `createChat()`, which returns one `Chat` holding its storage (`chat.store`), per-session queue, live events and background jobs (there is no global runtime), plus the database contract (`ChatDb`), Redis contract (`ChatRedis`), LLM contract (`LlmClient`), `ToolProvider`, and plugin and channel interfaces (`TurnPlugin`, `HandoffPlugin`, `AgentChannel`).
+- `@n2ns/chat-core` provides `createChat()`, which returns one `Chat` holding its storage (`chat.store`), per-session queue, live events and background jobs (there is no global runtime), plus the database interface (`ChatDatabase`), Redis contract (`ChatRedis`), LLM contract (`LlmClient`), `ToolProvider`, and plugin and channel interfaces (`TurnPlugin`, `HandoffPlugin`, `AgentChannel`).
 - `@n2ns/chat-tools` implements `ToolProvider` for site business logic over MCP Streamable HTTP (`createMcpToolProvider`) and OpenAPI 3.x (`createOpenApiToolProvider`), consumed by `createBasicTurnPlugin` or a custom `TurnPlugin`.
 - `@n2ns/chat-telegram` builds on `@n2ns/chat-core` with one role per Telegram use: the support group as the staff desk (`telegramAgent`, an `AgentChannel`), private chats with the bot as a customer channel (`telegramCustomer`), one `POST /telegram/webhook` for both (`telegramWebhook`), operations alerts (`telegramAlert`) and the Bot API client (`createTelegramBot`).
 - `@n2ns/chat-web` is a customer channel (`webChannel()`, passed as `createChat({ customers })`); its routes call `chat.customerMessage` and `chat.requestHandoff`.
@@ -222,10 +220,10 @@ See the runnable Laravel integration example in [`examples/laravel`](./examples/
 
 ## Integration Overview
 
-1. **Initialize PostgreSQL**: after creating the chat, `await chat.migrate()` applies the SQL files of `@n2ns/chat-core` and of the channel packages it uses (recorded in `n2n_chat_migrations`, safe when several processes start together). A host with its own migration tool applies the same files instead, in the same order: `node_modules/@n2ns/chat-core/migrations/` (`0001_core.sql` … `0004_web_streams.sql`), then for Telegram `node_modules/@n2ns/chat-telegram/migrations/` (`0001_telegram.sql`, `0002_inbound_outbox.sql`, `0003_drop_agent_delivery_columns.sql`). When upgrading an existing Telegram deployment to `0003_drop_agent_delivery_columns.sql`, upgrade the code of all processes first before running `0003`; because `chat.migrate()` applies all pending migrations at once, during a rolling deployment either stop the old processes first or apply migrations with the host's own migration tool.
+1. **The database**: `createChat({ databasePath })` opens one SQLite file (created with its directory when missing, WAL mode) and creates or upgrades its schema at once: the SQL files of `@n2ns/chat-core` (`0001_core.sql` … `0004_web_streams.sql`) and of the channel packages passed as `migrations` (`TELEGRAM_MIGRATIONS` from `@n2ns/chat-telegram/migrations`: `0005_telegram.sql`, `0006_telegram_inbound.sql`) share one numbering, and `PRAGMA user_version` records the last file applied. Pass the Telegram migrations whether or not a Telegram role is configured.
 2. **Create the chat once per site**:
-   - Call `createChat({ db, redis, llm, turn, handoff, agent, customers, retentionDays, sessionLockTimeoutMs, logger, onEvent })` from `@n2ns/chat-core` (see [`packages/chat-core/examples/minimal.ts`](./packages/chat-core/examples/minimal.ts) in this repository for a complete, typechecked example; `examples/` is not included in the npm tarball):
-     - `db` (`ChatDb`): a `pg.Pool` (`query` and `connect`).
+   - Call `createChat({ databasePath, migrations, redis, llm, turn, handoff, agent, customers, retentionDays, sessionLockTimeoutMs, logger, onEvent })` from `@n2ns/chat-core` (see [`packages/chat-core/examples/minimal.ts`](./packages/chat-core/examples/minimal.ts) in this repository for a complete, typechecked example; `examples/` is not included in the npm tarball):
+     - `databasePath`: the SQLite file; `migrations` (optional): the migration directories of channel packages.
      - `redis` (`ChatRedis`, optional): Redis client implementing `isReady` and `withCommandOptions(...).eval(...)`; without it rate limits count per process.
      - `llm` (`LlmClient`): OpenAI-compatible client via `createOpenAiClient()` from `@n2ns/chat-core` or a custom implementation.
      - `turn` (`TurnPlugin`; `createBasicTurnPlugin` from `@n2ns/chat-core/helpers` is a starting point): locale detection, rate-limit and contact rules, `limitNotice` returning `{ code, message }` (use `code: "chat_rate_limit"` for `@n2ns/chat-widget`), turn lifecycle hooks (`beforeModel`, `keepsPendingAction`, `modelRequest`, `selectCalls`, `finalize`, `failureNote`), and customer-facing notices. Hooks reach the chat's storage through `turn.store` and its model client through `turn.llm`.
@@ -236,11 +234,11 @@ See the runnable Laravel integration example in [`examples/laravel`](./examples/
 3. **Configure Fastify**:
    - Register `@fastify/cors`, `@fastify/rate-limit`, and set `trustProxy` when behind a reverse proxy.
    - `await app.register(chat.fastify)`: every channel's routes (the web routes: [protocol](./docs/protocol.md)), started on `onReady` (idle handback sweep, channel jobs such as web presence, daily purge) and stopped on `onClose`. With Telegram roles, `chat.fastify` also mounts `POST /telegram/webhook` once.
-   - Run as many API processes as needed against one database: sessions are serialized with PostgreSQL advisory locks, SSE streams get changes from other processes through `NOTIFY`, and background jobs run in one process at a time. Size the `pg.Pool` for the concurrent AI turns (each holds a connection while the model answers; see the `@n2ns/chat-core` README).
+   - Run one process per site on its SQLite file: sessions are serialized by an in-process queue.
    - Treat the web UUIDv4 `sessionId` as a bearer credential: all web routes reject non-web channels with `404`, and host access logs should avoid recording raw session IDs in URL paths.
 4. **Mount the web widget**:
    - Render `<ChatWidget />` from `@n2ns/chat-widget` and import `@n2ns/chat-widget/styles.css`, or add the `@n2ns/chat-embed` script tag.
-5. **Shutdown**: `await app.close()` stops the chat through its `onClose` hook (open SSE streams end, timers stop, in-flight work finishes); then close the PostgreSQL pool and Redis client, which the host owns.
+5. **Shutdown**: `await app.close()` stops the chat through its `onClose` hook (open SSE streams end, timers stop, in-flight work finishes, the database closes); then close the Redis client, which the host owns.
 
 See each package README for full API and configuration details, and [`docs/architecture.md`](./docs/architecture.md) for the design:
 - [`packages/chat-core/README.md`](./packages/chat-core/README.md)
@@ -258,26 +256,16 @@ Requires Node.js 24 or later. Run everything from the repository root:
 npm ci
 npm run build      # all 6 packages in dependency order
 npm run typecheck  # all 6 packages (including tests) and examples
-npm test           # unit tests of every package; database tests are skipped
-
-# Full integration tests against 2 empty PostgreSQL databases
-# (chat-core and chat-web share CHAT_CORE_TEST_DATABASE_URL sequentially)
-createdb n2n_chat_core_test
-createdb n2n_chat_telegram_test
-CHAT_CORE_TEST_DATABASE_URL="postgres:///n2n_chat_core_test?host=/var/run/postgresql" \
-CHAT_TELEGRAM_TEST_DATABASE_URL="postgres:///n2n_chat_telegram_test?host=/var/run/postgresql" \
-npm test
-dropdb n2n_chat_core_test
-dropdb n2n_chat_telegram_test
+npm test           # every package's tests (they use temporary SQLite files)
 ```
 
 A single package runs with `-w`, for example `npm test -w packages/chat-core`. Verify a package's tarball contents with `npm pack --dry-run -w packages/<name>`.
 
-The CI workflow (`.github/workflows/ci.yml`) runs the same build, typecheck, and all PostgreSQL integration suites against a PostgreSQL service on every push to `main` and every pull request.
+The CI workflow (`.github/workflows/ci.yml`) runs the same build, typecheck and tests on every push to `main` and every pull request.
 
 ## Releasing
 
-All packages share one version. Pushing a tag `v<version>` runs `.github/workflows/publish.yml`: it checks that the tag matches every package's version (and that the packages built on `@n2ns/chat-core` depend on `^<version>` of it, `@n2ns/chat-embed` on that of `@n2ns/chat-widget`, and `@n2ns/chat-telegram` on that of `@n2ns/chat-web`), builds and tests with the integration suites, then publishes `@n2ns/chat-core`, `@n2ns/chat-tools`, `@n2ns/chat-web`, `@n2ns/chat-telegram`, `@n2ns/chat-widget` and `@n2ns/chat-embed` in that order through npm Trusted Publishing. A rerun skips package versions that are already on npm.
+All packages share one version. Pushing a tag `v<version>` runs `.github/workflows/publish.yml`: it checks that the tag matches every package's version (and that the packages built on `@n2ns/chat-core` depend on `^<version>` of it, `@n2ns/chat-embed` on that of `@n2ns/chat-widget`, and `@n2ns/chat-telegram` on that of `@n2ns/chat-web`), builds and tests, then publishes `@n2ns/chat-core`, `@n2ns/chat-tools`, `@n2ns/chat-web`, `@n2ns/chat-telegram`, `@n2ns/chat-widget` and `@n2ns/chat-embed` in that order through npm Trusted Publishing. A rerun skips package versions that are already on npm.
 
 ## License
 

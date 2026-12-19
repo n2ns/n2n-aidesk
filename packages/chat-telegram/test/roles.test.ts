@@ -1,20 +1,28 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { test } from "node:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
 import Fastify from "fastify";
-import pg from "pg";
 import { createChat } from "@n2ns/chat-core";
+import { chatContext } from "@n2ns/chat-core/internal";
 import type { CustomerChannel, HandoffPlugin, TurnPlugin } from "@n2ns/chat-core/types";
 import { telegramAgent } from "../dist/agent.js";
 import { telegramAlert } from "../dist/alert.js";
 import { createTelegramBot } from "../dist/bot.js";
 import { telegramCustomer } from "../dist/customer.js";
+import { TELEGRAM_MIGRATIONS } from "../dist/migrations.js";
 import { createTelegramStore } from "../dist/store.js";
 import { TELEGRAM_BOT_TEXTS, TELEGRAM_NOTICES } from "../dist/texts.js";
 import { telegramWebhook } from "../dist/webhook.js";
 
-const dbUrl = process.env.CHAT_TELEGRAM_TEST_DATABASE_URL;
+// A temporary directory for the SQLite files of one test, removed when the test ends.
+function tempDir(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), "n2n-chat-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
 
 function turnPlugin(locales: string[], counts: (input: { place?: unknown }) => boolean): TurnPlugin {
   return {
@@ -47,21 +55,14 @@ const handoffPlugin = {
   },
 } as unknown as HandoffPlugin;
 
-test("telegramAgent and telegramCustomer share one webhook, use built-in zh texts, and let the plugin decide whether a location counts", { skip: !dbUrl }, async (t) => {
-  const schema = `tg_roles_${Date.now()}`;
-  const admin = new pg.Client({ connectionString: dbUrl });
-  await admin.connect();
-  await admin.query(`CREATE SCHEMA ${schema}`);
-  const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
+test("telegramAgent and telegramCustomer share one webhook, use built-in zh texts, and let the plugin decide whether a location counts", async (t) => {
+  const dir = tempDir(t);
   const sent: { chatId: unknown; text: string }[] = [];
   t.mock.method(globalThis, "fetch", async (_url: string, init?: RequestInit) => {
     const body = JSON.parse(String(init?.body ?? "{}"));
     sent.push({ chatId: body.chat_id, text: body.text });
     return new Response(JSON.stringify({ ok: true, result: { message_id: 1, message_thread_id: 9 } }), { status: 200 });
   });
-  const core = (name: string) => readFileSync(new URL(`../../chat-core/migrations/${name}`, import.meta.url), "utf8");
-  const own = (name: string) => readFileSync(new URL(`../migrations/${name}`, import.meta.url), "utf8");
-  await pool.query(core("0001_core.sql") + core("0002_forward_rejected.sql") + core("0003_deliveries.sql") + core("0004_web_streams.sql") + own("0001_telegram.sql") + own("0002_inbound_outbox.sql") + own("0003_drop_agent_delivery_columns.sql"));
   const bot = createTelegramBot({ token: "t", chatId: "-100700" });
   const webhook = telegramWebhook({ bot, secret: "roles-secret" });
   const llm = {
@@ -76,7 +77,7 @@ test("telegramAgent and telegramCustomer share one webhook, use built-in zh text
   try {
     // both roles: one route, zh texts, a location that the plugin keeps out of the daily limit (ipDaily is 1)
     const chat = createChat({
-      db: pool, llm, turn: turnPlugin(["zh"], (input) => !input.place), handoff: handoffPlugin,
+      databasePath: join(dir, "chat.db"), migrations: [TELEGRAM_MIGRATIONS], llm, turn: turnPlugin(["zh"], (input) => !input.place), handoff: handoffPlugin,
       agent: telegramAgent({ bot, supportChatId: "-100700", webhook, language: "zh" }),
       customers: [telegramCustomer({ bot, webhook, texts: { unsupported: { zh: "只收文字和位置。" } } })],
     });
@@ -96,12 +97,12 @@ test("telegramAgent and telegramCustomer share one webhook, use built-in zh text
     assert.deepEqual(sent.slice(-4).map((m) => m.text), ["AI 回复", "AI 回复", "AI 回复", "今日次数已用完"]);
     // the agent role posts zh notices: a non-text message in a topic of a handed-over customer
     assert.equal((await post(app, { update_id: 7, message: { chat: { id: 501, type: "private" }, from: { id: 501, is_bot: false }, text: "/human" } })).statusCode, 200);
-    const { rows: [s] } = await pool.query("SELECT handoff_thread FROM chat_sessions WHERE channel = 'telegram'");
+    const s = chatContext(chat).db.get<{ handoff_thread: string }>("SELECT handoff_thread FROM chat_sessions WHERE channel = 'telegram'")!;
     assert.equal((await post(app, { update_id: 8, message: { chat: { id: -100700, type: "supergroup" }, message_thread_id: Number(s.handoff_thread), from: { id: 9, is_bot: false } } })).statusCode, 200);
     assert.equal(sent.at(-1)?.text, TELEGRAM_NOTICES.zh.humanNonText);
 
     // only the agent role: private updates are acknowledged and ignored
-    const agentOnly = createChat({ db: pool, llm, turn: turnPlugin(["zh"], () => true), handoff: handoffPlugin, agent: telegramAgent({ bot, supportChatId: "-100700", webhook: telegramWebhook({ bot, secret: "roles-secret" }) }) });
+    const agentOnly = createChat({ databasePath: join(dir, "agent-only.db"), migrations: [TELEGRAM_MIGRATIONS], llm, turn: turnPlugin(["zh"], () => true), handoff: handoffPlugin, agent: telegramAgent({ bot, supportChatId: "-100700", webhook: telegramWebhook({ bot, secret: "roles-secret" }) }) });
     const app2 = Fastify();
     apps.push(app2);
     await app2.register(agentOnly.fastify);
@@ -110,59 +111,53 @@ test("telegramAgent and telegramCustomer share one webhook, use built-in zh text
     assert.equal(sent.length, before);
 
     // a site locale without bot texts fails when the chat is created
-    assert.throws(() => createChat({ db: pool, llm, turn: turnPlugin(["km"], () => true), customers: [telegramCustomer({ bot, webhook })] }), /locale "km"/);
+    assert.throws(() => createChat({ databasePath: join(dir, "km.db"), migrations: [TELEGRAM_MIGRATIONS], llm, turn: turnPlugin(["km"], () => true), customers: [telegramCustomer({ bot, webhook })] }), /locale "km"/);
     // the alert sender posts to its chat
     await telegramAlert({ bot, chatId: "-100999" })("disk almost full");
     assert.deepEqual(sent.at(-1), { chatId: "-100999", text: "disk almost full" });
   } finally {
     for (const app of apps) await app.close();
-    await pool.end();
-    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});
-    await admin.end();
   }
 });
 
-test("chat.migrate() applies the core and Telegram files once, in order, also when two processes start together", { skip: !dbUrl }, async () => {
-  const schema = `tg_migrate_runner_${Date.now()}`;
-  const admin = new pg.Client({ connectionString: dbUrl });
-  await admin.connect();
-  await admin.query(`CREATE SCHEMA ${schema}`);
-  const pools = [0, 1].map(() => new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` }));
+test("createChat applies the core and Telegram migration files once, in order", async (t) => {
+  const dir = tempDir(t);
+  // the directory of the database file is created when missing
+  const databasePath = join(dir, "data", "chat.db");
   const bot = createTelegramBot({ token: "t", chatId: "-1" });
   const llm = { model: "none", stream: async () => (async function* () {})(), json: async () => ({ content: "{}", promptTokens: 0, completionTokens: 0 }) };
-  const make = (pool: pg.Pool) => {
+  const make = () => {
     const webhook = telegramWebhook({ bot, secret: "s" });
     return createChat({
-      db: pool, llm, turn: turnPlugin(["en"], () => true), handoff: handoffPlugin,
+      databasePath, migrations: [TELEGRAM_MIGRATIONS], llm, turn: turnPlugin(["en"], () => true), handoff: handoffPlugin,
       agent: telegramAgent({ bot, supportChatId: "-1", webhook }), customers: [telegramCustomer({ bot, webhook })],
     });
   };
+  const first = make();
+  const db = chatContext(first).db;
+  // 0001-0004 of the core, then 0005-0006 of Telegram (whose tables reference the core's)
+  assert.equal(db.get<{ user_version: number }>("PRAGMA user_version")!.user_version, 6);
+  const tables = () => chatContext(first).db.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'chat_%' ORDER BY name").map((r) => r.name);
+  assert.deepEqual(tables(), [
+    "chat_deliveries", "chat_messages", "chat_sessions", "chat_telegram_agent_updates", "chat_telegram_closes", "chat_telegram_customer_updates",
+    "chat_telegram_customers", "chat_telegram_inbound", "chat_telegram_rejections", "chat_web_streams",
+  ]);
+  const id = randomUUID();
+  db.run("INSERT INTO chat_sessions (id, channel, locale) VALUES (?, 'telegram', 'en')", id);
+  await first.stop();
+  // a chat created again on the same file applies nothing (a file applied twice would fail on its existing tables)
+  const second = make();
   try {
-    const [first, second] = await Promise.all(pools.map((pool) => make(pool).migrate()));
-    const all = [
-      "@n2ns/chat-core/0001_core.sql", "@n2ns/chat-core/0002_forward_rejected.sql", "@n2ns/chat-core/0003_deliveries.sql",
-      "@n2ns/chat-core/0004_web_streams.sql", "@n2ns/chat-telegram/0001_telegram.sql", "@n2ns/chat-telegram/0002_inbound_outbox.sql",
-      "@n2ns/chat-telegram/0003_drop_agent_delivery_columns.sql",
-    ];
-    assert.deepEqual([...first, ...second], all, "each file once, the core's before the Telegram ones");
-    assert.deepEqual(await make(pools[0]).migrate(), []);
-    const { rows } = await pools[0].query("SELECT package || '/' || name AS file FROM n2n_chat_migrations ORDER BY applied_at, package, name");
-    assert.deepEqual(rows.map((r) => r.file), all);
-    const { rows: tables } = await pools[0].query("SELECT to_regclass('chat_telegram_inbound') IS NOT NULL AS inbound, to_regclass('chat_web_streams') IS NOT NULL AS streams");
-    assert.deepEqual(tables[0], { inbound: true, streams: true });
+    const again = chatContext(second).db;
+    assert.equal(again.get<{ user_version: number }>("PRAGMA user_version")!.user_version, 6);
+    assert.deepEqual({ ...again.get<{ id: string }>("SELECT id FROM chat_sessions")! }, { id });
   } finally {
-    for (const pool of pools) await pool.end();
-    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});
-    await admin.end();
+    await second.stop();
   }
 });
 
-test("H6: Telegram /close calls presence.handedBack for web sessions", { skip: !dbUrl }, async (t) => {
-  const schema = `tg_h6_${Date.now()}`;
-  const admin = new pg.Client({ connectionString: dbUrl });
-  await admin.connect();
-  await admin.query(`CREATE SCHEMA ${schema}`);
-  const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
+test("H6: Telegram /close calls presence.handedBack for web sessions", async (t) => {
+  const dir = tempDir(t);
   t.mock.method(globalThis, "fetch", async () => new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }));
   const handedBackIds: string[] = [];
   const spyWeb: CustomerChannel = {
@@ -179,19 +174,18 @@ test("H6: Telegram /close calls presence.handedBack for web sessions", { skip: !
   const webhook = telegramWebhook({ bot, secret: "h6-secret" });
   const llm = { model: "fake", stream: async () => (async function* () {})(), json: async () => ({ content: "{}", promptTokens: 0, completionTokens: 0 }) };
   const chat = createChat({
-    db: pool, llm, turn: turnPlugin(["en"], () => true), handoff: handoffPlugin,
+    databasePath: join(dir, "chat.db"), migrations: [TELEGRAM_MIGRATIONS], llm, turn: turnPlugin(["en"], () => true), handoff: handoffPlugin,
     agent: telegramAgent({ bot, supportChatId: "-100700", webhook }),
     customers: [() => spyWeb],
   });
-  await chat.migrate();
   const app = Fastify();
   await app.register(chat.fastify);
   await app.ready();
   try {
     const webId = randomUUID();
-    await pool.query(
-      "INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since) VALUES ($1, 'web', 'en', 'human', '55', now())",
-      [webId],
+    chatContext(chat).db.run(
+      "INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since) VALUES (?, 'web', 'en', 'human', '55', ?)",
+      webId, Date.now(),
     );
     const res = await app.inject({
       method: "POST", url: "/telegram/webhook", headers: { "x-telegram-bot-api-secret-token": "h6-secret" },
@@ -202,50 +196,38 @@ test("H6: Telegram /close calls presence.handedBack for web sessions", { skip: !
     assert.deepEqual(handedBackIds, [webId], "/close must invoke presence.handedBack(sessionId)");
   } finally {
     await app.close();
-    await pool.end();
-    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});
-    await admin.end();
   }
 });
 
-test("M3: retryInbound checks attempts so an expired lease cannot clear a newer process's locked_until", { skip: !dbUrl }, async () => {
-  const schema = `tg_m3_${Date.now()}`;
-  const admin = new pg.Client({ connectionString: dbUrl });
-  await admin.connect();
-  await admin.query(`CREATE SCHEMA ${schema}`);
-  const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
-  const core = (name: string) => readFileSync(new URL(`../../chat-core/migrations/${name}`, import.meta.url), "utf8");
-  const own = (name: string) => readFileSync(new URL(`../migrations/${name}`, import.meta.url), "utf8");
+test("M3: retryInbound checks attempts so an expired lease cannot clear a newer process's locked_until", async (t) => {
+  const dir = tempDir(t);
+  const llm = { model: "none", stream: async () => (async function* () {})(), json: async () => ({ content: "{}", promptTokens: 0, completionTokens: 0 }) };
+  const chat = createChat({ databasePath: join(dir, "chat.db"), migrations: [TELEGRAM_MIGRATIONS], llm, turn: turnPlugin(["en"], () => true) });
+  const db = chatContext(chat).db;
   try {
-    await pool.query(core("0001_core.sql") + core("0002_forward_rejected.sql") + core("0003_deliveries.sql") + core("0004_web_streams.sql") + own("0001_telegram.sql") + own("0002_inbound_outbox.sql") + own("0003_drop_agent_delivery_columns.sql"));
-    const tgStore = createTelegramStore(pool, { bumpSessionEpoch: () => 1, emit: () => {} });
+    const tgStore = createTelegramStore(db, { bumpSessionEpoch: () => 1, emit: () => {} });
     await tgStore.storeInbound(7001, { update_id: 7001 });
     const c1 = await tgStore.claimInbound(7001, 5, false);
     assert.equal(c1?.attempts, 1);
     // Lease expires and process B claims attempt 2
-    await pool.query("UPDATE chat_telegram_inbound SET locked_until = now() - interval '1 second' WHERE telegram_update_id = 7001");
+    db.run("UPDATE chat_telegram_inbound SET locked_until = ? WHERE telegram_update_id = 7001", Date.now() - 1000);
     const c2 = await tgStore.claimInbound(7001, 5, false);
     assert.equal(c2?.attempts, 2);
     // Stale process A (attempts = 1) calls retryInbound: must NOT clear process B's active locked_until
     await (tgStore.retryInbound as any)(7001, 2, "stale error", 1);
-    const { rows: [row] } = await pool.query<{ locked_ms: number | null; last_error: string | null }>(
-      "SELECT (extract(epoch from locked_until - now()) * 1000)::float8 AS locked_ms, last_error FROM chat_telegram_inbound WHERE telegram_update_id = 7001",
-    );
-    assert.ok(row.locked_ms !== null && row.locked_ms > 60_000, "stale attempt 1 must not clear attempt 2's locked_until");
+    const row = db.get<{ locked_until: number | null; last_error: string | null }>(
+      "SELECT locked_until, last_error FROM chat_telegram_inbound WHERE telegram_update_id = 7001",
+    )!;
+    const lockedMs = row.locked_until === null ? null : row.locked_until - Date.now();
+    assert.ok(lockedMs !== null && lockedMs > 60_000, "stale attempt 1 must not clear attempt 2's locked_until");
     assert.equal(row.last_error, null, "stale attempt 1 must not overwrite last_error");
   } finally {
-    await pool.end();
-    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});
-    await admin.end();
+    await chat.stop();
   }
 });
 
-test("M4 & M5 & L2: askedForPlace keeps session locale only for Latin place names, countsTowardDailyLimit receives channel, and /human without agent answers cleanly", { skip: !dbUrl }, async (t) => {
-  const schema = `tg_m45l2_${Date.now()}`;
-  const admin = new pg.Client({ connectionString: dbUrl });
-  await admin.connect();
-  await admin.query(`CREATE SCHEMA ${schema}`);
-  const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
+test("M4 & M5 & L2: askedForPlace keeps session locale only for Latin place names, countsTowardDailyLimit receives channel, and /human without agent answers cleanly", async (t) => {
+  const dir = tempDir(t);
   const sent: { chatId: unknown; text: string }[] = [];
   t.mock.method(globalThis, "fetch", async (_url: string, init?: RequestInit) => {
     const body = JSON.parse(String(init?.body ?? "{}"));
@@ -277,11 +259,10 @@ test("M4 & M5 & L2: askedForPlace keeps session locale only for Latin place name
     },
   };
   const chat = createChat({
-    db: pool, llm, turn,
+    databasePath: join(dir, "chat.db"), migrations: [TELEGRAM_MIGRATIONS], llm, turn,
     customers: [telegramCustomer({ bot, webhook })],
     logger: { error: (e) => { errors.push(e); }, warn: () => {} },
   });
-  await chat.migrate();
   const app = Fastify();
   await app.register(chat.fastify);
   await app.ready();
@@ -314,18 +295,11 @@ test("M4 & M5 & L2: askedForPlace keeps session locale only for Latin place name
     assert.ok(sent[0].text.length > 0);
   } finally {
     await app.close();
-    await pool.end();
-    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});
-    await admin.end();
   }
 });
 
-test("review-fix 6: handlePrivateCustomer forwards session lock AbortSignal to runAiTurn", { skip: !dbUrl, timeout: 5_000 }, async (t) => {
-  const schema = `tg_rf6_${Date.now()}`;
-  const admin = new pg.Client({ connectionString: dbUrl });
-  await admin.connect();
-  await admin.query(`CREATE SCHEMA ${schema}`);
-  const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
+test("review-fix 6: handlePrivateCustomer forwards session lock AbortSignal to runAiTurn", { timeout: 5_000 }, async (t) => {
+  const dir = tempDir(t);
   t.mock.method(globalThis, "fetch", async () => new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }));
   let llmSignal: AbortSignal | undefined;
   let turnNum = 0;
@@ -347,13 +321,12 @@ test("review-fix 6: handlePrivateCustomer forwards session lock AbortSignal to r
     json: async () => ({ content: "{}", promptTokens: 0, completionTokens: 0 }),
   };
   const chat = createChat({
-    db: pool, llm,
+    databasePath: join(dir, "chat.db"), migrations: [TELEGRAM_MIGRATIONS], llm,
     turn: { ...turnPlugin(["en"], () => true), settings: async () => ({ ipDaily: 50, sessionDaily: 50, messageMinute: 50, handoffMinute: 50, idleMinutes: 30 }) },
     customers: [telegramCustomer({ bot, webhook })],
     sessionLockTimeoutMs: 120,
     logger: { error: () => {}, warn: () => {} },
   });
-  await chat.migrate();
   const app = Fastify();
   await app.register(chat.fastify);
   await app.ready();
@@ -368,8 +341,5 @@ test("review-fix 6: handlePrivateCustomer forwards session lock AbortSignal to r
     assert.ok(llmSignal?.aborted, "LLM stream signal must abort when session lock times out");
   } finally {
     await app.close();
-    await pool.end();
-    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});
-    await admin.end();
   }
 });

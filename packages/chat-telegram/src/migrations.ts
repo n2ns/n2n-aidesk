@@ -1,2 +1,3 @@
-// The numbered SQL files of @n2ns/chat-telegram, applied by chat.migrate() after the core's.
-export const TELEGRAM_MIGRATIONS = { package: "@n2ns/chat-telegram", dir: new URL("../migrations/", import.meta.url) };
+// The numbered SQL files of @n2ns/chat-telegram, numbered after @n2ns/chat-core's; pass it to
+// createChat({ migrations }) whether or not a Telegram role is configured.
+export const TELEGRAM_MIGRATIONS = new URL("../migrations/", import.meta.url);

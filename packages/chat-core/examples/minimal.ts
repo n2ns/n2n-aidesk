@@ -4,7 +4,6 @@
 import { createChat, createOpenAiClient } from "@n2ns/chat-core";
 import type {
   AgentChannel,
-  ChatDb,
   ChatRedis,
   CoreChatSettings,
   HandoffPlugin,
@@ -106,10 +105,10 @@ export function createMemoryChannel(): AgentChannel {
   };
 }
 
-// redis is optional: without it, rate limits count per process.
-export function createMinimalChat(db: ChatDb, apiKey: string, redis?: ChatRedis) {
+// databasePath: the SQLite file of this chat. redis is optional: without it, rate limits count per process.
+export function createMinimalChat(databasePath: string, apiKey: string, redis?: ChatRedis) {
   return createChat({
-    db,
+    databasePath,
     redis,
     llm: createOpenAiClient({
       baseUrl: "https://api.openai.com/v1",

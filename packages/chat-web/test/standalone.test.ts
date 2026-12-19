@@ -1,19 +1,16 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import pg from "pg";
 import { extractCustomerContact } from "@n2ns/chat-core/contact";
 import { forwardToAgent, handoff } from "./runtime-fixture.ts";
 import { agentReplied, returnIdle, startPresence, stopPresence, streamClosed, streamOpened, watch } from "./runtime-fixture.ts";
 import { admitChatRequest } from "./runtime-fixture.ts";
 import { chatRateIp } from "@n2ns/chat-core/rate-limit";
-import { useFixture } from "./runtime-fixture.ts";
+import { db, interceptDb, resetTables, useFixture } from "./runtime-fixture.ts";
 import { ensureSession, getSession, listMessages, purgeChat } from "./runtime-fixture.ts";
 import { runAiTurn } from "./runtime-fixture.ts";
 import type { ChatRuntime } from "./runtime-fixture.ts";
 import type {
-  ChatDb,
   ChatRedis,
   CoreChatSettings,
   AgentChannel,
@@ -33,16 +30,11 @@ test("chat core compiled utilities run without database or host app", () => {
 test("stopPresence cancels both the idle sweep interval and pending leaving timers", async (t) => {
   let dbQueries = 0;
   let posts = 0;
+  resetTables();
+  // presence starts watching the human session without an away notice
+  db.run("INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since) VALUES ('session-a', 'web', 'en', 'human', 't-a', ?)", Date.now());
+  interceptDb(t, () => { dbQueries++; });
   useFixture({
-    db: {
-      async query(text: string) {
-        dbQueries++;
-        if (text.includes("SELECT id FROM chat_sessions")) {
-          return { rows: [{ id: "session-a" }], rowCount: 1, command: "", oid: 0, fields: [] };
-        }
-        return { rows: [], rowCount: 0, command: "", oid: 0, fields: [] };
-      },
-    },
     redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
     llm: { model: "none", stream: async () => (async function* () {})(), json: async () => ({ content: "{}", promptTokens: 0, completionTokens: 0 }) },
     turn: {
@@ -81,25 +73,23 @@ test("stopPresence cancels both the idle sweep interval and pending leaving time
   } finally {
     await stopPresence();
     t.mock.timers.reset();
+    resetTables();
   }
 });
 
 test("startPresence keeps the existing sweep interval when a later start fails on SELECT", async (t) => {
   let idleUpdates = 0;
   let failSelect = false;
+  resetTables();
+  interceptDb(t, (sql) => {
+    if (sql.includes("SELECT id FROM chat_sessions")) {
+      if (failSelect) throw new Error("select failed");
+    }
+    if (sql.includes("UPDATE chat_sessions SET mode = 'ai'")) {
+      idleUpdates++;
+    }
+  });
   useFixture({
-    db: {
-      async query(text: string) {
-        if (text.includes("SELECT id FROM chat_sessions")) {
-          if (failSelect) throw new Error("select failed");
-          return { rows: [], rowCount: 0, command: "", oid: 0, fields: [] };
-        }
-        if (text.includes("UPDATE chat_sessions SET mode = 'ai'")) {
-          idleUpdates++;
-        }
-        return { rows: [], rowCount: 0, command: "", oid: 0, fields: [] };
-      },
-    },
     redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
     llm: { model: "none", stream: async () => (async function* () {})(), json: async () => ({ content: "{}", promptTokens: 0, completionTokens: 0 }) },
     turn: {
@@ -141,15 +131,8 @@ test("startPresence keeps the existing sweep interval when a later start fails o
   }
 });
 
-const url = process.env.CHAT_CORE_TEST_DATABASE_URL;
-
-test("chat core runs standalone against core.sql with a minimal plugin, in-memory channel, and fake LLM", { skip: !url }, async (t) => {
-  const schema = `test_${randomUUID().replace(/-/g, "")}`;
-  const admin = new pg.Client({ connectionString: url });
-  await admin.connect();
-  await admin.query(`CREATE SCHEMA ${schema}`);
-  const pool = new pg.Pool({ connectionString: url, options: `-c search_path=${schema}` });
-  const coreSql = readFileSync(new URL("../../chat-core/migrations/0001_core.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0002_forward_rejected.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0003_deliveries.sql", import.meta.url), "utf8") + readFileSync(new URL("../../chat-core/migrations/0004_web_streams.sql", import.meta.url), "utf8");
+test("chat core runs standalone against the core schema with a minimal plugin, in-memory channel, and fake LLM", async (t) => {
+  resetTables();
   const settings: CoreChatSettings = {
     ipDaily: 20,
     sessionDaily: 20,
@@ -289,12 +272,7 @@ test("chat core runs standalone against core.sql with a minimal plugin, in-memor
     },
   };
 
-  const queryOnlyDb: Pick<ChatDb, "query"> = {
-    query: (text, values) => pool.query(text, values),
-  };
-
   useFixture({
-    db: queryOnlyDb,
     redis: fakeRedis,
     llm: fakeLlm,
     turn: minimalTurn,
@@ -308,8 +286,6 @@ test("chat core runs standalone against core.sql with a minimal plugin, in-memor
   const log = { error: (e: unknown) => errors.push(e), warn: (m: string) => warnings.push(m) };
 
   try {
-    await pool.query(coreSql);
-
     // 1. Rate limiter uses injected runtime.redis by default.
     const sessionId = randomUUID();
     const rejected = await admitChatRequest(
@@ -321,7 +297,7 @@ test("chat core runs standalone against core.sql with a minimal plugin, in-memor
     assert.equal(rejected, null);
     assert.equal(redisEvalCalls, 1);
 
-    // 2. Arbitrary site locale works against core.sql and runAiTurn persists user + assistant messages.
+    // 2. Arbitrary site locale works against the core schema and runAiTurn persists user + assistant messages.
     const session = (await ensureSession(sessionId, "fr", "203.0.113.10"))!;
     assert.equal(session.locale, "fr");
     assert.equal(session.mode, "ai");
@@ -403,10 +379,8 @@ test("chat core runs standalone against core.sql with a minimal plugin, in-memor
     assert.equal(posts.at(-1)?.text, "Client is back.");
 
     // Close the stream and immediately reopen after returnIdle to leave no dangling timers.
-    await pool.query(
-      "UPDATE chat_sessions SET human_since = now() - interval '31 minutes', last_message_at = now() - interval '31 minutes' WHERE id = $1",
-      [sessionId],
-    );
+    const idleSince = Date.now() - 31 * 60_000;
+    db.run("UPDATE chat_sessions SET human_since = ?, last_message_at = ? WHERE id = ?", idleSince, idleSince, sessionId);
     await returnIdle();
     assert.equal(posts.at(-1)?.text, "Returned to AI after 30m idle.");
     assert.equal((await getSession(sessionId))?.mode, "ai");
@@ -416,16 +390,12 @@ test("chat core runs standalone against core.sql with a minimal plugin, in-memor
 
     // 6. purgeChat removes stale (>365d) messages and empty sessions while keeping active sessions intact.
     const staleId = randomUUID();
-    await pool.query(
-      `INSERT INTO chat_sessions (id, channel, locale, created_at, last_message_at, shared_location)
-       VALUES ($1, 'web', 'fr', now() - interval '366 days', now() - interval '366 days',
-               jsonb_build_object('timestamp', extract(epoch FROM now() - interval '366 days') * 1000))`,
-      [staleId],
+    const staleAt = Date.now() - 366 * 86_400_000;
+    db.run(
+      "INSERT INTO chat_sessions (id, channel, locale, created_at, last_message_at, shared_location) VALUES (?, 'web', 'fr', ?, ?, ?)",
+      staleId, staleAt, staleAt, JSON.stringify({ timestamp: staleAt }),
     );
-    await pool.query(
-      "INSERT INTO chat_messages (session_id, role, content, created_at) VALUES ($1, 'user', 'Old message', now() - interval '366 days')",
-      [staleId],
-    );
+    db.run("INSERT INTO chat_messages (session_id, role, content, created_at) VALUES (?, 'user', 'Old message', ?)", staleId, staleAt);
     await purgeChat();
     assert.equal(await getSession(staleId), undefined);
     assert.deepEqual(await listMessages(staleId), []);
@@ -438,8 +408,5 @@ test("chat core runs standalone against core.sql with a minimal plugin, in-memor
   } finally {
     await stopPresence();
     t.mock.timers.reset();
-    await pool.end();
-    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});
-    await admin.end().catch(() => {});
   }
 });

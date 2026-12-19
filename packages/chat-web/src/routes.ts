@@ -249,8 +249,7 @@ export function createWebRoutes(chat: Chat, ctx: ChatContext, presence: WebPrese
       };
       const sendMode = (mode: "ai" | "human") => { write(`event: mode\ndata: ${JSON.stringify({ mode })}\n\n`); };
       // Live events run one after another in arrival order. A "message" event is only a hint: the stream reads the
-      // delivered staff messages after lastSeen from the database, so a message delivered by another process whose
-      // NOTIFY arrives late is still shown before newer ones.
+      // delivered staff messages after lastSeen from the database, so messages are always shown in id order.
       const inFlight = new Set<number>();
       const tasks: (() => Promise<void>)[] = [];
       let lastTaskIsRead = false;
@@ -335,7 +334,7 @@ export function createWebRoutes(chat: Chat, ctx: ChatContext, presence: WebPrese
       openEventStream(reply);
       streamsBySession.set(id, count + 1);
       streamOpened(session.id);
-      // the heartbeat also reads again, for notifications lost while a process was disconnected
+      // the heartbeat also reads again, so a delivered message is shown even without its live event
       const heartbeat = setInterval(() => {
         if (!streamClosedFlag && !reply.raw.destroyed && !reply.raw.writableEnded) {
           if (!draining) write(": ping\n\n");
