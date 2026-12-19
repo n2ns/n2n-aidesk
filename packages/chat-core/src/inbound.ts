@@ -1,7 +1,7 @@
 import { extractCustomerContact } from "./contact.js";
 import { capabilitiesOf, presenceOf, type ChatContext } from "./context.js";
 import { isNotDelivered } from "./handoff.js";
-import { SessionLockTimeout } from "./locks.js";
+import { TimeLimitExceeded } from "./time-limit.js";
 import { isPendingHandoffActive, type Mode, type Place, type Session } from "./store.js";
 import type { ChatLogger, ChatMessage, LimitNotice, RateLimitRejection } from "./types.js";
 
@@ -82,12 +82,12 @@ export type Inbound = ReturnType<typeof createInbound>;
 // The calls channels make into a Chat when a customer or staff member acts. Each runs serialized per session.
 export function createInbound(ctx: ChatContext) {
   const store = ctx.store;
-  // serialized per session; work that held the session lock too long answers 502 instead of throwing
+  // serialized per session; work that ran past its time limit answers 502 instead of throwing
   const runSerially = async <T>(sessionId: string, fn: (signal?: AbortSignal) => Promise<T>, busy: T): Promise<T> => {
     try {
       return await ctx.queue.runSerially(sessionId, fn);
     } catch (err) {
-      if (!(err instanceof SessionLockTimeout)) throw err;
+      if (!(err instanceof TimeLimitExceeded)) throw err;
       ctx.logger.error(err);
       return busy;
     }
@@ -103,7 +103,7 @@ export function createInbound(ctx: ChatContext) {
   ) {
     const settings = await ctx.turn.settings();
     const rejection = await ctx.rateLimit.admit(
-      { ip: input.rateKey, session: input.sessionId, action, countDaily }, settings, ctx.turn.rateLimit, (m) => log.warn(m),
+      { ip: input.rateKey, session: input.sessionId, action, countDaily }, settings, ctx.turn.rateLimit,
     );
     if (!rejection) return { settings };
     ctx.emit({ type: "rate_limited", sessionId: input.sessionId, channel: input.channel, window: rejection.window });

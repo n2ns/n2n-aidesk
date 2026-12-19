@@ -15,5 +15,5 @@ export function chatContext(chat: object): ChatContext {
 
 export type { ChatContext };
 export { agentOf, capabilitiesOf, customerOf, presenceOf } from "./context.js";
-export { JobLockTimeout, outsideSessionLock, SessionLockTimeout, withJobLock, withSessionLock } from "./locks.js";
+export { JOB_TIMEOUT_MS, TimeLimitExceeded, withTimeLimit } from "./time-limit.js";
 export { sessionFromRow, type SessionRow } from "./store.js";

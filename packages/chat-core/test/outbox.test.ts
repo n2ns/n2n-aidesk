@@ -10,7 +10,7 @@ import { chatContext } from "../dist/internal.js";
 import { createOutbox } from "../dist/outbox.js";
 import type { CustomerChannel, LlmClient, TurnPlugin } from "../dist/types.js";
 
-test("a delivery running past the deliver timeout is aborted and backed off well inside the lease", { timeout: 5_000 }, async () => {
+test("a delivery running past the deliver timeout is aborted and backed off", { timeout: 5_000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "n2n-chat-test-"));
   let signal: AbortSignal | undefined;
   const app: CustomerChannel = {
@@ -49,7 +49,7 @@ test("a delivery running past the deliver timeout is aborted and backed off well
     assert.equal(row.status, "pending", "not marked sent");
     assert.match(String(row.last_error), /did not finish within 100 ms/);
     const wait = row.next_attempt_at - Date.now();
-    assert.ok(wait > 0 && wait < 60_000, `the row is backed off, well inside the 5-minute lease: ${wait} ms`);
+    assert.ok(wait > 0 && wait < 60_000, `the row is backed off by its first retry delay: ${wait} ms`);
     assert.ok(signal?.aborted, "the channel's signal is aborted");
   } finally {
     await chat.stop();

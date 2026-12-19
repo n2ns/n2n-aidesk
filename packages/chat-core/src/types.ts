@@ -4,7 +4,7 @@ import type { ChatStore } from "./store.js";
 
 export type { ChatDatabase, ChatStore };
 
-// Subset of the node-redis client used by core/rate-limit.ts.
+// Subset of the node-redis client (used by createCooldownAlert of the helpers).
 export type ChatRedis = {
   readonly isReady: boolean;
   withCommandOptions(options: { timeout?: number; rejectInFlight?: boolean }): {

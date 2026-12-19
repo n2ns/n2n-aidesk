@@ -1,7 +1,8 @@
 import type { ChatContext } from "./context.js";
 import { CORE_MIGRATIONS, openDatabase, type ChatDatabase } from "./db.js";
 import { createLiveEvents } from "./events.js";
-import { outsideSessionLock, withJobLock, withSessionLock } from "./locks.js";
+import { limitModelRequests } from "./model-limit.js";
+import { withTimeLimit } from "./time-limit.js";
 import { createOutbox } from "./outbox.js";
 import { createHandoffs } from "./handoff.js";
 import { registerContext } from "./internal.js";
@@ -14,7 +15,7 @@ import { createRateLimiter } from "./rate-limit.js";
 import { createStore, type ChatStore } from "./store.js";
 import { createTurns } from "./turn.js";
 import type {
-  AgentChannel, ChatEvent, ChatEventSink, ChatLogger, ChatRedis, ChatRoutes, CustomerChannel, HandoffPlugin, LlmClient, TurnPlugin,
+  AgentChannel, ChatEvent, ChatEventSink, ChatLogger, ChatRoutes, CustomerChannel, HandoffPlugin, LlmClient, TurnPlugin,
 } from "./types.js";
 
 const DAY_MS = 86_400_000;
@@ -28,8 +29,6 @@ export type ChatOptions = {
   // the SQL migration directories of channel packages (such as TELEGRAM_MIGRATIONS from @n2ns/chat-telegram/migrations),
   // numbered after the core's; give every directory the program can use, whether or not its channel is configured
   migrations?: readonly URL[];
-  // optional: without it, rate limits count per process
-  redis?: ChatRedis;
   llm: LlmClient;
   turn: TurnPlugin;
   // required when agent is set
@@ -40,6 +39,9 @@ export type ChatOptions = {
   customers?: ((chat: Chat) => CustomerChannel)[];
   // purge horizon for conversations and channel records (default 365)
   retentionDays?: number;
+  // the most model requests (streams and JSON requests, plugins' included) running at once; more wait their turn,
+  // first come first served (default 4)
+  maxConcurrentModelRequests?: number;
   // longest time one session's serialized work (one AI turn with its checks) may take; past it the next work of the
   // session may start and the request answers 502 (default 120000)
   sessionLockTimeoutMs?: number;
@@ -64,8 +66,7 @@ export interface Chat {
   closeHuman(thread: string): Promise<CloseHumanResult>;
   // starts the idle handback sweep, the channels and the daily purge
   start(): Promise<void>;
-  // ends open SSE streams, waits for in-flight background work, stops timers and closes the database; does not close
-  // Redis
+  // ends open SSE streams, waits for in-flight background work, stops timers and closes the database
   stop(): Promise<void>;
 }
 
@@ -73,21 +74,23 @@ export function createChat(options: ChatOptions): Chat {
   if (options.agent && !options.handoff) throw new Error("createChat: handoff is required when agent is set");
   const retentionDays = options.retentionDays ?? 365;
   if (!Number.isInteger(retentionDays) || retentionDays < 1) throw new Error("createChat: retentionDays must be a positive integer");
+  const maxModelRequests = options.maxConcurrentModelRequests ?? 4;
+  if (!Number.isInteger(maxModelRequests) || maxModelRequests < 1) {
+    throw new Error("createChat: maxConcurrentModelRequests must be a positive integer");
+  }
   const logger = options.logger ?? console;
   const onEvent = options.onEvent;
   const emit: ChatEventSink = (event) => {
     if (!onEvent) return;
-    outsideSessionLock(() => {
-      void Promise.resolve()
-        .then(() => onEvent(event))
-        .catch((err) => {
-          try {
-            logger.error(err);
-          } catch {
-            // a throwing logger must not reach the conversation either
-          }
-        });
-    });
+    void Promise.resolve()
+      .then(() => onEvent(event))
+      .catch((err) => {
+        try {
+          logger.error(err);
+        } catch {
+          // a throwing logger must not reach the conversation either
+        }
+      });
   };
   const lockTimeout = options.sessionLockTimeoutMs ?? 120_000;
   const db = openDatabase(options.databasePath);
@@ -97,11 +100,10 @@ export function createChat(options: ChatOptions): Chat {
     db.close();
     throw err;
   }
-  const queue = createSessionQueue((sessionId, fn) => withSessionLock(sessionId, lockTimeout, logger, fn));
+  const queue = createSessionQueue((sessionId, fn) => withTimeLimit(`The work on session ${sessionId}`, lockTimeout, fn));
   const ctx = {
     db: db as ChatDatabase,
-    redis: options.redis,
-    llm: options.llm,
+    llm: limitModelRequests(options.llm, maxModelRequests),
     turn: options.turn,
     handoff: options.handoff as HandoffPlugin,
     logger,
@@ -110,7 +112,7 @@ export function createChat(options: ChatOptions): Chat {
     queue,
     live: createLiveEvents(logger),
     store: createStore(db, { bumpSessionEpoch: queue.bumpSessionEpoch, emit }),
-    rateLimit: createRateLimiter(options.redis),
+    rateLimit: createRateLimiter(),
     customers: new Map(),
   } as ChatContext;
   ctx.idle = createIdleHandback(ctx);
@@ -127,7 +129,7 @@ export function createChat(options: ChatOptions): Chat {
     if (purging) return purging;
     const channelPurges = [ctx.agent, ...ctx.customers.values()]
       .flatMap((channel) => (channel?.purge ? [channel.purge.bind(channel)] : []));
-    purging = withJobLock(ctx, "purge", logger, () => ctx.store.purge(retentionDays, channelPurges), PURGE_TIMEOUT_MS)
+    purging = withTimeLimit("The job purge", PURGE_TIMEOUT_MS, () => ctx.store.purge(retentionDays, channelPurges))
       .then(() => {}, (err) => logger.error(err))
       .finally(() => { purging = undefined; });
     return purging;

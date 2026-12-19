@@ -629,16 +629,12 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
   try {
     resetDatabase();
 
+    // counts the chat's rate-limit checks; rateLimited makes them refuse
+    t.mock.method(ctx.rateLimit, "admit", async () => {
+      rateLimitChecks++;
+      return rateLimited ? { window: "minute" as const, retryAfter: 60 } : null;
+    });
     useChatRuntime({
-      redis: {
-        isReady: true,
-        withCommandOptions: () => ({
-          eval: async () => {
-            rateLimitChecks++;
-            return rateLimited ? [1, 60_000] : [0, 0];
-          },
-        }),
-      },
       llm: fakeLlm,
       turn: minimalTurn,
       handoff: minimalHandoff,
@@ -1095,7 +1091,6 @@ test("multi-part long replies and forwards persist sent_parts so retries deliver
     };
 
     useChatRuntime({
-      redis: { isReady: true, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
       llm: fakeLlm,
       turn: turnPlugin,
       handoff: handoffPlugin,
@@ -1352,7 +1347,6 @@ test("defects 1, 2, and 5: atomic user message binding, /human handoff stage rec
     };
 
     useChatRuntime({
-      redis: { isReady: true, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
       llm: {
         model: "fake-llm",
         async stream() {
@@ -1550,7 +1544,7 @@ test("defects 1, 2, and 5: atomic user message binding, /human handoff stage rec
 
 test("re-review defects 1-4: handoff completion, lost note delivery, web recovery mode, and non-2xx staff retry", async (t) => {
   let failNextReplySave = false;
-  let failNextAgentComplete = false;
+  let failNextInboundFinish = false;
   let failChatTextRemaining = 0;
   let failChatTextTarget: string | null = null;
   let nextTopicId = 850;
@@ -1580,9 +1574,10 @@ test("re-review defects 1-4: handoff completion, lost note delivery, web recover
       failNextReplySave = false;
       throw new Error("Simulated saveCustomerTelegramReply failure");
     }
-    if (failNextAgentComplete && query.includes("UPDATE chat_telegram_agent_updates") && query.includes("delivery_status = 'sent'")) {
-      failNextAgentComplete = false;
-      throw new Error("Simulated completeAgentTelegramUpdate failure");
+    // the last step of handling an update, after the staff reply is stored: the update stays pending, so a redelivery handles it again
+    if (failNextInboundFinish && query.includes("UPDATE chat_telegram_inbound SET status = 'done'")) {
+      failNextInboundFinish = false;
+      throw new Error("Simulated finishInbound failure");
     }
   });
 
@@ -1634,7 +1629,6 @@ test("re-review defects 1-4: handoff completion, lost note delivery, web recover
     };
 
     useChatRuntime({
-      redis: { isReady: true, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
       llm: {
         model: "fake-llm",
         async stream() {
@@ -1781,7 +1775,7 @@ test("re-review defects 1-4: handoff completion, lost note delivery, web recover
       assert.equal(sentToChat.length, 1);
     });
 
-    // Re-review defect 3: web session in AI mode, staff sends message, SSE published, completeAgentTelegramUpdate fails,
+    // Re-review defect 3: web session in AI mode, staff sends message, SSE published, finishInbound fails,
     // then /close; redelivery of the old staff reply must NOT replay stale mode=human event.
     await t.test("re-review defect 3: web staff reply recovery after /close never replays stale mode=human event", async () => {
       const webSessionId = "33333333-3333-4333-8333-333333333333";
@@ -1793,7 +1787,7 @@ test("re-review defects 1-4: handoff completion, lost note delivery, web recover
       const events: ChatEvent[] = [];
       const unsub = subscribe(webSessionId, (e) => events.push(e));
       try {
-        failNextAgentComplete = true;
+        failNextInboundFinish = true;
         const first = await post({
           update_id: 8201,
           message: {
@@ -1804,6 +1798,7 @@ test("re-review defects 1-4: handoff completion, lost note delivery, web recover
           },
         });
         assert.equal(first.statusCode, 200);
+        assert.equal(sql.get("SELECT status FROM chat_telegram_inbound WHERE telegram_update_id = 8201")!.status, "pending");
 
         const closeRes = await post({
           update_id: 8202,
@@ -1895,7 +1890,7 @@ test("re-review round 2 defects 1-3: permanent vs transient errors, handoff dedu
   let nextChatError: { status: number; error_code: number; description: string; parameters?: { retry_after?: number } } | null = null;
   let failNextTopicNotice = false;
   let failNextHandoffDone = false;
-  let failNextAgentComplete = false;
+  let failNextInboundFinish = false;
   // runs once when the webhook next reads the rate-limit settings (after it read the session, before it stores anything)
   let onReadLimits: (() => Promise<void>) | null = null;
   // holds the next "not there" notice post in Telegram, so the session's later presence notices queue behind it
@@ -1943,9 +1938,10 @@ test("re-review round 2 defects 1-3: permanent vs transient errors, handoff dedu
       failNextHandoffDone = false;
       throw new Error("Simulated markCustomerTelegramHandoffDone failure");
     }
-    if (failNextAgentComplete && query.includes("UPDATE chat_telegram_agent_updates") && query.includes("delivery_status = 'sent'")) {
-      failNextAgentComplete = false;
-      throw new Error("Simulated completeAgentTelegramUpdate failure");
+    // the last step of handling an update, after the staff reply is stored: the update stays pending, so a redelivery handles it again
+    if (failNextInboundFinish && query.includes("UPDATE chat_telegram_inbound SET status = 'done'")) {
+      failNextInboundFinish = false;
+      throw new Error("Simulated finishInbound failure");
     }
   });
 
@@ -2004,7 +2000,6 @@ test("re-review round 2 defects 1-3: permanent vs transient errors, handoff dedu
     };
 
     useChatRuntime({
-      redis: { isReady: true, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
       llm: {
         model: "fake-llm",
         async stream() {
@@ -2210,8 +2205,8 @@ test("re-review round 2 defects 1-3: permanent vs transient errors, handoff dedu
         assert.equal(closeRetry.statusCode, 200);
         assert.equal(sessionEpoch(webId), epochAfterClose, "no-op closeFromTelegram must not bump sessionEpoch");
 
-        // Staff reply reopens session (with completeAgentTelegramUpdate failing once so update stays pending) -> must bump once.
-        failNextAgentComplete = true;
+        // Staff reply reopens session (with finishInbound failing once so update stays pending) -> must bump once.
+        failNextInboundFinish = true;
         const reopenFirst = await post({
           update_id: 9402,
           message: {
@@ -2222,6 +2217,7 @@ test("re-review round 2 defects 1-3: permanent vs transient errors, handoff dedu
           },
         });
         assert.equal(reopenFirst.statusCode, 200);
+        assert.equal(sql.get("SELECT status FROM chat_telegram_inbound WHERE telegram_update_id = 9402")!.status, "pending");
         const epochAfterReopen = sessionEpoch(webId);
         assert.ok(epochAfterReopen > epochAfterClose, "addAgentMessage must bump sessionEpoch when reopening");
 
@@ -2335,7 +2331,6 @@ test("re-review round 3 defects 1-2: 401/404 retryability and concurrent failure
     };
 
     useChatRuntime({
-      redis: { isReady: true, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
       llm: {
         model: "fake-llm",
         async stream() {

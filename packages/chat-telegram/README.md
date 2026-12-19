@@ -14,17 +14,17 @@ The package ships compiled ESM (`.js` and `.d.ts` in `dist/`) and its SQL migrat
 
 ## Database Migrations
 
-The SQLite files of this package continue the numbering of `@n2ns/chat-core` (`0001` to `0004`). Pass `TELEGRAM_MIGRATIONS` from `@n2ns/chat-telegram/migrations` as `createChat({ migrations: [TELEGRAM_MIGRATIONS] })`, whether or not a Telegram role is configured; `createChat` applies the files it has not applied yet:
+The SQLite files of this package continue the numbering of `@n2ns/chat-core` (`0001` to `0003`). Pass `TELEGRAM_MIGRATIONS` from `@n2ns/chat-telegram/migrations` as `createChat({ migrations: [TELEGRAM_MIGRATIONS] })`, whether or not a Telegram role is configured; `createChat` applies the files it has not applied yet:
 
-- [`migrations/0005_telegram.sql`](./migrations/0005_telegram.sql): `chat_telegram_customers`, `chat_telegram_agent_updates` (which update became which staff reply), `chat_telegram_closes`, `chat_telegram_rejections` and `chat_telegram_customer_updates` (`status`, `kind`, `reply`, `sent_parts`, `user_message_id`).
-- [`migrations/0006_telegram_inbound.sql`](./migrations/0006_telegram_inbound.sql): `chat_telegram_inbound` (every webhook update, stored before it is handled).
+- [`migrations/0004_telegram.sql`](./migrations/0004_telegram.sql): `chat_telegram_customers`, `chat_telegram_agent_updates` (which update became which staff reply), `chat_telegram_closes`, `chat_telegram_rejections` and `chat_telegram_customer_updates` (`status`, `kind`, `reply`, `sent_parts`, `user_message_id`).
+- [`migrations/0005_telegram_inbound.sql`](./migrations/0005_telegram_inbound.sql): `chat_telegram_inbound` (every webhook update, stored before it is handled).
 
 ## Deployment Requirements
 
 - **Bot and secret**: `createTelegramBot({ token, chatId, timeoutMs })` from `@n2ns/chat-telegram/bot` (`chatId` is the support group, needed for forum topics only); every Bot API call has a per-request timeout (default `DEFAULT_TELEGRAM_TIMEOUT_MS`, 10,000 ms; a positive integer up to `2147483647`). Configure Telegram's `setWebhook` with the same `secret_token` as the webhook's `secret`.
 - **Support group**: a supergroup with Forum Topics enabled, where the bot may create and edit topics.
 - **Bot texts for every site locale**: the customer role has built-in `en` and `zh` texts (`welcome`, `unsupported`, `unavailable`, `humanActive`, `myLocation`, `noHuman`), also used for region locales such as `en-US` or `zh-CN`; every other locale of `turn.locales` needs the site's own texts, or creating the chat throws. `noHuman` (the answer to `/human` when the chat has no `agent`) is optional: a locale without it uses the first locale's. A customer's Telegram `language_code` picks the site locale with the same tag, one the code starts with, or the same language (`zh-hans` picks `zh-CN`), otherwise the first locale; so does a session whose stored locale the site no longer has.
-- **One process**: every update is stored and handled once (the stored update is leased while it is handled). The updates of one private chat run one at a time (its first message, which creates the session, included), and a known customer's updates, staff replies and `/close` of the same session run in the session's serialized work of the core. Reminder cooldowns are kept in memory.
+- **One process**: every update is stored and handled once (the updates being handled are kept in memory). The updates of one private chat run one at a time (its first message, which creates the session, included), and a known customer's updates, staff replies and `/close` of the same session run in the session's serialized work of the core. Reminder cooldowns are kept in memory.
 
 ## Integration
 
@@ -62,7 +62,7 @@ Every webhook update is stored in `chat_telegram_inbound` (by `update_id`) befor
 
 - Only a failed store answers HTTP 500 (then nothing was stored, and Telegram's redelivery is wanted). Once stored, the webhook handles the update in the same request and answers 200, also when the handling fails: one failing update never holds up the bot's queue.
 - A failed handling is retried from the stored copy with backoff (2 s doubling to 5 min, or the `retry_after` of a Telegram 429) by a sweep that runs every 5 seconds while the Fastify app is up; an update still failing after 24 hours is given up (`status = 'failed'`) and reported as an `inbound_failed` event.
-- The same `update_id` (a Telegram redelivery or a retry) is handled once: an update being handled is left alone for up to 5 minutes, and a finished one is not handled again.
+- The same `update_id` (a Telegram redelivery or a retry) is handled once: a delivery of an update being handled is skipped, and a finished one is not handled again.
 - Malformed webhook update bodies (missing or non-integer `update_id`, invalid `message` or `message.chat.id`, invalid field types, out-of-range coordinates outside lat `-90..90` / lon `-180..180`, negative or non-finite accuracy, or NUL `U+0000` characters in `message.text`) are logged as warnings and acknowledged with HTTP 200 without being stored. A NUL in any other string of the update (a name, a caption) is stored as `U+FFFD`; the request that received the update handles it as received.
 
 ### Private Customer Updates
@@ -102,7 +102,7 @@ A staff text in a support forum topic is stored with `chat.agentReply(thread, te
 - `@n2ns/chat-telegram/webhook`: `telegramWebhook`; types `TelegramWebhook`, `TelegramWebhookOptions`
 - `@n2ns/chat-telegram/alert`: `telegramAlert`
 - `@n2ns/chat-telegram/migrations`: `TELEGRAM_MIGRATIONS` (the URL of the package's `migrations/` directory)
-- `@n2ns/chat-telegram/migrations/0005_telegram.sql`, `@n2ns/chat-telegram/migrations/0006_telegram_inbound.sql`
+- `@n2ns/chat-telegram/migrations/0004_telegram.sql`, `@n2ns/chat-telegram/migrations/0005_telegram_inbound.sql`
 
 ## Testing
 
@@ -113,7 +113,7 @@ npm run typecheck -w packages/chat-telegram   # src and test
 npm test -w packages/chat-telegram
 ```
 
-Tests cover Bot API splitting, multi-part progress resumption, location accuracy filtering, and call timeouts; startup configuration, duplicate-registration rejection, and locale-coverage validation; malformed webhook payload handling; store-before-forward human-mode retries; bigint agent message IDs; private-chat delivery retries, concurrent duplicates, `/close` against the current handoff, the webhook secret, anonymous admins, service messages, the retry sweep and inbound leases, and support-group agent update idempotency against a temporary SQLite database with the `@n2ns/chat-core` and `@n2ns/chat-telegram` migrations.
+Tests cover Bot API splitting, multi-part progress resumption, location accuracy filtering, and call timeouts; startup configuration, duplicate-registration rejection, and locale-coverage validation; malformed webhook payload handling; store-before-forward human-mode retries; bigint agent message IDs; private-chat delivery retries, concurrent duplicates, `/close` against the current handoff, the webhook secret, anonymous admins, service messages, the retry sweep and updates being handled, and support-group agent update idempotency against a temporary SQLite database with the `@n2ns/chat-core` and `@n2ns/chat-telegram` migrations.
 
 ## License
 

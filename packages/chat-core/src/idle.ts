@@ -1,5 +1,5 @@
 import { agentOf, presenceOf, type ChatContext } from "./context.js";
-import { withJobLock } from "./locks.js";
+import { JOB_TIMEOUT_MS, withTimeLimit } from "./time-limit.js";
 
 const SWEEP_MS = 60_000;
 
@@ -24,7 +24,7 @@ export function createIdleHandback(ctx: ChatContext) {
     const run = (async () => {
       try {
         // a sweep stuck past the job timeout is given up (stop() then never waits longer than that)
-        await withJobLock(ctx, "idle-handback", ctx.logger, sweepOnce);
+        await withTimeLimit("The job idle-handback", JOB_TIMEOUT_MS, sweepOnce);
       } catch (err) {
         logError(err);
       }

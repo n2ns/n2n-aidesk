@@ -1,10 +1,8 @@
-import { randomUUID } from "node:crypto";
-import { agentOf, outsideSessionLock, SessionLockTimeout, withJobLock, withSessionLock, type ChatContext } from "@n2ns/chat-core/internal";
+import { agentOf, TimeLimitExceeded, withTimeLimit, type ChatContext } from "@n2ns/chat-core/internal";
 
 const AWAY_AFTER_MS = 60_000; // loading another page or a short network drop is not leaving
 const SWEEP_MS = 60_000;
-const HEARTBEAT_MS = 15_000; // each process refreshes its chat_web_streams rows this often
-const PRESENCE_LOCK_MS = 30_000;
+const NOTICE_TIMEOUT_MS = 30_000;
 
 type NoticeKind = "left" | "back" | "hinted";
 type PendingPost = { kind: "left" | "back"; humanSince: number | null | undefined; epoch: number; release: () => void };
@@ -21,12 +19,9 @@ export type WebPresence = ReturnType<typeof createWebPresence>;
 // Tells a handed-over conversation's thread whether the customer still has the website open: "left" a minute after
 // the last chat window (SSE stream) closed, "back" when one opens again, "not there" when staff reply to an absent
 // customer. What the thread was last told is in chat_sessions.away_notice, so a restart neither repeats a notice nor
-// forgets to say that the customer is back. Streams and timers are kept in this process.
+// forgets to say that the customer is back. Open streams and timers are kept in memory.
 export function createWebPresence(ctx: ChatContext, channelId: string) {
   const { pinSessionEpoch, sessionEpoch } = ctx.queue;
-  // this process in chat_web_streams
-  const processId = randomUUID();
-  let heartbeat: NodeJS.Timeout | undefined;
 
   const streams = new Map<string, number>(); // open event streams per session
   const leaving = new Map<string, NodeJS.Timeout>(); // sessions whose last stream closed less than a minute ago
@@ -44,41 +39,6 @@ export function createWebPresence(ctx: ChatContext, channelId: string) {
     } catch {
       // Never allow a throwing logger to drop retry bookkeeping or reject a presence queue promise.
     }
-  }
-
-  // Writes the number of open streams of a session to chat_web_streams (one synchronous statement, so the writes of
-  // one session can never overtake each other).
-  function syncStreams(sessionId: string): Promise<void> {
-    const count = streams.get(sessionId) ?? 0;
-    try {
-      if (count > 0) {
-        ctx.db.run(
-          `INSERT INTO chat_web_streams (session_id, process_id, streams, seen_at) VALUES (?, ?, ?, ?)
-           ON CONFLICT (session_id, process_id) DO UPDATE SET streams = excluded.streams, seen_at = excluded.seen_at`,
-          sessionId, processId, count, Date.now(),
-        );
-      } else {
-        ctx.db.run("DELETE FROM chat_web_streams WHERE session_id = ? AND process_id = ?", sessionId, processId);
-      }
-    } catch (err) {
-      logError(err);
-    }
-    return Promise.resolve();
-  }
-
-  // Upserts every currently open stream row of this process through the per-session sync queue, so heartbeat refreshes
-  // recover failed initial INSERTs without ever resurrecting a session closed concurrently or racing with stop().
-  async function refreshStreams() {
-    if (streams.size === 0) return;
-    await Promise.all([...streams.keys()].map((id) => syncStreams(id)));
-  }
-
-  // True when another process has a window of the session open (refreshed within 45 seconds).
-  async function othersWatching(sessionId: string) {
-    return ctx.db.get(
-      "SELECT 1 FROM chat_web_streams WHERE session_id = ? AND process_id <> ? AND seen_at > ? LIMIT 1",
-      sessionId, processId, Date.now() - 45_000,
-    ) !== undefined;
   }
 
   function humanSinceClause(humanSince: number | null | undefined): { sql: string; params: number[] } {
@@ -124,12 +84,12 @@ export function createWebPresence(ctx: ChatContext, channelId: string) {
   }
 
   function enqueue(sessionId: string, work: () => Promise<void>): Promise<void> {
-    const job = outsideSessionLock(() => (last.get(sessionId) ?? Promise.resolve())
+    const job: Promise<void> = (last.get(sessionId) ?? Promise.resolve())
       .then(work, work)
       .catch(() => {})
       .finally(() => {
         if (last.get(sessionId) === job) last.delete(sessionId);
-      }));
+      });
     last.set(sessionId, job);
     return job;
   }
@@ -193,14 +153,9 @@ export function createWebPresence(ctx: ChatContext, channelId: string) {
           return;
         }
         // the notices of a session are queued, so none is posted twice; a post that hangs is given up after 30 seconds
-        await withSessionLock(`presence:${sessionId}`, PRESENCE_LOCK_MS, ctx.logger, async () => {
+        await withTimeLimit(`The notice of session ${sessionId}`, NOTICE_TIMEOUT_MS, async () => {
           const { db } = ctx;
           const channel = agentOf(ctx);
-          // a window open in another process means the customer is there (checked inside the presence lock)
-          if ((kind === "left" || kind === "hinted") && await othersWatching(sessionId)) {
-            clearPendingPost(sessionId, kind, triggerEpoch);
-            return;
-          }
           const selectGuard = humanSinceClause(expectedHumanSince);
           const row = db.get<{ thread: string | null; human_since: number | null }>(
             `SELECT handoff_thread AS thread, human_since FROM chat_sessions WHERE id = ? AND mode = 'human' AND away_notice ${when}${selectGuard.sql}`,
@@ -240,9 +195,9 @@ export function createWebPresence(ctx: ChatContext, channelId: string) {
         if (sessionEpoch(sessionId) !== triggerEpoch) {
           clearPendingPost(sessionId, kind, triggerEpoch);
         } else if (runGen === generation) {
-          // a post still in flight when the presence lock timed out may yet arrive: it counts as posted, so the
-          // notice is only recorded and never posted again (missing one notice is better than a duplicate)
-          if (posted || (postStarted && err instanceof SessionLockTimeout)) {
+          // a post still in flight when the notice timed out may yet arrive: it counts as posted, so the notice is
+          // only recorded and never posted again (missing one notice is better than a duplicate)
+          if (posted || (postStarted && err instanceof TimeLimitExceeded)) {
             setPendingWrite(sessionId, kind, rowHumanSince ?? null, triggerEpoch);
           } else if (kind === "left" && !streams.has(sessionId)) {
             setPendingPost(sessionId, "left", rowHumanSince, triggerEpoch);
@@ -260,7 +215,6 @@ export function createWebPresence(ctx: ChatContext, channelId: string) {
     if (!ctx.agent) return;
     const open = (streams.get(sessionId) ?? 0) + 1;
     streams.set(sessionId, open);
-    syncStreams(sessionId);
     clearTimeout(leaving.get(sessionId));
     leaving.delete(sessionId);
     if (pendingPost.get(sessionId)?.kind === "left") deletePendingPost(sessionId);
@@ -273,7 +227,6 @@ export function createWebPresence(ctx: ChatContext, channelId: string) {
     const open = (streams.get(sessionId) ?? 1) - 1;
     if (open > 0) streams.set(sessionId, open);
     else streams.delete(sessionId);
-    syncStreams(sessionId);
     if (open <= 0) {
       if (pendingPost.get(sessionId)?.kind === "back") deletePendingPost(sessionId);
       watch(sessionId);
@@ -285,10 +238,10 @@ export function createWebPresence(ctx: ChatContext, channelId: string) {
   function watch(sessionId: string) {
     if (!ctx.agent) return;
     if (streams.has(sessionId) || leaving.has(sessionId)) return;
-    leaving.set(sessionId, outsideSessionLock(() => setTimeout(() => {
+    leaving.set(sessionId, setTimeout(() => {
       leaving.delete(sessionId);
       void notice(sessionId, "left", ctx.handoff.staff.presence.left);
-    }, AWAY_AFTER_MS)));
+    }, AWAY_AFTER_MS));
   }
 
   // An agent wrote a reply: says once per absence that the customer is not there to read it.
@@ -328,7 +281,7 @@ export function createWebPresence(ctx: ChatContext, channelId: string) {
   function retryPending(): Promise<void> {
     if (activeSweep) return activeSweep;
     const runGen = generation;
-    const run = outsideSessionLock(() => retryPendingOnce(runGen).catch(logError));
+    const run = retryPendingOnce(runGen).catch(logError);
     activeSweep = run;
     void run.finally(() => {
       if (activeSweep === run) activeSweep = undefined;
@@ -336,24 +289,16 @@ export function createWebPresence(ctx: ChatContext, channelId: string) {
     return run;
   }
 
-  // Cleans up expired rows from dead processes and posts "left" for handed-over sessions of this channel without an
-  // open window in any process; one process at a time runs the scan under the job lock.
+  // Posts "left" for handed-over sessions of this channel with no open window (for example after a restart, when the
+  // windows that are still there have not reconnected within a minute).
   async function sweepAbsentOnce() {
     if (!ctx.agent) return;
-    let absentIds: string[] = [];
-    await withJobLock(ctx, `web-presence:${channelId}`, ctx.logger, async () => {
-      const now = Date.now();
-      ctx.db.run("DELETE FROM chat_web_streams WHERE seen_at <= ?", now - 45_000);
-      const rows = ctx.db.all<{ id: string }>(
-        `SELECT s.id FROM chat_sessions s
-         WHERE s.mode = 'human' AND s.channel = ? AND s.away_notice IS NULL
-           AND s.human_since <= ?
-           AND NOT EXISTS (SELECT 1 FROM chat_web_streams w WHERE w.session_id = s.id AND w.seen_at > ?)`,
-        channelId, now - AWAY_AFTER_MS, now - 45_000,
-      );
-      absentIds = rows.map((r) => r.id);
-    });
-    for (const id of absentIds) {
+    const rows = ctx.db.all<{ id: string }>(
+      `SELECT id FROM chat_sessions
+       WHERE mode = 'human' AND channel = ? AND away_notice IS NULL AND human_since <= ?`,
+      channelId, Date.now() - AWAY_AFTER_MS,
+    );
+    for (const { id } of rows) {
       if (streams.has(id) || leaving.has(id)) continue;
       await notice(id, "left", ctx.handoff.staff.presence.left);
     }
@@ -361,7 +306,7 @@ export function createWebPresence(ctx: ChatContext, channelId: string) {
 
   function sweepAbsent(): Promise<void> {
     if (activeSweep) return activeSweep;
-    const run = outsideSessionLock(() => sweepAbsentOnce().catch(logError));
+    const run = sweepAbsentOnce().catch(logError);
     activeSweep = run;
     void run.finally(() => {
       if (activeSweep === run) activeSweep = undefined;
@@ -372,14 +317,14 @@ export function createWebPresence(ctx: ChatContext, channelId: string) {
   function runSweepCycle(): Promise<void> {
     if (activeSweep) return activeSweep;
     const runGen = generation;
-    const run = outsideSessionLock(() => (async () => {
+    const run = (async () => {
       try {
         await retryPendingOnce(runGen);
         if (runGen === generation) await sweepAbsentOnce();
       } catch (err) {
         logError(err);
       }
-    })());
+    })();
     activeSweep = run;
     void run.finally(() => {
       if (activeSweep === run) activeSweep = undefined;
@@ -410,37 +355,24 @@ export function createWebPresence(ctx: ChatContext, channelId: string) {
     if (runId !== generation) return;
     for (const s of rows) watch(s.id);
     if (sweep) clearInterval(sweep);
-    sweep = outsideSessionLock(() => setInterval(() => {
+    sweep = setInterval(() => {
       if (!activeSweep) void runSweepCycle();
-    }, SWEEP_MS));
-    if (heartbeat) clearInterval(heartbeat);
-    heartbeat = outsideSessionLock(() => setInterval(() => {
-      void refreshStreams().catch(logError);
-    }, HEARTBEAT_MS));
-    heartbeat.unref?.();
+    }, SWEEP_MS);
   }
 
-  // Stops the retry sweep, clears all pending away-notice timers, deletes this process's stream rows, and waits for
-  // in-flight sends and sweeps to finish.
+  // Stops the retry sweep, clears all pending away-notice timers, and waits for in-flight sends and sweeps to finish.
   async function stop(): Promise<void> {
     const stoppedGeneration = ++generation;
     if (sweep) {
       clearInterval(sweep);
       sweep = undefined;
     }
-    if (heartbeat) clearInterval(heartbeat);
-    heartbeat = undefined;
     for (const timer of leaving.values()) clearTimeout(timer);
     leaving.clear();
     for (const pending of pendingPost.values()) pending.release();
     pendingPost.clear();
     for (const pending of pendingWrite.values()) pending.release();
     pendingWrite.clear();
-    try {
-      ctx.db.run("DELETE FROM chat_web_streams WHERE process_id = ?", processId);
-    } catch (err) {
-      logError(err);
-    }
     while (last.size > 0 || activeSweep) {
       await Promise.allSettled([
         ...last.values(),
@@ -450,5 +382,5 @@ export function createWebPresence(ctx: ChatContext, channelId: string) {
     }
   }
 
-  return { streamOpened, streamClosed, watch, agentReplied, handedBack, retryPending, sweepAbsent, refreshStreams, start, stop, processId };
+  return { streamOpened, streamClosed, watch, agentReplied, handedBack, retryPending, sweepAbsent, start, stop };
 }

@@ -2,8 +2,8 @@
 
 export type SessionQueue = ReturnType<typeof createSessionQueue>;
 
-// lock: runs one session's work with its time limit (see locks.ts); without it the work has no time limit.
-export function createSessionQueue(lock?: <T>(sessionId: string, fn: (signal: AbortSignal) => Promise<T>) => Promise<T>) {
+// limit: runs one session's work with its time limit (see time-limit.ts); without it the work has no time limit.
+export function createSessionQueue(limit?: <T>(sessionId: string, fn: (signal: AbortSignal) => Promise<T>) => Promise<T>) {
   const pending = new Map<string, Promise<void>>();
   const pinnedEpochs = new Map<string, number>(); // epochs for sessions with active observers (never evicted while pinned)
   const recentEpochs = new Map<string, number>(); // bounded LRU cache for unpinned sessions
@@ -65,7 +65,7 @@ export function createSessionQueue(lock?: <T>(sessionId: string, fn: (signal: Ab
     pending.set(key, turn.promise);
     try {
       if (previous) await previous;
-      return await (lock ? lock(key, (signal) => fn(signal)) : fn());
+      return await (limit ? limit(key, (signal) => fn(signal)) : fn());
     } finally {
       turn.resolve();
       if (pending.get(key) === turn.promise) pending.delete(key);

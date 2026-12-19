@@ -7,7 +7,7 @@ import { after } from "node:test";
 import { createChat } from "../dist/chat.js";
 import { chatContext } from "../dist/internal.js";
 
-type Runtime = { redis?: any; llm: any; turn: any; handoff: any; channel?: any };
+type Runtime = { llm: any; turn: any; handoff: any; channel?: any };
 
 export const fixture = {} as Runtime;
 const delegate = (key: keyof Runtime) => new Proxy({}, {
@@ -25,7 +25,6 @@ after(async () => {
 
 export const chat = createChat({
   databasePath: join(dir, "chat.db"),
-  redis: delegate("redis") as any,
   llm: delegate("llm") as any,
   turn: delegate("turn") as any,
   handoff: delegate("handoff") as any,

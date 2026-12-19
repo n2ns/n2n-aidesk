@@ -13,7 +13,6 @@ import { telegramAlert } from "../dist/alert.js";
 import { createTelegramBot } from "../dist/bot.js";
 import { telegramCustomer } from "../dist/customer.js";
 import { TELEGRAM_MIGRATIONS } from "../dist/migrations.js";
-import { createTelegramStore } from "../dist/store.js";
 import { TELEGRAM_BOT_TEXTS, TELEGRAM_NOTICES } from "../dist/texts.js";
 import { telegramWebhook } from "../dist/webhook.js";
 
@@ -135,12 +134,12 @@ test("createChat applies the core and Telegram migration files once, in order", 
   };
   const first = make();
   const db = chatContext(first).db;
-  // 0001-0004 of the core, then 0005-0006 of Telegram (whose tables reference the core's)
-  assert.equal(db.get<{ user_version: number }>("PRAGMA user_version")!.user_version, 6);
+  // 0001-0003 of the core, then 0004-0005 of Telegram (whose tables reference the core's)
+  assert.equal(db.get<{ user_version: number }>("PRAGMA user_version")!.user_version, 5);
   const tables = () => chatContext(first).db.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'chat_%' ORDER BY name").map((r) => r.name);
   assert.deepEqual(tables(), [
     "chat_deliveries", "chat_messages", "chat_sessions", "chat_telegram_agent_updates", "chat_telegram_closes", "chat_telegram_customer_updates",
-    "chat_telegram_customers", "chat_telegram_inbound", "chat_telegram_rejections", "chat_web_streams",
+    "chat_telegram_customers", "chat_telegram_inbound", "chat_telegram_rejections",
   ]);
   const id = randomUUID();
   db.run("INSERT INTO chat_sessions (id, channel, locale) VALUES (?, 'telegram', 'en')", id);
@@ -149,7 +148,7 @@ test("createChat applies the core and Telegram migration files once, in order", 
   const second = make();
   try {
     const again = chatContext(second).db;
-    assert.equal(again.get<{ user_version: number }>("PRAGMA user_version")!.user_version, 6);
+    assert.equal(again.get<{ user_version: number }>("PRAGMA user_version")!.user_version, 5);
     assert.deepEqual({ ...again.get<{ id: string }>("SELECT id FROM chat_sessions")! }, { id });
   } finally {
     await second.stop();
@@ -196,33 +195,6 @@ test("H6: Telegram /close calls presence.handedBack for web sessions", async (t)
     assert.deepEqual(handedBackIds, [webId], "/close must invoke presence.handedBack(sessionId)");
   } finally {
     await app.close();
-  }
-});
-
-test("M3: retryInbound checks attempts so an expired lease cannot clear a newer process's locked_until", async (t) => {
-  const dir = tempDir(t);
-  const llm = { model: "none", stream: async () => (async function* () {})(), json: async () => ({ content: "{}", promptTokens: 0, completionTokens: 0 }) };
-  const chat = createChat({ databasePath: join(dir, "chat.db"), migrations: [TELEGRAM_MIGRATIONS], llm, turn: turnPlugin(["en"], () => true) });
-  const db = chatContext(chat).db;
-  try {
-    const tgStore = createTelegramStore(db, { bumpSessionEpoch: () => 1, emit: () => {} });
-    await tgStore.storeInbound(7001, { update_id: 7001 });
-    const c1 = await tgStore.claimInbound(7001, 5, false);
-    assert.equal(c1?.attempts, 1);
-    // Lease expires and process B claims attempt 2
-    db.run("UPDATE chat_telegram_inbound SET locked_until = ? WHERE telegram_update_id = 7001", Date.now() - 1000);
-    const c2 = await tgStore.claimInbound(7001, 5, false);
-    assert.equal(c2?.attempts, 2);
-    // Stale process A (attempts = 1) calls retryInbound: must NOT clear process B's active locked_until
-    await (tgStore.retryInbound as any)(7001, 2, "stale error", 1);
-    const row = db.get<{ locked_until: number | null; last_error: string | null }>(
-      "SELECT locked_until, last_error FROM chat_telegram_inbound WHERE telegram_update_id = 7001",
-    )!;
-    const lockedMs = row.locked_until === null ? null : row.locked_until - Date.now();
-    assert.ok(lockedMs !== null && lockedMs > 60_000, "stale attempt 1 must not clear attempt 2's locked_until");
-    assert.equal(row.last_error, null, "stale attempt 1 must not overwrite last_error");
-  } finally {
-    await chat.stop();
   }
 });
 

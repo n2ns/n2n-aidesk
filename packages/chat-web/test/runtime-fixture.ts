@@ -5,7 +5,7 @@ import { createChat } from "@n2ns/chat-core";
 import { chatContext } from "@n2ns/chat-core/internal";
 import { createRateLimiter } from "@n2ns/chat-core/rate-limit";
 import { createStore } from "@n2ns/chat-core/store";
-import type { ChatDatabase, ChatRedis } from "@n2ns/chat-core/types";
+import type { ChatDatabase } from "@n2ns/chat-core/types";
 import { webChannel } from "../dist/index.js";
 import { tempDatabase } from "./temp-db.ts";
 
@@ -13,7 +13,7 @@ import { tempDatabase } from "./temp-db.ts";
 const WEB_INTERNALS = Symbol.for("n2n-chat.web-internals");
 
 // the swappable dependencies of the test Chat (the database is the Chat's own temporary SQLite file)
-export type ChatRuntime = { redis?: any; llm: any; turn: any; handoff: any; channel?: any };
+export type ChatRuntime = { llm: any; turn: any; handoff: any; channel?: any };
 type Runtime = ChatRuntime;
 
 // Each test file runs in a separate process with its own temporary SQLite file. Its sequential tests swap the fixture
@@ -34,7 +34,6 @@ const delegate = (key: keyof Runtime) => new Proxy({}, {
 const database = tempDatabase();
 export const chat = createChat({
   databasePath: database.path,
-  redis: delegate("redis") as ChatRedis,
   llm: delegate("llm") as any,
   turn: delegate("turn") as any,
   handoff: delegate("handoff") as any,
@@ -53,7 +52,7 @@ after(async () => {
 // Empties every table, for tests that need a fresh database.
 export function resetTables() {
   db.transaction(() => {
-    for (const table of ["chat_web_streams", "chat_deliveries", "chat_messages", "chat_sessions"]) db.run(`DELETE FROM ${table}`);
+    for (const table of ["chat_deliveries", "chat_messages", "chat_sessions"]) db.run(`DELETE FROM ${table}`);
   });
 }
 
@@ -140,13 +139,8 @@ export async function purgeChat(purgeDb: ChatDatabase = db, channelPurges: ((db:
     .purge(365, channelPurges.map((p) => (d: any) => p(d)));
 }
 
-// The old module-level limiter: counters in this process shared by every call, Redis passed per call.
-let rateStore: ChatRedis | undefined;
-const limiter = createRateLimiter({
-  get isReady() { return rateStore?.isReady ?? false; },
-  withCommandOptions: (o: any) => rateStore!.withCommandOptions(o),
-} as ChatRedis);
-export function admitChatRequest(request: any, limits: any, options: any, warn: (m: string) => void, store: ChatRedis = fixture.redis, now = Date.now()) {
-  rateStore = store;
-  return limiter.admit(request, limits, options, warn, now);
+// The old module-level limiter: in-memory counters shared by every call of this test process.
+const limiter = createRateLimiter();
+export function admitChatRequest(request: any, limits: any, options: any, now = Date.now()) {
+  return limiter.admit(request, limits, options, now);
 }

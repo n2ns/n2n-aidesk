@@ -262,7 +262,7 @@ test("the outbox delivers staff replies in order per session, resumes after sent
   });
 });
 
-test("M1: outbox does not head-of-line block another session, guards lease expiry races, and claims only registered channels", async () => {
+test("M1: outbox does not head-of-line block another session and claims only registered channels", async () => {
   await withSchema(async (db) => {
     const posts: { thread: string; text: string }[] = [];
     const slowStarted = Promise.withResolvers<void>();
@@ -313,86 +313,51 @@ test("M1: outbox does not head-of-line block another session, guards lease expir
     assert.equal(smsRow.status, "pending", "outbox must not claim or fail deliveries of unregistered channels");
     await chat.stop();
 
-    // 4. Lease-expiry race: stale worker A (attempt 1) cannot rewind sent_parts, shorten attempt 2's lease, or overwrite failed->sent
-    const worker1InDeliver = Promise.withResolvers<void>();
-    const worker1Resume = Promise.withResolvers<void>();
-    let worker1OnPart!: (n: number) => Promise<void>;
-    let callCount = 0;
-    const raceChannel: CustomerChannel = {
-      id: "app",
-      capabilities: { presence: false, asksContactBeforeHandoff: false },
-      deliver: async (_target, _message, progress) => {
-        callCount++;
-        if (callCount === 1) {
-          worker1OnPart = progress.onPart;
-          worker1InDeliver.resolve();
-          await worker1Resume.promise;
-          await worker1OnPart(1);
-          throw new Error("stale worker 1 transient fail");
-        }
-        await progress.onPart(3);
+  });
+});
+
+test("maxConcurrentModelRequests: model requests above the limit wait their turn, first come first served", async () => {
+  await withSchema(async (db) => {
+    const started: string[] = [];
+    const gates = new Map<string, PromiseWithResolvers<void>>();
+    const queuedLlm: LlmClient = {
+      model: "fake-queued",
+      async stream(request) {
+        const text = request.messages.at(-1)!.content;
+        started.push(text);
+        const gate = Promise.withResolvers<void>();
+        gates.set(text, gate);
+        return (async function* () {
+          await gate.promise;
+          yield { type: "text" as const, text: `re: ${text}` };
+        })();
+      },
+      async json() {
+        return { content: "{}", promptTokens: 0, completionTokens: 0 };
       },
     };
-    const raceChat = createChat({
-      databasePath: db.path, llm, turn: turnPlugin(), handoff: handoffPlugin, agent: () => agent, customers: [() => raceChannel],
+    const app: CustomerChannel = { id: "app", capabilities: { presence: false, asksContactBeforeHandoff: false }, deliver: async () => {} };
+    assert.throws(
+      () => createChat({ databasePath: db.path, llm: queuedLlm, turn: turnPlugin(), maxConcurrentModelRequests: 0 }),
+      /maxConcurrentModelRequests/,
+    );
+    const chat = createChat({ databasePath: db.path, llm: queuedLlm, turn: turnPlugin(), customers: [() => app], maxConcurrentModelRequests: 2 });
+    const ask = (content: string) => chat.customerMessage({
+      channel: "app", sessionId: randomUUID(), locale: "en", content, rateKey: content, signal: new AbortController().signal,
     });
-    const r = randomUUID();
-    await raceChat.requestHandoff({ channel: "app", sessionId: r, locale: "en", rateKey: "r" });
-    await raceChat.start();
-    await raceChat.agentReply(await (async () => (await raceChat.store.getSession(r))!.handoff_thread!)(), "race-msg");
-    await worker1InDeliver.promise;
-
-    // Expire lease so worker 2 claims attempt 2 and advances sent_parts to 3 (and marks sent)
-    db.run("UPDATE chat_deliveries SET next_attempt_at = ? WHERE session_id = ?", Date.now() - 1000, r);
-    // Pause attempt 2? Even simpler: let attempt 2 complete with sent_parts=3, OR test both sent_parts monotonic + retry lease preservation
-    await waitFor(() => callCount === 2);
-    await waitFor(() => db.get<{ status: string }>("SELECT status FROM chat_deliveries WHERE session_id = ?", r)!.status === "sent");
-    // Now stale worker 1 resumes, calls onPart(1), and throws transient error
-    worker1Resume.resolve();
-    await raceChat.stop();
-    const finalRow = db.get<{ status: string; sent_parts: number }>("SELECT status, sent_parts FROM chat_deliveries WHERE session_id = ?", r)!;
-    assert.equal(finalRow.status, "sent");
-    assert.equal(finalRow.sent_parts, 3, "stale worker must not rewind sent_parts");
-
-    // Also verify stale worker 1 failing while attempt 2 is STILL pending does not shorten attempt 2's 5-min lease
-    const s1In = Promise.withResolvers<void>();
-    const s1Go = Promise.withResolvers<void>();
-    const s2In = Promise.withResolvers<void>();
-    const s2Go = Promise.withResolvers<void>();
-    let n = 0;
-    const leaseChannel: CustomerChannel = {
-      id: "app",
-      capabilities: { presence: false, asksContactBeforeHandoff: false },
-      deliver: async (_target, _message, progress) => {
-        const mine = ++n;
-        if (mine === 1) {
-          s1In.resolve();
-          await s1Go.promise;
-          throw new Error("stale fail");
-        }
-        await progress.onPart(2);
-        s2In.resolve();
-        await s2Go.promise;
-      },
-    };
-    const leaseChat = createChat({
-      databasePath: db.path, llm, turn: turnPlugin(), handoff: handoffPlugin, agent: () => agent, customers: [() => leaseChannel],
-    });
-    const r2 = randomUUID();
-    await leaseChat.requestHandoff({ channel: "app", sessionId: r2, locale: "en", rateKey: "r2" });
-    await leaseChat.start();
-    await leaseChat.agentReply((await leaseChat.store.getSession(r2))!.handoff_thread!, "lease-msg");
-    await s1In.promise;
-    db.run("UPDATE chat_deliveries SET next_attempt_at = ? WHERE session_id = ?", Date.now() - 1000, r2);
-    await s2In.promise;
-    const beforeStaleFail = db.get<{ next_ms: number }>("SELECT next_attempt_at - ? AS next_ms FROM chat_deliveries WHERE session_id = ?", Date.now(), r2)!;
-    assert.ok(beforeStaleFail.next_ms > 60_000, "attempt 2 holds 5-min lease");
-    s1Go.resolve();
-    await new Promise((res) => setTimeout(res, 100));
-    const afterStaleFail = db.get<{ next_ms: number }>("SELECT next_attempt_at - ? AS next_ms FROM chat_deliveries WHERE session_id = ?", Date.now(), r2)!;
-    assert.ok(afterStaleFail.next_ms > 60_000, "stale attempt 1 failure must not shorten attempt 2's active lease");
-    s2Go.resolve();
-    await leaseChat.stop();
+    const replies = ["a", "b", "c", "d"].map((content) => ask(content));
+    await waitFor(() => started.length === 2);
+    await settle();
+    assert.deepEqual(started, ["a", "b"], "only two requests run at once");
+    gates.get("b")!.resolve();
+    await waitFor(() => started.length === 3);
+    assert.deepEqual(started, ["a", "b", "c"], "the first waiting request takes the freed place");
+    gates.get("a")!.resolve();
+    await waitFor(() => started.length === 4);
+    gates.get("c")!.resolve();
+    gates.get("d")!.resolve();
+    assert.deepEqual((await Promise.all(replies)).map((r) => r.kind === "reply" && r.text), ["re: a", "re: b", "re: c", "re: d"]);
+    await chat.stop();
   });
 });
 
@@ -418,8 +383,11 @@ test("plugin hooks reach the chat's model client through turn.llm", async () => 
       channel: "app", sessionId: randomUUID(), locale: "en", content: "Hi", rateKey: "k", signal: new AbortController().signal,
     });
     assert.equal(res.kind, "reply");
-    assert.deepEqual(seen, [llm]);
-    assert.equal(seen[0], llm);
+    assert.equal(seen.length, 1);
+    const turnLlm = seen[0] as LlmClient;
+    assert.equal(turnLlm.model, llm.model);
+    const request = { system: "", user: "", maxTokens: 1, timeoutMs: 1000 };
+    assert.deepEqual(await turnLlm.json(request, new AbortController().signal), await llm.json(request, new AbortController().signal));
   });
 });
 

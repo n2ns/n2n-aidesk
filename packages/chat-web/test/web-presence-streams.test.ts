@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import Fastify from "fastify";
 import { createChat, type Chat } from "@n2ns/chat-core";
@@ -158,11 +157,30 @@ test("H2: concurrent agentReply on two sessions does not deadlock", { timeout: 5
   assert.equal(posts.filter((p) => p.text === "Not there.").length, 2);
 });
 
-test("M2: stream rows follow open and close, a failed write is recovered by the heartbeat, and stop() cleans up after an in-flight sweepAbsent", { timeout: 10_000 }, async (t) => {
+test("the sweep reports a handed-over session without an open window as left once, and an open window keeps a session from being reported", async (t) => {
+  const posts: { thread: string; text: string }[] = [];
+  const { db, presence } = webChat(t, memoryAgent(posts));
+  const absent = randomUUID();
+  const watched = randomUUID();
+  db.run(
+    `INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since)
+     VALUES (?, 'web', 'en', 'human', 'absent-thread', ?), (?, 'web', 'en', 'human', 'watched-thread', ?)`,
+    absent, minutesAgo(5), watched, minutesAgo(5),
+  );
+  presence.streamOpened(watched);
+  await presence.sweepAbsent();
+  await presence.sweepAbsent();
+  assert.deepEqual(posts, [{ thread: "absent-thread", text: "Customer left." }]);
+  const awayNotice = (id: string) => db.get<{ away_notice: string | null }>("SELECT away_notice FROM chat_sessions WHERE id = ?", id)?.away_notice;
+  assert.equal(awayNotice(absent), "left");
+  assert.equal(awayNotice(watched), null);
+});
+
+test("stop() waits for an in-flight sweepAbsent", { timeout: 10_000 }, async (t) => {
   const posts: { thread: string; text: string }[] = [];
   let postGate: Promise<void> | undefined;
   let onPostEnter: (() => void) | undefined;
-  const { chat, db, databasePath, presence } = webChat(t, memoryAgent(posts, async () => {
+  const { chat, db, presence } = webChat(t, memoryAgent(posts, async () => {
     if (postGate) {
       const gate = postGate;
       postGate = undefined;
@@ -171,39 +189,7 @@ test("M2: stream rows follow open and close, a failed write is recovered by the 
       await gate;
     }
   }));
-  let failNextInsert = false;
-  const run = db.run;
-  t.mock.method(db, "run", (sql: string, ...params: unknown[]) => {
-    if (failNextInsert && sql.includes("INSERT INTO chat_web_streams")) {
-      failNextInsert = false;
-      throw new Error("transient insert failure");
-    }
-    return run.call(db, sql, ...(params as []));
-  });
-  const streamRows = (where: string, value: string) => db.all(`SELECT * FROM chat_web_streams WHERE ${where} = ?`, value);
 
-  // 1. A window opened and closed at once leaves no row in chat_web_streams
-  const sGhost = randomUUID();
-  db.run("INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since) VALUES (?, 'web', 'en', 'human', 'th-ghost', ?)", sGhost, minutesAgo(5));
-  presence.streamOpened(sGhost);
-  presence.streamClosed(sGhost);
-  await new Promise((r) => setTimeout(r, 80));
-  assert.equal(streamRows("session_id", sGhost).length, 0, "rapid open+close must not leave a ghost row in chat_web_streams");
-
-  // 2. Failed initial INSERT is recovered by heartbeat refresh
-  const sRecover = randomUUID();
-  db.run("INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since) VALUES (?, 'web', 'en', 'human', 'th-rec', ?)", sRecover, minutesAgo(5));
-  failNextInsert = true;
-  presence.streamOpened(sRecover);
-  await new Promise((r) => setTimeout(r, 50));
-  assert.equal(streamRows("session_id", sRecover).length, 0);
-  assert.equal(typeof presence.refreshStreams, "function", "presence exposes refreshStreams for heartbeat upsert");
-  await presence.refreshStreams();
-  assert.equal(streamRows("session_id", sRecover).length, 1, "heartbeat must upsert missing row");
-
-  // 3. stop() deletes this process's rows unconditionally AND waits for an in-flight sweepAbsent()
-  presence.streamClosed(sRecover);
-  db.run("INSERT INTO chat_web_streams (session_id, process_id, streams, seen_at) VALUES (?, ?, 1, ?) ON CONFLICT DO NOTHING", sRecover, presence.processId, Date.now());
   const sWait = randomUUID();
   db.run("INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since) VALUES (?, 'web', 'en', 'human', 'th-wait', ?)", sWait, minutesAgo(5));
   const gate = Promise.withResolvers<void>();
@@ -221,26 +207,4 @@ test("M2: stream rows follow open and close, a failed write is recovered by the 
   await Promise.all([inFlightSweep, stopPromise]);
   assert.equal(sweepFinished, true);
   assert.equal(stopFinished, true);
-  // stop() closed the chat's database: read the file again
-  const reopened = new DatabaseSync(databasePath, { readOnly: true });
-  try {
-    const ownRows = reopened.prepare("SELECT * FROM chat_web_streams WHERE process_id = ?").all(presence.processId);
-    assert.equal(ownRows.length, 0, "stop() must delete this process's chat_web_streams rows unconditionally");
-  } finally {
-    reopened.close();
-  }
-});
-
-test("review-fix 4: refreshStreams does not resurrect a closed session row", { timeout: 5_000 }, async (t) => {
-  const { db, presence } = webChat(t, memoryAgent([]));
-  const s = randomUUID();
-  db.run("INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since) VALUES (?, 'web', 'en', 'human', 'th-rf4', ?)", s, Date.now());
-  presence.streamOpened(s);
-  await new Promise((r) => setTimeout(r, 40));
-  const refreshPromise = presence.refreshStreams();
-  // Customer closes the stream right after the heartbeat refresh started
-  presence.streamClosed(s);
-  await refreshPromise;
-  await new Promise((r) => setTimeout(r, 40));
-  assert.equal(db.all("SELECT * FROM chat_web_streams WHERE session_id = ?", s).length, 0, "refreshStreams must not resurrect a closed session row");
 });

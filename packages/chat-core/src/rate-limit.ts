@@ -1,9 +1,9 @@
 import { isIP } from "node:net";
-import type { ChatRedis, RateLimitOptions, RateLimitRejection } from "./types.js";
+import type { RateLimitOptions, RateLimitRejection } from "./types.js";
 
 const MINUTE_MS = 60_000;
 const DAY_MS = 86_400_000;
-const MAX_FALLBACK_KEYS = 10_000;
+const MAX_KEYS = 10_000;
 
 export type ChatRateLimits = {
   ipDaily: number;
@@ -21,14 +21,12 @@ export type ChatRateRequest = {
 
 export type ChatRateRejection = RateLimitRejection;
 
-export type ChatRateStore = ChatRedis;
-
 export type ChatRateOptions = RateLimitOptions;
 
 type Counter = { key: string; limit: number; expires: number };
-type FallbackEntry = { count: number; expiresAt: number };
+type CounterEntry = { count: number; expiresAt: number };
 
-function pruneExpiredFallback(fallbackCounters: Map<string, FallbackEntry>, now: number): number {
+function pruneExpired(fallbackCounters: Map<string, CounterEntry>, now: number): number {
   let soonestExpiry = Infinity;
   for (const [key, entry] of fallbackCounters) {
     if (entry.expiresAt <= now) {
@@ -40,8 +38,8 @@ function pruneExpiredFallback(fallbackCounters: Map<string, FallbackEntry>, now:
   return soonestExpiry;
 }
 
-// In-process equivalent of RESERVE used only while Redis is unavailable or errors.
-function reserveFallback(fallbackCounters: Map<string, FallbackEntry>, counters: Counter[], now: number): ChatRateRejection | null {
+// Checks all limits and only increments the counters if the request can use all of them.
+function reserve(fallbackCounters: Map<string, CounterEntry>, counters: Counter[], now: number): ChatRateRejection | null {
   let neededNewKeys = 0;
   const seenNew = new Set<string>();
   for (let i = 0; i < counters.length; i++) {
@@ -62,9 +60,9 @@ function reserveFallback(fallbackCounters: Map<string, FallbackEntry>, counters:
       neededNewKeys++;
     }
   }
-  if (neededNewKeys > 0 && fallbackCounters.size + neededNewKeys > MAX_FALLBACK_KEYS) {
-    const soonestExpiry = pruneExpiredFallback(fallbackCounters, now);
-    if (fallbackCounters.size + neededNewKeys > MAX_FALLBACK_KEYS) {
+  if (neededNewKeys > 0 && fallbackCounters.size + neededNewKeys > MAX_KEYS) {
+    const soonestExpiry = pruneExpired(fallbackCounters, now);
+    if (fallbackCounters.size + neededNewKeys > MAX_KEYS) {
       const ttl = Number.isFinite(soonestExpiry) ? soonestExpiry - now : MINUTE_MS;
       return {
         window: "minute",
@@ -83,25 +81,6 @@ function reserveFallback(fallbackCounters: Map<string, FallbackEntry>, counters:
   }
   return null;
 }
-
-// Check all limits and only increment counters if the request can use all of them.
-const RESERVE = `
-  for i, key in ipairs(KEYS) do
-    local count = tonumber(redis.call('GET', key) or '0')
-    if count >= tonumber(ARGV[i * 2 - 1]) then
-      return {i, redis.call('PTTL', key)}
-    end
-  end
-  for i, key in ipairs(KEYS) do
-    local count = redis.call('INCR', key)
-    if count == 1 then
-      local expiration = tonumber(ARGV[i * 2])
-      if i == 1 then redis.call('PEXPIRE', key, expiration)
-      else redis.call('PEXPIREAT', key, expiration) end
-    end
-  end
-  return {0, 0}
-`;
 
 export function nextDayBoundary(now: number, timezoneOffsetMs: number) {
   return (Math.floor((now + timezoneOffsetMs) / DAY_MS) + 1) * DAY_MS - timezoneOffsetMs;
@@ -125,47 +104,30 @@ export function chatRateIp(ip: string) {
 
 export type ChatRateLimiter = ReturnType<typeof createRateLimiter>;
 
-// Shared counters in Redis when it is configured and reachable; otherwise counters in this process.
-export function createRateLimiter(store?: ChatRateStore) {
-  const fallbackCounters = new Map<string, FallbackEntry>();
-  let lastWarning = 0;
+// Rate-limit counters of one Chat, kept in memory.
+export function createRateLimiter() {
+  const counters = new Map<string, CounterEntry>();
 
   async function admit(
     { ip, session, action, countDaily }: ChatRateRequest,
     limits: ChatRateLimits,
     options: ChatRateOptions,
-    warn: (message: string) => void,
     now = Date.now(),
   ): Promise<ChatRateRejection | null> {
     const ipKey = chatRateIp(ip);
-    const counters: Counter[] = [{
+    const wanted: Counter[] = [{
       key: `${options.prefix}${action}:ip:${ipKey}`,
       limit: action === "message" ? limits.messageMinute : limits.handoffMinute,
       expires: MINUTE_MS,
     }];
     if (action === "message" && countDaily) {
       const midnight = nextDayBoundary(now, options.timezoneOffsetMs);
-      counters.push(
+      wanted.push(
         { key: `${options.prefix}day:${midnight}:ip:${ipKey}`, limit: limits.ipDaily, expires: midnight },
         { key: `${options.prefix}day:${midnight}:session:${session}`, limit: limits.sessionDaily, expires: midnight },
       );
     }
-
-    try {
-      if (!store) return reserveFallback(fallbackCounters, counters, now);
-      if (!store.isReady) throw new Error("Redis unavailable");
-      const [index, ttl] = await store.withCommandOptions({ timeout: 300, rejectInFlight: true }).eval(RESERVE, {
-        keys: counters.map(({ key }) => key),
-        arguments: counters.flatMap(({ limit, expires }) => [String(limit), String(expires)]),
-      }) as [number, number];
-      return index ? { window: index === 1 ? "minute" : "day", retryAfter: Math.max(1, Math.ceil(ttl / 1000)) } : null;
-    } catch {
-      if (now - lastWarning >= MINUTE_MS) {
-        lastWarning = now;
-        warn("Redis chat rate counters unavailable; using in-process fallback counters");
-      }
-      return reserveFallback(fallbackCounters, counters, now);
-    }
+    return reserve(counters, wanted, now);
   }
 
   return { admit };

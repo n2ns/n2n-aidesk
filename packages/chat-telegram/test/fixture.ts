@@ -19,7 +19,7 @@ import { resolveTelegramSettings, type ResolvedTelegramChatSettings, type Telegr
 import { purgeTelegramRecords } from "../dist/purge.js";
 import { TELEGRAM_WEBHOOK_RETRY, webhookFor as createTelegramWebhook } from "../dist/webhook-plugin.js";
 
-type Runtime = { redis?: any; llm?: any; turn?: any; handoff?: any; channel?: any };
+type Runtime = { llm?: any; turn?: any; handoff?: any; channel?: any };
 const runtimeFixture: Runtime = {};
 
 export function useChatRuntime(runtime: Runtime) {
@@ -42,7 +42,6 @@ const databaseDir = mkdtempSync(join(tmpdir(), "n2n-chat-test-"));
 export const chat = createChat({
   databasePath: join(databaseDir, "chat.db"),
   migrations: [TELEGRAM_MIGRATIONS],
-  redis: delegate("redis") as any,
   llm: delegate("llm") as any,
   turn: delegate("turn") as any,
   handoff: delegate("handoff") as any,
@@ -65,7 +64,7 @@ export function resetDatabase() {
   ctx.db.transaction(() => {
     for (const table of [
       "chat_telegram_inbound", "chat_telegram_customer_updates", "chat_telegram_agent_updates", "chat_telegram_closes",
-      "chat_telegram_rejections", "chat_telegram_customers", "chat_deliveries", "chat_web_streams", "chat_messages", "chat_sessions",
+      "chat_telegram_rejections", "chat_telegram_customers", "chat_deliveries", "chat_messages", "chat_sessions",
     ]) ctx.db.run(`DELETE FROM ${table}`);
     ctx.db.run("DELETE FROM sqlite_sequence");
   });

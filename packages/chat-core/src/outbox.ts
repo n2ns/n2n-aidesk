@@ -1,8 +1,6 @@
 import { agentOf, customerOf, type ChatContext } from "./context.js";
-import { outsideSessionLock } from "./locks.js";
 
-const LEASE_MINUTES = 5; // a claimed row is retried after this if the process stopped while sending
-// one deliver() call is given up after this (well inside the lease, so the row is not taken again meanwhile)
+// one deliver() call is given up after this; the row is then retried with backoff
 const DELIVER_TIMEOUT_MS = 2 * 60_000;
 const BASE_DELAY_MS = 2_000;
 const MAX_DELAY_MS = 5 * 60_000;
@@ -24,9 +22,10 @@ type DeliveryRow = {
 
 export type Outbox = ReturnType<typeof createOutbox>;
 
-// Delivers the rows of chat_deliveries through each session's customer channel: oldest pending row of a session first,
-// sessions in parallel, retries with backoff (2 s doubling to 5 min, or the platform's retry_after), and gives up
-// after 24 h or on a permanent error, telling the thread once.
+// Delivers the rows of chat_deliveries through each session's customer channel, as a background task of this process:
+// one row of a session at a time, its oldest pending row first, sessions in parallel, retries with backoff (2 s
+// doubling to 5 min, or the platform's retry_after), and gives up after 24 h or on a permanent error, telling the
+// thread once. Rows stay in the database, so a restart continues where it stopped.
 export function createOutbox(ctx: ChatContext, options: { deliverTimeoutMs?: number } = {}) {
   const deliverTimeoutMs = options.deliverTimeoutMs ?? DELIVER_TIMEOUT_MS;
   let timer: NodeJS.Timeout | undefined;
@@ -34,6 +33,8 @@ export function createOutbox(ctx: ChatContext, options: { deliverTimeoutMs?: num
   let workers = 0;
   let again = false;
   const idle = new Set<() => void>();
+  // the sessions whose row is being sent now: their next row waits
+  const sending = new Set<string>();
 
   function logError(err: unknown) {
     try {
@@ -52,31 +53,31 @@ export function createOutbox(ctx: ChatContext, options: { deliverTimeoutMs?: num
         `SELECT c.id FROM chat_deliveries c
          WHERE c.status = 'pending' AND c.next_attempt_at <= ?
            AND c.channel IN (SELECT value FROM json_each(?))
+           AND c.session_id NOT IN (SELECT value FROM json_each(?))
            AND c.id = (SELECT min(p.id) FROM chat_deliveries p WHERE p.session_id = c.session_id AND p.status = 'pending')
          ORDER BY c.next_attempt_at, c.id
          LIMIT 1`,
-        now, JSON.stringify(channels),
+        now, JSON.stringify(channels), JSON.stringify([...sending]),
       );
       if (!due) return undefined;
-      ctx.db.run(
-        "UPDATE chat_deliveries SET attempts = attempts + 1, next_attempt_at = ? WHERE id = ?",
-        now + LEASE_MINUTES * 60_000, due.id,
-      );
+      ctx.db.run("UPDATE chat_deliveries SET attempts = attempts + 1 WHERE id = ?", due.id);
       const row = ctx.db.get<DeliveryRow>(
         `SELECT d.id, d.session_id, d.message_id, d.channel, d.sent_parts, d.attempts, ? - d.created_at AS age_ms,
            (SELECT content FROM chat_messages WHERE id = d.message_id) AS content
          FROM chat_deliveries d WHERE d.id = ?`,
         now, due.id,
       );
-      return row && { ...row };
+      if (!row) return undefined;
+      sending.add(row.session_id.toLowerCase());
+      return { ...row };
     });
   }
 
   async function fail(row: DeliveryRow, error: string) {
     const rows = ctx.db.transaction(() => {
       const { changes } = ctx.db.run(
-        "UPDATE chat_deliveries SET status = 'failed', last_error = ? WHERE id = ? AND status = 'pending' AND attempts = ?",
-        error, row.id, row.attempts,
+        "UPDATE chat_deliveries SET status = 'failed', last_error = ? WHERE id = ? AND status = 'pending'",
+        error, row.id,
       );
       if (!changes) return [];
       return ctx.db.all<{ thread: string | null }>("SELECT handoff_thread AS thread FROM chat_sessions WHERE id = ?", row.session_id);
@@ -98,9 +99,10 @@ export function createOutbox(ctx: ChatContext, options: { deliverTimeoutMs?: num
     const ac = new AbortController();
     let timer: NodeJS.Timeout | undefined;
     try {
-      const sending = customer.deliver({ sessionId: row.session_id }, { id: row.message_id, content: row.content }, {
+      const call = customer.deliver({ sessionId: row.session_id }, { id: row.message_id, content: row.content }, {
         sentParts: row.sent_parts,
         signal: ac.signal,
+        // a call given up after its timeout may still report parts: only the current attempt records them
         onPart: async (sentParts) => {
           ctx.db.run(
             "UPDATE chat_deliveries SET sent_parts = max(sent_parts, ?) WHERE id = ? AND status = 'pending' AND attempts = ?",
@@ -108,9 +110,9 @@ export function createOutbox(ctx: ChatContext, options: { deliverTimeoutMs?: num
           );
         },
       });
-      sending.catch(() => {}); // after a timeout its result is no longer wanted
+      call.catch(() => {}); // after a timeout its result is no longer wanted
       await Promise.race([
-        sending,
+        call,
         new Promise<never>((_resolve, reject) => {
           timer = setTimeout(() => {
             const err = new Error(`The delivery did not finish within ${deliverTimeoutMs} ms`);
@@ -131,16 +133,16 @@ export function createOutbox(ctx: ChatContext, options: { deliverTimeoutMs?: num
         ? retryAfter * 1000
         : Math.min(BASE_DELAY_MS * 2 ** Math.max(0, row.attempts - 1), MAX_DELAY_MS);
       ctx.db.run(
-        "UPDATE chat_deliveries SET next_attempt_at = ?, last_error = ? WHERE id = ? AND status = 'pending' AND attempts = ?",
-        Date.now() + delay, error, row.id, row.attempts,
+        "UPDATE chat_deliveries SET next_attempt_at = ?, last_error = ? WHERE id = ? AND status = 'pending'",
+        Date.now() + delay, error, row.id,
       );
       return;
     } finally {
       clearTimeout(timer);
     }
     const { changes } = ctx.db.run(
-      "UPDATE chat_deliveries SET status = 'sent', last_error = NULL WHERE id = ? AND status = 'pending' AND attempts = ?",
-      row.id, row.attempts,
+      "UPDATE chat_deliveries SET status = 'sent', last_error = NULL WHERE id = ? AND status = 'pending'",
+      row.id,
     );
     if (changes === 1) {
       ctx.emit({ type: "agent_reply_delivered", sessionId: row.session_id, channel: row.channel, messageId: row.message_id });
@@ -161,18 +163,20 @@ export function createOutbox(ctx: ChatContext, options: { deliverTimeoutMs?: num
         }
         if (!row) return;
         // another due row may be waiting behind this one: let one more worker look
-        if (workers < CONCURRENCY) outsideSessionLock(() => { void work(); });
+        if (workers < CONCURRENCY) void work();
         try {
           await deliver(row);
         } catch (err) {
           logError(err);
+        } finally {
+          sending.delete(row.session_id.toLowerCase());
         }
       }
     } finally {
       workers--;
       if (again && !stopping && workers < CONCURRENCY) {
         again = false;
-        outsideSessionLock(() => { void work(); });
+        void work();
       } else if (workers === 0) {
         for (const resolve of [...idle]) resolve();
         idle.clear();
@@ -183,7 +187,7 @@ export function createOutbox(ctx: ChatContext, options: { deliverTimeoutMs?: num
   // New rows may be due: look now (the poll also finds them within POLL_MS).
   function kick() {
     if (stopping) return;
-    if (workers < CONCURRENCY) outsideSessionLock(() => { void work(); });
+    if (workers < CONCURRENCY) void work();
     else again = true;
   }
 
@@ -196,7 +200,7 @@ export function createOutbox(ctx: ChatContext, options: { deliverTimeoutMs?: num
   function start() {
     stopping = false;
     if (timer) clearInterval(timer);
-    timer = outsideSessionLock(() => setInterval(kick, POLL_MS));
+    timer = setInterval(kick, POLL_MS);
     timer.unref?.();
     kick();
   }

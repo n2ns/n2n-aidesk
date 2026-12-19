@@ -9,13 +9,12 @@ import type { ChatRateLimiter } from "./rate-limit.js";
 import type { ChatStore } from "./store.js";
 import type { Turns } from "./turn.js";
 import type {
-  AgentChannel, ChannelPresence, ChatEventSink, ChatLogger, ChatRedis, CustomerChannel, HandoffPlugin, LlmClient, TurnPlugin,
+  AgentChannel, ChannelPresence, ChatEventSink, ChatLogger, CustomerChannel, HandoffPlugin, LlmClient, TurnPlugin,
 } from "./types.js";
 
 // Everything one Chat instance holds. Modules receive it instead of reading a global runtime.
 export type ChatContext = {
   db: ChatDatabase;
-  redis?: ChatRedis;
   llm: LlmClient;
   turn: TurnPlugin;
   handoff: HandoffPlugin;

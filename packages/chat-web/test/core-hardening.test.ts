@@ -11,14 +11,13 @@ import { chatRoutes, closeChatStreams } from "./runtime-fixture.ts";
 import { createChat } from "@n2ns/chat-core";
 import { chatContext } from "@n2ns/chat-core/internal";
 import { webChannel } from "../dist/index.js";
-import { db, deliverNow, fixture, interceptDb, resetTables, useFixture } from "./runtime-fixture.ts";
+import { ctx, db, deliverNow, fixture, interceptDb, resetTables, useFixture } from "./runtime-fixture.ts";
 import { tempDatabase } from "./temp-db.ts";
 import { agentMessagesAfter, listRecentMessages, addAssistantMessageIfAi, addMessage, ensureSession, getSession, listMessages, listPublicMessages, setCustomerContact, setMode, setThread } from "./runtime-fixture.ts";
 import { runAiTurn } from "./runtime-fixture.ts";
 import type { LiveEvent } from "@n2ns/chat-core/events";
 import type {
   ChatMessage,
-  ChatRedis,
   CoreChatSettings,
   AgentChannel,
   HandoffPlugin,
@@ -29,27 +28,15 @@ import type {
   TurnPlugin,
 } from "@n2ns/chat-core/types";
 
+// limits no test of this file reaches: all requests come from one address, and the rate-limit counters (in memory)
+// are shared by every test of the file
 const SETTINGS: CoreChatSettings = {
-  ipDaily: 50,
-  sessionDaily: 50,
-  messageMinute: 50,
-  handoffMinute: 20,
+  ipDaily: 10_000,
+  sessionDaily: 10_000,
+  messageMinute: 10_000,
+  handoffMinute: 10_000,
   idleMinutes: 30,
 };
-
-function createFakeRedis(onKeys?: (keys: string[]) => void): ChatRedis {
-  return {
-    isReady: true,
-    withCommandOptions() {
-      return {
-        async eval(_script, { keys }) {
-          onKeys?.(keys);
-          return [0, 0];
-        },
-      };
-    },
-  };
-}
 
 function createMinimalHandoff(): HandoffPlugin {
   const speaker: Record<Role, string> = { user: "Customer", assistant: "AI", agent: "Agent" };
@@ -187,7 +174,6 @@ test("runAiTurn closes the upstream LLM generator if addMessage fails after the 
 
   const { channel } = createMemoryChannel();
   useFixture({
-    redis: createFakeRedis(),
     llm: fakeLlm,
     turn: createBaseTurnPlugin(),
     handoff: createMinimalHandoff(),
@@ -254,7 +240,6 @@ test("closeChatStreams rejects an in-flight GET /events blocked in getSession so
   // a Chat of its own whose web routes wait in the session lookup until the test releases it
   const blocked = createChat({
     databasePath: database.path,
-    redis: createFakeRedis(),
     llm: {
       model: "none",
       stream: async () => (async function* () {})(),
@@ -364,7 +349,13 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
     },
   });
 
-  let rateKeys: string[] = [];
+  // the request of the last rate-limit check of the test Chat
+  let rateRequest: { action: string; countDaily: boolean } | undefined;
+  const admit = ctx.rateLimit.admit;
+  t.mock.method(ctx.rateLimit, "admit", (request: Parameters<typeof admit>[0], ...rest: unknown[]) => {
+    rateRequest = request;
+    return (admit as (...args: unknown[]) => ReturnType<typeof admit>)(request, ...rest);
+  });
   let onSseWriteHook: ((count: number, raw: NodeJS.WritableStream & { destroyed: boolean; emit: (ev: string) => boolean }) => boolean) | null = null;
   const blockedClosed = Promise.withResolvers<void>();
   const app = Fastify();
@@ -393,7 +384,6 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
     }
   });
   useFixture({
-    redis: createFakeRedis(keys => { rateKeys = keys; }),
     llm: fakeLlm,
     turn: turnPlugin,
     handoff: createMinimalHandoff(),
@@ -1106,7 +1096,7 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
       } });
     await t.test("AI locations reserve both daily counters", async () => {
       assert.equal((await postUser(randomUUID(), undefined, { latitude: 1, longitude: 2 })).statusCode, 200);
-      assert.equal(rateKeys.length, 3);
+      assert.deepEqual([rateRequest?.action, rateRequest?.countDaily], ["message", true]);
     });
     await t.test("countsTowardDailyLimit lets the plugin keep a turn out of the daily counters", async () => {
       const seen: unknown[] = [];
@@ -1116,9 +1106,9 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
       };
       try {
         assert.equal((await postUser(randomUUID(), undefined, { latitude: 1, longitude: 2 })).statusCode, 200);
-        assert.equal(rateKeys.length, 1);
+        assert.deepEqual([rateRequest?.action, rateRequest?.countDaily], ["message", false]);
         assert.equal((await postUser(randomUUID())).statusCode, 200);
-        assert.equal(rateKeys.length, 3);
+        assert.deepEqual([rateRequest?.action, rateRequest?.countDaily], ["message", true]);
       } finally {
         countsTowardDailyLimitHook = null;
       }

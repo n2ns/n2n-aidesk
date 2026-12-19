@@ -11,7 +11,6 @@ import { ensureSession, getSession, listMessages, purgeChat } from "./runtime-fi
 import { runAiTurn } from "./runtime-fixture.ts";
 import type { ChatRuntime } from "./runtime-fixture.ts";
 import type {
-  ChatRedis,
   CoreChatSettings,
   AgentChannel,
   HandoffPlugin,
@@ -35,7 +34,6 @@ test("stopPresence cancels both the idle sweep interval and pending leaving time
   db.run("INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since) VALUES ('session-a', 'web', 'en', 'human', 't-a', ?)", Date.now());
   interceptDb(t, () => { dbQueries++; });
   useFixture({
-    redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
     llm: { model: "none", stream: async () => (async function* () {})(), json: async () => ({ content: "{}", promptTokens: 0, completionTokens: 0 }) },
     turn: {
       settings: async () => ({ ipDaily: 20, sessionDaily: 20, messageMinute: 10, handoffMinute: 5, idleMinutes: 30 }),
@@ -90,7 +88,6 @@ test("startPresence keeps the existing sweep interval when a later start fails o
     }
   });
   useFixture({
-    redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
     llm: { model: "none", stream: async () => (async function* () {})(), json: async () => ({ content: "{}", promptTokens: 0, completionTokens: 0 }) },
     turn: {
       settings: async () => ({ ipDaily: 20, sessionDaily: 20, messageMinute: 10, handoffMinute: 5, idleMinutes: 30 }),
@@ -122,7 +119,7 @@ test("startPresence keeps the existing sweep interval when a later start fails o
 
     const updatesBeforeTick = idleUpdates;
     t.mock.timers.tick(60_000);
-    // the sweep runs under its job lock; let it take the lock and run (setImmediate is not faked)
+    // let the sweep run (setImmediate is not faked)
     for (let i = 0; i < 30 && idleUpdates === updatesBeforeTick; i++) await new Promise((resolve) => setImmediate(resolve));
     assert.equal(idleUpdates, updatesBeforeTick + 1);
   } finally {
@@ -161,19 +158,6 @@ test("chat core runs standalone against the core schema with a minimal plugin, i
     },
     async postLocation(thread, place) {
       locations.push({ thread, place });
-    },
-  };
-
-  let redisEvalCalls = 0;
-  const fakeRedis: ChatRedis = {
-    isReady: true,
-    withCommandOptions() {
-      return {
-        async eval() {
-          redisEvalCalls++;
-          return [0, 0];
-        },
-      };
     },
   };
 
@@ -273,7 +257,6 @@ test("chat core runs standalone against the core schema with a minimal plugin, i
   };
 
   useFixture({
-    redis: fakeRedis,
     llm: fakeLlm,
     turn: minimalTurn,
     handoff: minimalHandoff,
@@ -286,16 +269,14 @@ test("chat core runs standalone against the core schema with a minimal plugin, i
   const log = { error: (e: unknown) => errors.push(e), warn: (m: string) => warnings.push(m) };
 
   try {
-    // 1. Rate limiter uses injected runtime.redis by default.
+    // 1. The rate limiter admits the first request of a session.
     const sessionId = randomUUID();
     const rejected = await admitChatRequest(
       { ip: "203.0.113.10", session: sessionId, action: "message", countDaily: true },
       settings,
       minimalTurn.rateLimit,
-      (m) => warnings.push(m),
     );
     assert.equal(rejected, null);
-    assert.equal(redisEvalCalls, 1);
 
     // 2. Arbitrary site locale works against the core schema and runAiTurn persists user + assistant messages.
     const session = (await ensureSession(sessionId, "fr", "203.0.113.10"))!;

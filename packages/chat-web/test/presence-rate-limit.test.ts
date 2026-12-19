@@ -9,7 +9,7 @@ import { nextDayBoundary, type ChatRateOptions, type ChatRateRejection } from "@
 import { runAiTurn } from "./runtime-fixture.ts";
 import { db, interceptDb, resetTables, useFixture } from "./runtime-fixture.ts";
 import type { ChatRuntime } from "./runtime-fixture.ts";
-import type { ChatRedis, HandoffPlugin, RateLimitOptions, RateLimitRejection, TurnPlugin } from "@n2ns/chat-core/types";
+import type { HandoffPlugin, RateLimitOptions, RateLimitRejection, TurnPlugin } from "@n2ns/chat-core/types";
 
 // Compile-time check that rate-limit.ts aliases RateLimitRejection and RateLimitOptions from types.ts.
 const _checkRejection: ChatRateRejection = { window: "minute", retryAfter: 1 } satisfies RateLimitRejection;
@@ -64,7 +64,6 @@ function makePresenceRuntime(opts: {
     });
   }
   return {
-    redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
     llm: {
       model: "none",
       stream: async () => (async function* () {})(),
@@ -217,75 +216,57 @@ test("stopPresence awaits in-flight notice and idle sweep posts", async () => {
   }
 });
 
-test("admitChatRequest enforces minute and daily limits in-process while Redis fails, without touching fallback when Redis succeeds", async () => {
+test("admitChatRequest enforces minute and daily limits in memory", async () => {
   const limits = { ipDaily: 3, sessionDaily: 2, messageMinute: 2, handoffMinute: 1 };
-  const warnings: string[] = [];
-  const warn = (m: string) => warnings.push(m);
-  const brokenRedis: ChatRedis = {
-    isReady: false,
-    withCommandOptions: () => ({ eval: async () => { throw new Error("down"); } }),
-  };
-  const throwingRedis: ChatRedis = {
-    isReady: true,
-    withCommandOptions: () => ({ eval: async () => { throw new Error("timeout"); } }),
-  };
-  const healthyRedis: ChatRedis = {
-    isReady: true,
-    withCommandOptions: () => ({ eval: async () => [0, 0] }),
-  };
 
   const t0 = 1_750_000_000_000;
 
-  // 1. Healthy Redis must not increment fallback counters.
-  const pHealthy = `test-healthy-${randomUUID()}:`;
-  const optsHealthy: ChatRateOptions = { prefix: pHealthy, timezoneOffsetMs: 0 };
-  assert.equal(await admitChatRequest({ ip: "198.51.100.1", session: "s1", action: "message", countDaily: true }, limits, optsHealthy, warn, healthyRedis, t0), null);
-  assert.equal(await admitChatRequest({ ip: "198.51.100.1", session: "s1", action: "message", countDaily: true }, limits, optsHealthy, warn, healthyRedis, t0 + 100), null);
-  // Now Redis fails; fallback starts fresh and allows messageMinute (2) requests before rejecting the 3rd.
-  assert.equal(await admitChatRequest({ ip: "198.51.100.1", session: "s1", action: "message", countDaily: false }, limits, optsHealthy, warn, throwingRedis, t0 + 200), null);
-  assert.equal(await admitChatRequest({ ip: "198.51.100.1", session: "s1", action: "message", countDaily: false }, limits, optsHealthy, warn, throwingRedis, t0 + 300), null);
-  const minuteRejected = await admitChatRequest({ ip: "198.51.100.1", session: "s1", action: "message", countDaily: false }, limits, optsHealthy, warn, throwingRedis, t0 + 400);
-  assert.ok(minuteRejected !== null, "fallback must reject over minute limit");
+  // 1. messageMinute (2) requests are admitted and the 3rd is rejected.
+  const pMinute = `test-minute-${randomUUID()}:`;
+  const optsMinute: ChatRateOptions = { prefix: pMinute, timezoneOffsetMs: 0 };
+  assert.equal(await admitChatRequest({ ip: "198.51.100.1", session: "s1", action: "message", countDaily: false }, limits, optsMinute, t0 + 200), null);
+  assert.equal(await admitChatRequest({ ip: "198.51.100.1", session: "s1", action: "message", countDaily: false }, limits, optsMinute, t0 + 300), null);
+  const minuteRejected = await admitChatRequest({ ip: "198.51.100.1", session: "s1", action: "message", countDaily: false }, limits, optsMinute, t0 + 400);
+  assert.ok(minuteRejected !== null, "must reject over minute limit");
   assert.equal(minuteRejected.window, "minute");
   assert.ok(minuteRejected.retryAfter >= 1 && minuteRejected.retryAfter <= 60);
 
   // Advancing past the minute window allows requests again.
-  assert.equal(await admitChatRequest({ ip: "198.51.100.1", session: "s1", action: "message", countDaily: false }, limits, optsHealthy, warn, throwingRedis, t0 + 61_000), null);
+  assert.equal(await admitChatRequest({ ip: "198.51.100.1", session: "s1", action: "message", countDaily: false }, limits, optsMinute, t0 + 61_000), null);
 
-  // 2. Daily session and IP limits hold across minute windows during Redis outage and reset after midnight.
+  // 2. Daily session and IP limits hold across minute windows and reset after midnight.
   const pDaily = `test-daily-${randomUUID()}:`;
   const optsDaily: ChatRateOptions = { prefix: pDaily, timezoneOffsetMs: 0 };
-  assert.equal(await admitChatRequest({ ip: "198.51.100.2", session: "sess-a", action: "message", countDaily: true }, limits, optsDaily, warn, brokenRedis, t0), null);
-  assert.equal(await admitChatRequest({ ip: "198.51.100.2", session: "sess-a", action: "message", countDaily: true }, limits, optsDaily, warn, brokenRedis, t0 + 70_000), null);
-  const sessDayRejected = await admitChatRequest({ ip: "198.51.100.2", session: "sess-a", action: "message", countDaily: true }, limits, optsDaily, warn, brokenRedis, t0 + 140_000);
+  assert.equal(await admitChatRequest({ ip: "198.51.100.2", session: "sess-a", action: "message", countDaily: true }, limits, optsDaily, t0), null);
+  assert.equal(await admitChatRequest({ ip: "198.51.100.2", session: "sess-a", action: "message", countDaily: true }, limits, optsDaily, t0 + 70_000), null);
+  const sessDayRejected = await admitChatRequest({ ip: "198.51.100.2", session: "sess-a", action: "message", countDaily: true }, limits, optsDaily, t0 + 140_000);
   assert.ok(sessDayRejected !== null);
   assert.equal(sessDayRejected.window, "day");
   assert.ok(sessDayRejected.retryAfter >= 1);
 
   // Different session on same IP hits ipDaily (3 total: 2 from sess-a + 1 from sess-b).
-  assert.equal(await admitChatRequest({ ip: "198.51.100.2", session: "sess-b", action: "message", countDaily: true }, limits, optsDaily, warn, brokenRedis, t0 + 210_000), null);
-  const ipDayRejected = await admitChatRequest({ ip: "198.51.100.2", session: "sess-b", action: "message", countDaily: true }, limits, optsDaily, warn, brokenRedis, t0 + 280_000);
+  assert.equal(await admitChatRequest({ ip: "198.51.100.2", session: "sess-b", action: "message", countDaily: true }, limits, optsDaily, t0 + 210_000), null);
+  const ipDayRejected = await admitChatRequest({ ip: "198.51.100.2", session: "sess-b", action: "message", countDaily: true }, limits, optsDaily, t0 + 280_000);
   assert.ok(ipDayRejected !== null);
   assert.equal(ipDayRejected.window, "day");
 
   // Past midnight resets daily counters.
   const afterMidnight = nextDayBoundary(t0, 0) + 1_000;
-  assert.equal(await admitChatRequest({ ip: "198.51.100.2", session: "sess-a", action: "message", countDaily: true }, limits, optsDaily, warn, brokenRedis, afterMidnight), null);
+  assert.equal(await admitChatRequest({ ip: "198.51.100.2", session: "sess-a", action: "message", countDaily: true }, limits, optsDaily, afterMidnight), null);
 
-  // 3. Handoff minute limit works during outage.
+  // 3. Handoff minute limit.
   const pHandoff = `test-handoff-${randomUUID()}:`;
   const optsHandoff: ChatRateOptions = { prefix: pHandoff, timezoneOffsetMs: 0 };
-  assert.equal(await admitChatRequest({ ip: "198.51.100.3", session: "sess-h", action: "handoff", countDaily: false }, limits, optsHandoff, warn, brokenRedis, t0), null);
-  const handoffRejected = await admitChatRequest({ ip: "198.51.100.3", session: "sess-h", action: "handoff", countDaily: false }, limits, optsHandoff, warn, brokenRedis, t0 + 1_000);
+  assert.equal(await admitChatRequest({ ip: "198.51.100.3", session: "sess-h", action: "handoff", countDaily: false }, limits, optsHandoff, t0), null);
+  const handoffRejected = await admitChatRequest({ ip: "198.51.100.3", session: "sess-h", action: "handoff", countDaily: false }, limits, optsHandoff, t0 + 1_000);
   assert.ok(handoffRejected !== null);
   assert.equal(handoffRejected.window, "minute");
-  assert.ok(warnings.length >= 1);
 });
 
 // whether recordAgentReply reopened the session
 const reopenedOf = (saved: Awaited<ReturnType<typeof recordAgentReply>>) => Boolean(saved && "reopened" in saved && saved.reopened);
 
-// lets queued async work (queries, locks, notices) run; setImmediate is not faked by the mock timers
+// lets queued async work (queries, notices) run; setImmediate is not faked by the mock timers
 async function flushAsync() {
   for (let i = 0; i < 30; i++) await new Promise((resolve) => setImmediate(resolve));
 }
@@ -299,7 +280,6 @@ test("offline notice retry persists away_notice only after post succeeds in the 
     dbSessions([[sessionId, { mode: "human", away_notice: null, handoff_thread: "pg-thread-1" }]]);
 
     useFixture({
-      redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
       llm: {
         model: "none",
         stream: async () => (async function* () {})(),
@@ -336,8 +316,7 @@ test("offline notice retry persists away_notice only after post succeeds in the 
     try {
       let notifyError!: () => void;
       const firstError = new Promise<void>((r) => { notifyError = r; });
-      // Earlier tests of this file leave open streams in this process whose heartbeat upserts fail here (their
-      // sessions are no longer in the database); only the failed post of the notice under test counts.
+      // only the failed post of the notice under test counts
       await startPresence({ error: (e: unknown) => { if ((e as Error)?.message === "Simulated channel error") notifyError(); } });
       t.mock.timers.tick(60_000);
       await firstError;
@@ -408,25 +387,18 @@ test("defect 1: agentReplied returning no row does not drop a pending failed lef
   }
 });
 
-test("defect 2: rate-limit fallback updates existing keys at capacity without evicting active keys and rejects new keys when full", async () => {
+test("defect 2: rate-limit counters update existing keys at capacity without evicting active keys and reject new keys when full", async () => {
   const limits = { ipDaily: 100, sessionDaily: 100, messageMinute: 2, handoffMinute: 5 };
-  const brokenRedis: ChatRedis = {
-    isReady: false,
-    withCommandOptions: () => ({ eval: async () => { throw new Error("down"); } }),
-  };
   const opts: ChatRateOptions = { prefix: `test-cap-${randomUUID()}:`, timezoneOffsetMs: 0 };
   const tBase = 1_760_000_000_000;
-  const warn = () => {};
 
-  // Fill fallback map to MAX_FALLBACK_KEYS (10,000) active minute keys.
+  // Fill the counter map to MAX_KEYS (10,000) active minute keys.
   for (let i = 0; i < 10_000; i++) {
     const ip = `10.${(i >> 16) & 255}.${(i >> 8) & 255}.${i & 255}`;
     const res = await admitChatRequest(
       { ip, session: `s-${i}`, action: "message", countDaily: false },
       limits,
       opts,
-      warn,
-      brokenRedis,
       tBase,
     );
     assert.equal(res, null, `expected key ${i} to be admitted while filling capacity`);
@@ -434,21 +406,21 @@ test("defect 2: rate-limit fallback updates existing keys at capacity without ev
 
   // Bring the oldest active key (ip-0) to its minute limit (2/2).
   assert.equal(
-    await admitChatRequest({ ip: "10.0.0.0", session: "s-0", action: "message", countDaily: false }, limits, opts, warn, brokenRedis, tBase + 100),
+    await admitChatRequest({ ip: "10.0.0.0", session: "s-0", action: "message", countDaily: false }, limits, opts, tBase + 100),
     null,
   );
   assert.ok(
-    (await admitChatRequest({ ip: "10.0.0.0", session: "s-0", action: "message", countDaily: false }, limits, opts, warn, brokenRedis, tBase + 200)) !== null,
+    (await admitChatRequest({ ip: "10.0.0.0", session: "s-0", action: "message", countDaily: false }, limits, opts, tBase + 200)) !== null,
     "ip-0 should be rate limited at 2/2",
   );
 
   // Updating another existing key (ip-1) at full capacity must succeed WITHOUT evicting ip-0.
   assert.equal(
-    await admitChatRequest({ ip: "10.0.0.1", session: "s-1", action: "message", countDaily: false }, limits, opts, warn, brokenRedis, tBase + 300),
+    await admitChatRequest({ ip: "10.0.0.1", session: "s-1", action: "message", countDaily: false }, limits, opts, tBase + 300),
     null,
   );
   assert.ok(
-    (await admitChatRequest({ ip: "10.0.0.0", session: "s-0", action: "message", countDaily: false }, limits, opts, warn, brokenRedis, tBase + 400)) !== null,
+    (await admitChatRequest({ ip: "10.0.0.0", session: "s-0", action: "message", countDaily: false }, limits, opts, tBase + 400)) !== null,
     "updating an existing key at capacity must not evict or reset the oldest active key",
   );
 
@@ -457,19 +429,17 @@ test("defect 2: rate-limit fallback updates existing keys at capacity without ev
     { ip: "198.51.100.250", session: "s-new", action: "message", countDaily: false },
     limits,
     opts,
-    warn,
-    brokenRedis,
     tBase + 500,
   );
-  assert.ok(rejectedNew !== null, "new key must be rejected when fallback map is full of active counters");
+  assert.ok(rejectedNew !== null, "new key must be rejected when the counter map is full of active counters");
   assert.ok(
-    (await admitChatRequest({ ip: "10.0.0.0", session: "s-0", action: "message", countDaily: false }, limits, opts, warn, brokenRedis, tBase + 600)) !== null,
+    (await admitChatRequest({ ip: "10.0.0.0", session: "s-0", action: "message", countDaily: false }, limits, opts, tBase + 600)) !== null,
     "rejecting a new key at capacity must not evict active counters",
   );
 
   // Once the 10,000 keys expire, expired entries are pruned first and the new key is admitted.
   assert.equal(
-    await admitChatRequest({ ip: "198.51.100.250", session: "s-new", action: "message", countDaily: false }, limits, opts, warn, brokenRedis, tBase + 61_000),
+    await admitChatRequest({ ip: "198.51.100.250", session: "s-new", action: "message", countDaily: false }, limits, opts, tBase + 61_000),
     null,
   );
 });
@@ -748,7 +718,6 @@ function makeHandoffRuntime(t: TestContext, opts: {
     },
   );
   return {
-    redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
     llm: {
       model: "none",
       stream: async () => (async function* () {})(),
@@ -1190,7 +1159,6 @@ test("direct runAiTurn pins its session epoch across 10001 unrelated bumps and r
   resetTables();
   db.run("INSERT INTO chat_sessions (id, channel, locale, mode) VALUES (?, 'telegram', 'en', 'ai')", sid);
   useFixture({
-    redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
     llm: {
       model: "fake-llm",
       async stream() {
@@ -1394,7 +1362,7 @@ test("throwing logger.error does not prevent registering pendingPost or pendingW
   }
 });
 
-test("a left notice whose post outlived the presence lock is recorded but never posted again", async (t) => {
+test("a left notice whose post outlived the notice time limit is recorded but never posted again", async (t) => {
   const sessionId = "sess-lock-timeout-left";
   const sessions = dbSessions([
     [sessionId, { mode: "human", away_notice: null, handoff_thread: "thread-lock-timeout" }],
@@ -1417,7 +1385,7 @@ test("a left notice whose post outlived the presence lock is recorded but never 
     await startPresence({ error: () => {}, warn: () => {} } as any);
     t.mock.timers.tick(60_000); // the customer has been away a minute: "left" is posted, and the post hangs
     await firstPostStarted.promise;
-    t.mock.timers.tick(30_000); // the presence lock times out while the post is in flight
+    t.mock.timers.tick(30_000); // the notice's time limit runs out while the post is in flight
     await flushAsync();
     await returnIdle(); // the retry sweep runs while the first post is still in flight
     finishFirstPost(); // the first post went through after all

@@ -75,7 +75,7 @@ async function withDatabase(run: (databasePath: string) => Promise<void>) {
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 
-test("createChat without Redis serves the web routes through chat.fastify and reports events after commit", async () => {
+test("createChat serves the web routes through chat.fastify and reports events after commit", async () => {
   await withDatabase(async (databasePath) => {
     const events: ChatEvent[] = [];
     const posts: string[] = [];

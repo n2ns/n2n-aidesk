@@ -1,7 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import type { Chat } from "@n2ns/chat-core";
-import { chatContext, outsideSessionLock, presenceOf } from "@n2ns/chat-core/internal";
+import { chatContext, presenceOf } from "@n2ns/chat-core/internal";
 import type { Place } from "@n2ns/chat-core/store";
 import { isPermanentTelegramError, TelegramApiError, type SendPartsOptions, type TelegramBot } from "./bot.js";
 import { TELEGRAM_AGENT } from "./channel.js";
@@ -255,9 +255,7 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
           return current?.id === session.id ? closeFromTelegram(current, updateId) : false;
         });
         if (closed) {
-          outsideSessionLock(() => {
-            void presenceOf(ctx, session.channel)?.handedBack(session.id).catch((err) => log.error(err));
-          });
+          void presenceOf(ctx, session.channel)?.handedBack(session.id).catch((err) => log.error(err));
           publish(session.id, { type: "mode", mode: "ai" });
           notices.push(() => sendToTopic(threadId, msgNotices.closed));
         }
@@ -512,7 +510,6 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
               { ip: `tg:${chatId}`, session: session.id, action: "message", countDaily: false },
               limits,
               turnPlugin.rateLimit,
-              (warning) => log.warn(warning),
             );
             if (limited) {
               ctx.emit({ type: "rate_limited", sessionId: session.id, channel: "telegram", window: limited.window });
@@ -531,7 +528,6 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
             { ip: `tg:${chatId}`, session: session.id, action: "handoff", countDaily: false },
             limits,
             turnPlugin.rateLimit,
-            (warning) => log.warn(warning),
           );
           if (limited) {
             ctx.emit({ type: "rate_limited", sessionId: session.id, channel: "telegram", window: limited.window });
@@ -562,7 +558,6 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
         },
         limits,
         turnPlugin.rateLimit,
-        (warning) => log.warn(warning),
       );
       if (limited) {
         ctx.emit({ type: "rate_limited", sessionId: session.id, channel: "telegram", window: limited.window });
@@ -624,7 +619,6 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
 // For this package's tests: retries the due stored updates of a webhook now instead of on the next sweep.
 export const TELEGRAM_WEBHOOK_RETRY = Symbol.for("n2n-chat.telegram-webhook-retry");
 
-const LOCK_MINUTES = 5; // an update being handled is left alone for this long, unless the handler finishes
 const BASE_DELAY_MS = 2_000;
 const MAX_DELAY_MS = 5 * 60_000;
 const GIVE_UP_MS = 24 * 60 * 60_000;
@@ -641,6 +635,8 @@ export function webhookFor(chat: object, telegramSettings: TelegramChatSettings)
   const { handleSupportTopic, handlePrivateCustomer, isSecret, sendToChat, supportNotices, settings, shouldRemindMainArea, ctx, telegramStore } = handlers;
   let sweep: NodeJS.Timeout | undefined;
   let sweeping: Promise<void> | undefined;
+  // the stored updates being handled now: a second delivery of one of them is left alone
+  const handling = new Set<number>();
 
   async function dispatch(parsed: { updateId: number; message: TelegramMessage }, log: ChatLogger) {
     const { updateId, message: msg } = parsed;
@@ -677,27 +673,33 @@ export function webhookFor(chat: object, telegramSettings: TelegramChatSettings)
   // Handles a stored update once: a second delivery while it is being handled, or after it is done, does nothing.
   // received: the update as parsed from the request, used instead of the stored copy (which has NUL replaced)
   async function handleStored(updateId: number, log: ChatLogger, due: boolean, received?: ParsedUpdate) {
-    const claimed = await telegramStore.claimInbound(updateId, LOCK_MINUTES, due);
-    if (!claimed) return;
-    const parsed = received ?? parseWebhookUpdate(claimed.payload);
+    if (handling.has(updateId)) return;
+    handling.add(updateId);
     try {
-      if (parsed.kind === "message") await dispatch(parsed, log);
-      await telegramStore.finishInbound(updateId, claimed.attempts);
-    } catch (err) {
-      log.error(err);
-      const error = String((err as Error)?.message ?? err).slice(0, 200);
-      if (claimed.age_ms >= GIVE_UP_MS) {
-        if (await telegramStore.failInbound(updateId, error, claimed.attempts)) {
-          ctx.emit({ type: "inbound_failed", channel: "telegram", updateId: String(updateId), error });
+      const claimed = await telegramStore.claimInbound(updateId, due);
+      if (!claimed) return;
+      const parsed = received ?? parseWebhookUpdate(claimed.payload);
+      try {
+        if (parsed.kind === "message") await dispatch(parsed, log);
+        await telegramStore.finishInbound(updateId);
+      } catch (err) {
+        log.error(err);
+        const error = String((err as Error)?.message ?? err).slice(0, 200);
+        if (claimed.age_ms >= GIVE_UP_MS) {
+          if (await telegramStore.failInbound(updateId, error)) {
+            ctx.emit({ type: "inbound_failed", channel: "telegram", updateId: String(updateId), error });
+          }
+          return;
         }
-        return;
+        // Telegram's retry_after of a 429 replaces the backoff, as in the core outbox
+        const retryAfter = err instanceof TelegramApiError ? err.retryAfter : undefined;
+        const delay = typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter > 0
+          ? retryAfter * 1000
+          : Math.min(BASE_DELAY_MS * 2 ** Math.max(0, claimed.attempts - 1), MAX_DELAY_MS);
+        await telegramStore.retryInbound(updateId, delay / 1000, error);
       }
-      // Telegram's retry_after of a 429 replaces the backoff, as in the core outbox
-      const retryAfter = err instanceof TelegramApiError ? err.retryAfter : undefined;
-      const delay = typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter > 0
-        ? retryAfter * 1000
-        : Math.min(BASE_DELAY_MS * 2 ** Math.max(0, claimed.attempts - 1), MAX_DELAY_MS);
-      await telegramStore.retryInbound(updateId, delay / 1000, error, claimed.attempts);
+    } finally {
+      handling.delete(updateId);
     }
   }
 

@@ -50,8 +50,8 @@
       "types": "./dist/migrations.d.ts",
       "import": "./dist/migrations.js"
     },
-    "./migrations/0005_telegram.sql": "./migrations/0005_telegram.sql",
-    "./migrations/0006_telegram_inbound.sql": "./migrations/0006_telegram_inbound.sql"
+    "./migrations/0004_telegram.sql": "./migrations/0004_telegram.sql",
+    "./migrations/0005_telegram_inbound.sql": "./migrations/0005_telegram_inbound.sql"
   },
   "scripts": {
     "build": "tsc",

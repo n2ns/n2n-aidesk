@@ -247,74 +247,46 @@ export function createTelegramStore(db: ChatDatabase, hooks: { bumpSessionEpoch(
     );
   }
 
-  // Takes a pending update for handling unless it is being handled now (lease of lockMinutes).
-  // due: only when its retry is due (the sweeper); otherwise at once (a webhook delivery of the same update).
-  async function claimInbound(updateId: number, lockMinutes: number, due: boolean) {
+  // Takes a pending update for handling (the webhook keeps the updates being handled in memory, so one is not taken
+  // twice at the same time). due: only when its retry is due (the sweeper); otherwise at once (a webhook delivery).
+  async function claimInbound(updateId: number, due: boolean) {
     const now = Date.now();
     const row = db.get<{ payload: string; attempts: number; age_ms: number }>(
-      `UPDATE chat_telegram_inbound
-       SET attempts = attempts + 1, locked_until = ?1
-       WHERE telegram_update_id = ?2 AND status = 'pending'
-         AND (locked_until IS NULL OR locked_until < ?3)
-         AND (NOT ?4 OR next_attempt_at <= ?3)
+      `UPDATE chat_telegram_inbound SET attempts = attempts + 1
+       WHERE telegram_update_id = ?1 AND status = 'pending' AND (NOT ?2 OR next_attempt_at <= ?3)
        RETURNING payload, attempts, ?3 - created_at AS age_ms`,
-      now + lockMinutes * 60_000, updateId, now, due,
+      updateId, due, now,
     );
     return row && { payload: JSON.parse(row.payload) as unknown, attempts: row.attempts, age_ms: row.age_ms };
   }
 
   // The pending updates whose retry is due, oldest first (each is then claimed with claimInbound).
   async function dueInbound(limit: number) {
-    const now = Date.now();
     return db.all<{ telegram_update_id: number }>(
       `SELECT telegram_update_id FROM chat_telegram_inbound
-       WHERE status = 'pending' AND next_attempt_at <= ?1 AND (locked_until IS NULL OR locked_until < ?1)
-       ORDER BY next_attempt_at, telegram_update_id LIMIT ?2`,
-      now, limit,
+       WHERE status = 'pending' AND next_attempt_at <= ?
+       ORDER BY next_attempt_at, telegram_update_id LIMIT ?`,
+      Date.now(), limit,
     ).map((r) => r.telegram_update_id);
   }
 
-  async function finishInbound(updateId: number, attempts?: number) {
-    if (attempts !== undefined) {
-      db.run(
-        `UPDATE chat_telegram_inbound SET status = 'done', locked_until = NULL, last_error = NULL
-         WHERE telegram_update_id = ? AND status = 'pending' AND attempts = ?`,
-        updateId, attempts,
-      );
-      return;
-    }
-    db.run("UPDATE chat_telegram_inbound SET status = 'done', locked_until = NULL, last_error = NULL WHERE telegram_update_id = ?", updateId);
+  async function finishInbound(updateId: number) {
+    db.run("UPDATE chat_telegram_inbound SET status = 'done', last_error = NULL WHERE telegram_update_id = ?", updateId);
   }
 
-  async function retryInbound(updateId: number, delaySeconds: number, error: string, attempts?: number) {
-    const next = Date.now() + delaySeconds * 1000;
-    if (attempts !== undefined) {
-      db.run(
-        `UPDATE chat_telegram_inbound SET next_attempt_at = ?, locked_until = NULL, last_error = ?
-         WHERE telegram_update_id = ? AND status = 'pending' AND attempts = ?`,
-        next, error, updateId, attempts,
-      );
-      return;
-    }
+  async function retryInbound(updateId: number, delaySeconds: number, error: string) {
     db.run(
-      `UPDATE chat_telegram_inbound SET next_attempt_at = ?, locked_until = NULL, last_error = ?
-       WHERE telegram_update_id = ? AND status = 'pending'`,
-      next, error, updateId,
+      "UPDATE chat_telegram_inbound SET next_attempt_at = ?, last_error = ? WHERE telegram_update_id = ? AND status = 'pending'",
+      Date.now() + delaySeconds * 1000, error, updateId,
     );
   }
 
-  async function failInbound(updateId: number, error: string, attempts?: number) {
-    const { changes } = attempts !== undefined
-      ? db.run(
-        `UPDATE chat_telegram_inbound SET status = 'failed', locked_until = NULL, last_error = ?
-         WHERE telegram_update_id = ? AND status = 'pending' AND attempts = ?`,
-        error, updateId, attempts,
-      )
-      : db.run(
-        "UPDATE chat_telegram_inbound SET status = 'failed', locked_until = NULL, last_error = ? WHERE telegram_update_id = ? AND status = 'pending'",
-        error, updateId,
-      );
-    return changes === 1;
+  // Returns true when this call marked the update failed.
+  async function failInbound(updateId: number, error: string) {
+    return db.run(
+      "UPDATE chat_telegram_inbound SET status = 'failed', last_error = ? WHERE telegram_update_id = ? AND status = 'pending'",
+      error, updateId,
+    ).changes === 1;
   }
 
   return {

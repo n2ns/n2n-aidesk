@@ -190,7 +190,7 @@ test("item 1: NUL characters outside message.text are stored and the update is h
   assert.equal(s.sent.at(-1)?.text, TELEGRAM_NOTICES.en.humanNonText);
 });
 
-test("item 2: the first message and a concurrent redelivery of it after its lease ran out create one session and one AI answer", { timeout: 20_000 }, async (t) => {
+test("item 2: the first message and a concurrent redelivery of it while it is handled create one session and one AI answer", { timeout: 20_000 }, async (t) => {
   let llmCalls = 0;
   const started = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
@@ -210,8 +210,7 @@ test("item 2: the first message and a concurrent redelivery of it after its leas
   const update = s.privateMessage(2001, 601, { text: "first" });
   const first = s.post(update);
   await started.promise;
-  // the first handling's lease runs out while it waits for the model: a redelivery of the update takes it again
-  s.db.run("UPDATE chat_telegram_inbound SET locked_until = ?, next_attempt_at = ?", Date.now() - 1000, Date.now());
+  // a redelivery of the update arrives while the first handling waits for the model
   const retry = s.post(update);
   await new Promise((resolve) => setTimeout(resolve, 200));
   release.resolve();
@@ -411,23 +410,6 @@ test("item 9: onReady starts the retry sweep and onClose stops it", async (t) =>
   assert.equal(await status(9202), "pending", "no sweep after the app closed");
 });
 
-test("item 9: finishInbound and failInbound of an expired lease leave a newer attempt alone", async (t) => {
-  const s = await setup(t);
-  const { createTelegramStore } = await import("../dist/store.js");
-  const store = createTelegramStore(chatContext(s.chat).db, { bumpSessionEpoch: () => 1, emit: () => {} });
-  await store.storeInbound(9301, { update_id: 9301 });
-  assert.equal((await store.claimInbound(9301, 5, false))?.attempts, 1);
-  s.db.run("UPDATE chat_telegram_inbound SET locked_until = ?", Date.now() - 1000);
-  assert.equal((await store.claimInbound(9301, 5, false))?.attempts, 2);
-  await store.finishInbound(9301, 1);
-  assert.equal(await store.failInbound(9301, "stale", 1), false);
-  const row = s.db.get("SELECT status, last_error, locked_until > ? AS locked FROM chat_telegram_inbound", Date.now())!;
-  assert.deepEqual(row, { status: "pending", last_error: null, locked: 1 });
-  await store.finishInbound(9301, 2);
-  const done = s.db.get("SELECT status FROM chat_telegram_inbound")!;
-  assert.equal(done.status, "done");
-});
-
 test("item 9: a chat with only the customer role ignores support-group messages", async (t) => {
   const s = await setup(t, { agent: false });
   const sessionId = await s.humanSession(95);
@@ -438,4 +420,82 @@ test("item 9: a chat with only the customer role ignores support-group messages"
   assert.equal(rows.length, 0);
   assert.equal(await s.modeOf(sessionId), "human");
   assert.deepEqual(s.sent, []);
+});
+
+test("a webhook redelivery of an update the retry sweep is handling is skipped, so the update is handled once", { timeout: 20_000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  let llmCalls = 0;
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const s = await setup(t, {
+    llm: {
+      model: "fake",
+      async stream(request) {
+        llmCalls++;
+        started.resolve();
+        await release.promise;
+        const last = request.messages.at(-1)?.content ?? "";
+        return (async function* () { yield { type: "text" as const, text: `AI(${last})` }; })();
+      },
+      async json() { return { content: "{}", promptTokens: 0, completionTokens: 0 }; },
+    },
+  });
+  const update = s.privateMessage(9601, 961, { text: "swept" });
+  // a stored update whose earlier handling did not finish, due for its retry
+  s.db.run(
+    "INSERT INTO chat_telegram_inbound (telegram_update_id, payload, attempts, next_attempt_at) VALUES (?, ?, 1, ?)",
+    9601, JSON.stringify(update), Date.now() - 1000,
+  );
+  // the sweep takes the update and waits for the model
+  t.mock.timers.tick(5_000);
+  await started.promise;
+  // Telegram delivers the same update again meanwhile
+  const redelivery = s.post(update);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  release.resolve();
+  assert.equal((await redelivery).statusCode, 200);
+  // closing the app waits for the sweep in progress
+  await s.app.close();
+  assert.equal(llmCalls, 1);
+  assert.deepEqual(s.sent.filter((m) => m.chatId === 961).map((m) => m.text), ["AI(swept)"]);
+  const sessions = s.db.all("SELECT session_id FROM chat_telegram_customers WHERE telegram_chat_id = 961");
+  assert.equal(sessions.length, 1);
+  const messages = s.db.all("SELECT role, content FROM chat_messages WHERE session_id = ? ORDER BY id", sessions[0].session_id);
+  assert.deepEqual(messages, [{ role: "user", content: "swept" }, { role: "assistant", content: "AI(swept)" }]);
+  assert.equal(s.db.get("SELECT status FROM chat_telegram_inbound WHERE telegram_update_id = 9601")!.status, "done");
+});
+
+test("after a restart, the retry sweep of the new chat handles the stored updates that were not finished", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  // the first send to chat 971 fails
+  let failed = false;
+  const s = await setup(t, {
+    respond: (method, body) => method === "sendMessage" && body.chat_id === 971 && !failed && (failed = true)
+      ? new Response(JSON.stringify({ ok: false, error_code: 503, description: "Service Unavailable" }), { status: 503 })
+      : undefined,
+  });
+  const status = (id: number) => s.db.get<{ status: string }>("SELECT status FROM chat_telegram_inbound WHERE telegram_update_id = ?", id)!.status;
+  // an update whose handling failed (it waits for its retry) ...
+  assert.equal((await s.post(s.privateMessage(9701, 971, { text: "/start" }))).statusCode, 200);
+  // ... and one the stopped process had taken but not finished
+  s.db.run(
+    "INSERT INTO chat_telegram_inbound (telegram_update_id, payload, attempts) VALUES (?, ?, 1)",
+    9702, JSON.stringify(s.privateMessage(9702, 972, { text: "/start" })),
+  );
+  // the process stops before either is retried
+  await s.app.close();
+  assert.equal(status(9701), "pending");
+  assert.equal(status(9702), "pending");
+  assert.equal(s.sent.length, 0);
+
+  // a new process: a new chat on the same database file
+  const second = await s.start();
+  s.db.run("UPDATE chat_telegram_inbound SET next_attempt_at = ?", Date.now());
+  t.mock.timers.tick(5_000);
+  // closing the app waits for the sweep in progress
+  await second.app.close();
+  assert.equal(status(9701), "done");
+  assert.equal(status(9702), "done");
+  assert.deepEqual(s.sent.filter((m) => m.chatId === 971).map((m) => m.text), [TELEGRAM_BOT_TEXTS.welcome.en]);
+  assert.deepEqual(s.sent.filter((m) => m.chatId === 972).map((m) => m.text), [TELEGRAM_BOT_TEXTS.welcome.en]);
 });

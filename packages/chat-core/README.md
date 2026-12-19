@@ -1,6 +1,6 @@
 # `@n2ns/chat-core`
 
-Site-agnostic AI customer support core: conversations and messages, an OpenAI-compatible LLM client, single-turn AI orchestration, human handoff, per-session serialization, idle handback, rate limits (Redis or in-process), contact extraction, events and the channel interfaces. It knows no platform and no HTTP framework: customer channels such as [`@n2ns/chat-web`](../chat-web) and staff desks such as [`@n2ns/chat-telegram`](../chat-telegram) plug in through `createChat()`.
+Site-agnostic AI customer support core: conversations and messages, an OpenAI-compatible LLM client, single-turn AI orchestration, human handoff, per-session serialization, idle handback, in-memory rate limits, a limit on concurrent model requests, contact extraction, events and the channel interfaces. It knows no platform and no HTTP framework: customer channels such as [`@n2ns/chat-web`](../chat-web) and staff desks such as [`@n2ns/chat-telegram`](../chat-telegram) plug in through `createChat()`.
 
 ## Installation
 
@@ -16,14 +16,13 @@ The package ships compiled ESM (`.js` and `.d.ts` in `dist/`) and its SQL migrat
 
 Everything is stored in one SQLite file (Node's `node:sqlite`, WAL mode), given as `createChat({ databasePath })`; no database server is needed. Every storage function is one short transaction, and no transaction stays open while the model or a channel is awaited. Timestamps are stored as milliseconds since the Unix epoch and JSON values as text.
 
-`createChat` creates and upgrades the schema. SQL files live in [`migrations/`](./migrations): [`migrations/0001_core.sql`](./migrations/0001_core.sql) (`chat_sessions` and `chat_messages`), [`migrations/0002_forward_rejected.sql`](./migrations/0002_forward_rejected.sql) (`chat_messages.forward_rejected_at`, used by human-mode delivery retries), [`migrations/0003_deliveries.sql`](./migrations/0003_deliveries.sql) (`chat_deliveries`, the delivery outbox) and [`migrations/0004_web_streams.sql`](./migrations/0004_web_streams.sql) (`chat_web_streams`, open web chat windows). The files of the core and of the channel packages passed as `createChat({ migrations })` (for example `TELEGRAM_MIGRATIONS` from `@n2ns/chat-telegram/migrations`, `0005` and `0006`) share one numbering; `PRAGMA user_version` records the last file applied, and each newer file is applied in its own transaction. Pass every channel package's migrations the program can use, whether or not its channel is configured, so the numbering stays complete. Files are never edited after a release; changes come as new files numbered after the last one.
+`createChat` creates and upgrades the schema. SQL files live in [`migrations/`](./migrations): [`migrations/0001_core.sql`](./migrations/0001_core.sql) (`chat_sessions` and `chat_messages`), [`migrations/0002_forward_rejected.sql`](./migrations/0002_forward_rejected.sql) (`chat_messages.forward_rejected_at`, used by human-mode delivery retries), and [`migrations/0003_deliveries.sql`](./migrations/0003_deliveries.sql) (`chat_deliveries`, the delivery outbox). The files of the core and of the channel packages passed as `createChat({ migrations })` (for example `TELEGRAM_MIGRATIONS` from `@n2ns/chat-telegram/migrations`, `0004` and `0005`) share one numbering; `PRAGMA user_version` records the last file applied, and each newer file is applied in its own transaction. Pass every channel package's migrations the program can use, whether or not its channel is configured, so the numbering stays complete. Files are never edited after a release; changes come as new files numbered after the last one.
 
 ## Integration
 
 1. **Create the chat**: call `createChat()` from `@n2ns/chat-core` once per site (see [`examples/minimal.ts`](./examples/minimal.ts) in the source repository for a complete, typechecked starter; `examples/` is not included in the npm tarball). There is no global runtime: everything belongs to the returned `Chat`, so one process can run several chats.
    - `databasePath`: the SQLite file (created with its directory when missing). The chat opens it and `chat.stop()` closes it.
    - `migrations` (optional): the migration directories of channel packages (see Database).
-   - `redis` (`ChatRedis`, optional): Redis client exposing `isReady` and `withCommandOptions(...).eval(...)`. Without it, or while it is unavailable or errors, rate limits count in this process with the same minute and daily limits.
    - `llm` (`LlmClient`): Model client created via `createOpenAiClient()` from `@n2ns/chat-core` or a custom implementation.
    - `turn` (`TurnPlugin`): Site locale detection, rate-limit and contact rules, turn lifecycle hooks (`beforeModel`, `keepsPendingAction`, `modelRequest`, `selectCalls`, `finalize`, `failureNote`), and customer-facing notices. Every hook receives `turn.store`, the chat's storage functions (`addMessage`, `invalidateDraft`, `getSession`, ...); a hook that answers a turn itself stores messages through it. `turn.llm` is the chat's `LlmClient`, for hooks that make their own model requests (for example tool rounds).
      - `limitNotice(locale, rejection, settings)` must return a `LimitNotice` (`{ code: string; message: string }`). Use `code: "chat_rate_limit"` so `@n2ns/chat-widget` displays `message` directly on HTTP 429 responses.
@@ -33,6 +32,7 @@ Everything is stored in one SQLite file (Node's `node:sqlite`, WAL mode), given 
    - `agent` (optional; without it the chat is AI only: `requestHandoff` answers `unavailable`, a handoff the model asks for becomes a normal reply with one warning, and a failed turn answers 502 `The assistant is unavailable`): a factory `(chat) => AgentChannel` for the staff desk (`openThread`, `renameThread`, `post`, `postLocation`, optional `routes` and `purge`), such as `telegramAgent({ bot, supportChatId, webhook })` from `@n2ns/chat-telegram/agent`. A method that fails because the channel answered that nothing was posted (for example an API error response that rejected the request) throws an error with `notDelivered: true`; any other error, including one after part of the content was posted, counts as an unknown outcome. `isNotDelivered(err)` from `@n2ns/chat-core` reads the flag.
    - `customers` (optional): factories `(chat) => CustomerChannel` for the platforms customers write on, such as `webChannel()` from `@n2ns/chat-web`.
    - `retentionDays` (optional, default 365): the purge horizon.
+   - `maxConcurrentModelRequests` (optional, default 4): the most model requests (streams and JSON requests, those of plugin hooks through `turn.llm` included) running at once; the others wait their turn, first come first served. A stream holds its place until it ends or is closed.
    - `sessionLockTimeoutMs` (optional, default 120000): how long one session's serialized work may take (see Runtime Behavior and Limits).
    - `logger` (optional, default `console`): `{ error, warn }`.
    - `onEvent` (optional): receives events after the change they report is committed (see Events).
@@ -58,13 +58,13 @@ Everything is stored in one SQLite file (Node's `node:sqlite`, WAL mode), given 
 
 Every staff reply is written together with a row in `chat_deliveries` (one transaction), and the chat's worker sends it through the session's customer channel (`CustomerChannel.deliver`):
 
-- A session's messages go out in order: only its oldest pending row is taken; sessions never wait for each other (up to 4 deliveries at a time). A row whose sending was cut off by a stop is taken again after 5 minutes.
-- `deliver` gets `progress.sentParts` and reports `progress.onPart(n)`, so a long message resumes after the parts already sent. A call that has not finished after 2 minutes is given up (`progress.signal` aborts) and the row is retried with backoff, well before its 5-minute lease would let it be taken again.
+- The worker is a background task of the process. A session's messages go out in order: one row of a session at a time, its oldest pending row first; sessions never wait for each other (up to 4 deliveries at a time). The rows stay in the database, so after a restart the worker continues with the rows still pending.
+- `deliver` gets `progress.sentParts` and reports `progress.onPart(n)`, so a long message resumes after the parts already sent. A call that has not finished after 2 minutes is given up (`progress.signal` aborts) and the row is retried with backoff; parts a given-up call still reports are not recorded.
 - Errors are retried with backoff from 2 seconds doubling to 5 minutes, or after `DeliveryError.retryAfterSeconds` when the platform said so. A `DeliveryError` with `permanent: true`, or a row pending for 24 hours, becomes `failed`; the thread is told once with `HandoffPlugin.staff.deliveryFailed` (default: "The message was saved, but it could not be delivered to the customer.") and a `delivery_failed` event is sent. A delivered row sends `agent_reply_delivered`.
 
 ## Runtime Behavior and Limits
 
-- **One process**: one chat runs in one process on its own SQLite file. Work on a session is serialized by an in-process queue; background jobs (idle handback, purge) never overlap themselves, each run bounded (2 minutes, the purge 30 minutes; past it the job is aborted). `createChat({ sessionLockTimeoutMs })` (default 120000) bounds how long one session's work may take; past it the work is aborted, the session's next work may start and the request answers 502 (`The session is busy`).
+- **One process**: one chat runs in one process on its own SQLite file. Work on a session is serialized by an in-process queue, rate-limit counters are kept in memory (a restart resets them), and no shared service such as Redis is needed; background jobs (idle handback, purge) never overlap themselves, each run bounded (2 minutes, the purge 30 minutes; past it the job is aborted). `createChat({ sessionLockTimeoutMs })` (default 120000) bounds how long one session's work may take; past it the work is aborted, the session's next work may start and the request answers 502 (`The session is busy`).
 - **Customer messages** (`chat.customerMessage`): stored before they are forwarded in human mode. A `clientMessageId` makes retries safe: a delivered message is not forwarded again, a message the agent channel definitely did not post (`notDelivered: true`) is forwarded again without a second row, and an unknown outcome answers `code: "chat_delivery_unknown"` so the client resends under a new ID. The web protocol spells this out in `docs/protocol.md`.
 - **Daily limits**: AI-mode messages (including location shares, on web, Telegram, or custom customer channels) count against the client and session daily limits by default; human-mode messages and replies to an active contact prompt only use the minute allowance. `TurnPlugin.countsTowardDailyLimit({ channel, content, place, language })` (optional) can keep a turn out of the daily limits (for example exempting Telegram location shares while still counting web ones); when the hook is omitted, every AI-mode turn counts.
 - **Message IDs**: SQLite stores 64-bit integer IDs. The JavaScript API returns numbers, so IDs must remain within the safe integer range.
@@ -110,7 +110,7 @@ A customer channel has an `id` (stored in `chat_sessions.channel`), `capabilitie
 
 ## Shutdown
 
-`chat.stop()` (called on Fastify `onClose` when registered through `chat.fastify`) stops every channel (the web channel ends its open SSE responses), the idle sweep and the purge timer, waits for in-flight work and closes the database. A stopped chat cannot be started again. It does not close Redis, which the host owns:
+`chat.stop()` (called on Fastify `onClose` when registered through `chat.fastify`) stops every channel (the web channel ends its open SSE responses), the idle sweep and the purge timer, waits for in-flight work and closes the database. A stopped chat cannot be started again:
 
 ```ts
 await app.close();   // stops the chat (and closes its database) through its onClose hook
@@ -134,8 +134,8 @@ Optional pure functions and plugin factories so a host site can start with just 
 
 - `@n2ns/chat-core`: `createChat`, `createOpenAiClient`, `isNotDelivered`, `DeliveryError`, `DELIVERY_UNKNOWN`, `HANDOFF_UNAVAILABLE` and the public types
 - `@n2ns/chat-core/contact`, `events`, `helpers`, `llm`, `queue`, `rate-limit`, `store`, `types`
-- `@n2ns/chat-core/internal`: the internals of a `Chat` (`chatContext`, the session and job locks), the contract between the core and the n2n-chat channel packages only. It is not a public API: it may change in any release without notice or compatibility guarantees, so hosts and third-party code must not use it.
-- `@n2ns/chat-core/migrations/0001_core.sql`, `0002_forward_rejected.sql`, `0003_deliveries.sql`, `0004_web_streams.sql`
+- `@n2ns/chat-core/internal`: the internals of a `Chat` (`chatContext`, `withTimeLimit`), the contract between the core and the n2n-chat channel packages only. It is not a public API: it may change in any release without notice or compatibility guarantees, so hosts and third-party code must not use it.
+- `@n2ns/chat-core/migrations/0001_core.sql`, `0002_forward_rejected.sql`, `0003_deliveries.sql`
 
 ## Testing
 

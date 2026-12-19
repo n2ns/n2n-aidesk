@@ -403,7 +403,6 @@ test("createBasicTurnPlugin runs a full turn with only a system prompt and suppo
   };
 
   useFixture({
-    redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
     llm,
     turn: turnPlugin,
     handoff: createDefaultHandoffPlugin(),
@@ -559,7 +558,6 @@ test("createBasicTurnPlugin executes multi-round ToolProvider calls with native 
   });
 
   useFixture({
-    redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
     llm: multiRoundLlm,
     turn: turnPlugin,
     handoff: createDefaultHandoffPlugin(),
@@ -622,7 +620,6 @@ test("createBasicTurnPlugin executes multi-round ToolProvider calls with native 
     maxToolRounds: 2,
   });
   useFixture({
-    redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
     llm: infiniteToolLlm,
     turn: cappedPlugin,
     handoff: createDefaultHandoffPlugin(),
@@ -680,7 +677,6 @@ test("createBasicTurnPlugin executes multi-round ToolProvider calls with native 
     toolProvider: failingProvider,
   });
   useFixture({
-    redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
     llm: errorRecoverLlm,
     turn: errPlugin,
     handoff: createDefaultHandoffPlugin(),
@@ -727,7 +723,6 @@ test("createBasicTurnPlugin executes multi-round ToolProvider calls with native 
     toolProvider: listFailProvider,
   });
   useFixture({
-    redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
     llm: listFailLlm,
     turn: listFailPlugin,
     handoff: createDefaultHandoffPlugin(),
@@ -848,7 +843,6 @@ test("independent review findings 2, 3, 4 in createBasicTurnPlugin", async () =>
     toolProvider: schemaProvider,
   });
   useFixture({
-    redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
     llm: schemaLlm,
     turn: schemaPlugin,
     handoff: createDefaultHandoffPlugin(),
@@ -905,7 +899,6 @@ test("independent review findings 2, 3, 4 in createBasicTurnPlugin", async () =>
     toolProvider: listFailingProvider,
   });
   useFixture({
-    redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
     llm: hallucinatingLlm,
     turn: listFailPlugin,
     handoff: createDefaultHandoffPlugin(),
@@ -969,7 +962,6 @@ test("independent review findings 2, 3, 4 in createBasicTurnPlugin", async () =>
     maxToolCallsPerRound: 2,
   });
   useFixture({
-    redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
     llm: batchLlm,
     turn: batchPlugin,
     handoff: createDefaultHandoffPlugin(),
@@ -1041,7 +1033,6 @@ test("independent review findings 2, 3, 4 in createBasicTurnPlugin", async () =>
     toolTimeoutMs: 40,
   });
   useFixture({
-    redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
     llm: timeoutLlm,
     turn: timeoutPlugin,
     handoff: createDefaultHandoffPlugin(),
@@ -1098,7 +1089,6 @@ test("independent review findings 2, 3, 4 in createBasicTurnPlugin", async () =>
     toolProvider: hugeErrProvider,
   });
   useFixture({
-    redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
     llm: hugeErrLlm,
     turn: hugeErrPlugin,
     handoff: createDefaultHandoffPlugin(),
