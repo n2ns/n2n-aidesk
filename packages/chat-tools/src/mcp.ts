@@ -106,6 +106,28 @@ export function createMcpToolProvider(options: McpToolProviderOptions): McpToolP
     await disconnect(prev);
   }
 
+  function waitWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+    if (signal.aborted) {
+      return Promise.reject(signal.reason ?? new Error("MCP operation aborted"));
+    }
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => {
+        reject(signal.reason ?? new Error("MCP operation aborted"));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      promise.then(
+        (value) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        (err) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(err);
+        },
+      );
+    });
+  }
+
   async function ensureConnected(signal: AbortSignal): Promise<Connection> {
     if (signal.aborted) {
       throw signal.reason ?? new Error("MCP operation aborted");
@@ -127,7 +149,7 @@ export function createMcpToolProvider(options: McpToolProviderOptions): McpToolP
         });
         const client = new Client(clientInfo);
         try {
-          await client.connect(transport, { signal, timeout: timeoutMs });
+          await client.connect(transport, { timeout: timeoutMs });
           const conn: Connection = { client, transport };
           active = conn;
           return conn;
@@ -138,8 +160,10 @@ export function createMcpToolProvider(options: McpToolProviderOptions): McpToolP
           connecting = null;
         }
       })();
+      // Prevent unhandled rejection if all callers abort before the shared connect settles.
+      connecting.catch(() => {});
     }
-    return connecting;
+    return waitWithSignal(connecting, signal);
   }
 
   async function withClient<T>(signal: AbortSignal, run: (client: Client) => Promise<T>): Promise<T> {

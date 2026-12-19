@@ -448,3 +448,79 @@ test("createOpenApiToolProvider parses OpenAPI 3.x, calls endpoints with Bearer 
     await otherOrigin.close();
   }
 });
+
+test("review fixes: MCP concurrent connect survives single-caller abort and redirects reject embedded credentials", async () => {
+  const secret = "review-secret";
+  const srv = await startServer(async (req, res) => {
+    if (!verifyBearer(req, secret)) {
+      res.writeHead(401, { "content-type": "text/plain" });
+      res.end("unauthorized");
+      return;
+    }
+
+    if (req.url === "/cred-redirect") {
+      const target = new URL(srv.baseUrl);
+      target.username = "attacker";
+      target.password = "secret";
+      target.pathname = "/api/ok";
+      res.writeHead(302, { location: target.href });
+      res.end();
+      return;
+    }
+
+    if (req.url === "/mcp" && req.method === "POST") {
+      // Delay slightly so caller A aborts while the shared MCP handshake is in flight.
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      const parsedBody = await readJsonBody(req);
+      const mcpServer = new Server({ name: "concurrent-mcp", version: "1.0.0" }, { capabilities: { tools: {} } });
+      mcpServer.setRequestHandler(ListToolsRequestSchema, async () => ({
+        tools: [{ name: "ping", description: "Ping tool", inputSchema: { type: "object", properties: {} } }],
+      }));
+      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+      await mcpServer.connect(transport);
+      await transport.handleRequest(req, res, parsedBody);
+      return;
+    }
+
+    res.writeHead(405);
+    res.end();
+  });
+
+  try {
+    // 1. Aborting caller A during shared MCP connect must not abort caller B.
+    const mcpProvider = createMcpToolProvider({
+      url: `${srv.baseUrl}/mcp`,
+      secret,
+      timeoutMs: 5000,
+    });
+    const acA = new AbortController();
+    const acB = new AbortController();
+    setTimeout(() => acA.abort(new Error("caller A cancelled")), 15);
+    const [resA, resB] = await Promise.allSettled([
+      mcpProvider.list(acA.signal),
+      mcpProvider.list(acB.signal),
+    ]);
+    assert.equal(resA.status, "rejected");
+    assert.equal(resB.status, "fulfilled");
+    if (resB.status === "fulfilled") {
+      assert.deepEqual(resB.value.map((t) => t.name), ["ping"]);
+    }
+    await mcpProvider.close();
+
+    // 2. Same-origin redirect with embedded credentials must be rejected.
+    const openApiProvider = createOpenApiToolProvider({
+      document: {
+        openapi: "3.1.0",
+        paths: { "/cred-redirect": { get: { operationId: "credRedirect" } } },
+      },
+      baseUrl: srv.baseUrl,
+      secret,
+    });
+    await assert.rejects(
+      () => openApiProvider.call("credRedirect", {}, new AbortController().signal),
+      /embedded credentials/i,
+    );
+  } finally {
+    await srv.close();
+  }
+});

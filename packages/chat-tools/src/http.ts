@@ -28,6 +28,9 @@ export function validateOriginUrl(rawUrl: string, label: string): URL {
 }
 
 export function assertSameOrigin(target: URL, allowedOrigin: string, label: string): void {
+  if (target.username || target.password) {
+    throw new Error(`${label} must not contain embedded credentials`);
+  }
   if (target.protocol !== "https:" && !(target.protocol === "http:" && isLoopbackHost(target.hostname))) {
     throw new Error(`${label} protocol "${target.protocol}" is not allowed`);
   }
