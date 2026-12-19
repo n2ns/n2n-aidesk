@@ -98,7 +98,7 @@ interface AgentChannel {
 
 - The six branches on `channel === "telegram"` in the core become capability checks; a session whose channel the chat does not have gets no capabilities.
 - Idle handback is a rule for every channel and stays in the core: `chat.start()` runs a sweep every minute that gives human sessions of any channel, idle for `idleMinutes`, back to the AI and tells the thread (`handback_idle`). Only the left/back/not-there notices and the SSE stream counts belong to `chat-web`.
-- The web channel's `deliver` publishes the event (see Multiple processes); the message is already stored, so it never fails.
+- The web channel's `deliver` tells the open streams of every process (see Multiple processes) and returns once the `NOTIFY` is sent; the message is already stored. A failed `NOTIFY` fails the delivery, so the row stays pending and is retried with the backoff below.
 - Inbound calls from channels go through `Chat`: `chat.customerMessage(…)` (a customer wrote), `chat.requestHandoff(…)`, `chat.agentReply(thread, text, idempotencyKey)`, `chat.closeHuman(thread)`. These run serialized per session.
 
 ## Delivery outbox
@@ -129,7 +129,7 @@ All coordination uses PostgreSQL:
 | Concern | Mechanism |
 |---|---|
 | Per-session serialization | an in-process queue per session first, then a connection from `db.connect()` holding `pg_advisory_lock(hashtextextended('n2n-chat:' \|\| session_id, 0))`; every query of the serialized work runs on that connection in autocommit (writes are visible at once, a failure keeps what was stored); the lock is released in `finally`, and a failed or empty unlock destroys the connection (`release(true)`); past `sessionLockTimeoutMs` (default 120 s) the connection is destroyed, which releases the lock, and the request answers 502 |
-| New message → open SSE streams | `NOTIFY n2n_chat, '<session_id>:<message_id>'` (a mode change: `'<session_id>:mode'`); each process `LISTEN`s on one connection and its streams read the new rows from the database; a process delivers its own changes to its streams directly and skips their echo |
+| New message → open SSE streams | `NOTIFY n2n_chat, '<session_id>:<message_id>'` (a mode change: `'<session_id>:mode'`); each process `LISTEN`s on one connection; a process delivers its own changes to its streams directly and skips their echo. A message notification is only a hint: on it (and every 25 s, and after `LISTEN` reconnects) a stream reads the staff messages after its last id whose delivery is `sent` (or that have no delivery row), plus the notified one being delivered, in id order. As the outbox delivers a session's rows strictly in order, a stream never shows a message before an earlier one, whichever process delivered them |
 | Delivery and purge jobs | `FOR UPDATE SKIP LOCKED` / `pg_try_advisory_lock` so one process does each job at a time |
 | Web presence | `chat_web_streams(session_id, process_id, streams, seen_at)`, refreshed every 15 s by each process; a customer is away when no row is newer than 45 s; each notice of a session is checked, posted and recorded under the session's presence lock (`pg_advisory_lock` on `'n2n-chat:presence:' \|\| session_id`); the sweep for sessions whose windows vanished runs under `pg_try_advisory_lock` |
 | Rate limits | Redis when configured (shared); otherwise per-process counters |

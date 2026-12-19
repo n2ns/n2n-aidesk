@@ -21,9 +21,10 @@ export function webChannel(options: WebChannelOptions = {}) {
       [WEB_INTERNALS]: { presence, routes },
       id,
       capabilities: { presence: true, asksContactBeforeHandoff: true },
-      // the message is already stored: open chat windows get it now, the others when they reconnect
+      // the message is already stored: tell the open chat windows of every process, which read it from the database
+      // (the others get it when they reconnect); a failed NOTIFY leaves the row pending, so the outbox retries
       deliver: async (target, message) => {
-        ctx.live.publish(target.sessionId, { type: "message", id: message.id, content: message.content });
+        await ctx.live.notify(target.sessionId, { type: "message", id: message.id });
       },
       presence: { handedOver: presence.watch, agentReplied: presence.agentReplied, handedBack: presence.handedBack },
       routes: (app) => routes.chatRoutes(app, options),

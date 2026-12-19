@@ -32,7 +32,8 @@ export type WebRoutes = ReturnType<typeof createWebRoutes>;
 export function createWebRoutes(chat: Chat, ctx: ChatContext, presence: WebPresence, channelId: string) {
   const streamsBySession = new Map<string, number>();
   const activeClosers = new Set<() => void>();
-  const { agentMessagesAfter, getSession, listPublicMessages } = ctx.store;
+  const { agentMessagesAfter, deliveredAgentMessagesAfter, getSession, listPublicMessages } = ctx.store;
+  const streamReads = new Set<() => void>();
   const { streamClosed, streamOpened } = presence;
   const subscribe = ctx.live.subscribe;
 
@@ -239,20 +240,74 @@ export function createWebRoutes(chat: Chat, ctx: ChatContext, presence: WebPrese
           reply.raw.once("drain", release);
         });
       };
-      const send = (e: LiveEvent) => {
-        if (e.type === "message") {
-          if (e.id <= lastSeen) return;
-          write(`id: ${e.id}\nevent: message\ndata: ${JSON.stringify({ content: e.content })}\n\n`);
-          lastSeen = e.id;
-        } else write(`event: mode\ndata: ${JSON.stringify({ mode: e.mode })}\n\n`);
+      const sendMessage = (m: { id: number; content: string }) => {
+        if (m.id <= lastSeen) return;
+        write(`id: ${m.id}\nevent: message\ndata: ${JSON.stringify({ content: m.content })}\n\n`);
+        lastSeen = m.id;
       };
-      // Subscribe before the first snapshot so mode changes during lookup are not lost.
-      let pending: LiveEvent[] | null = [];
-      const unsubscribe = subscribe(id, (event) => {
-        if (pending && pending.length >= AGENT_PAGE_SIZE) reply.raw.destroy();
-        else if (pending) pending.push(event);
-        else send(event);
-      }, () => lastSeen);
+      const sendMode = (mode: "ai" | "human") => { write(`event: mode\ndata: ${JSON.stringify({ mode })}\n\n`); };
+      // Live events run one after another in arrival order. A "message" event is only a hint: the stream reads the
+      // delivered staff messages after lastSeen from the database, so a message delivered by another process whose
+      // NOTIFY arrives late is still shown before newer ones.
+      const inFlight = new Set<number>();
+      const tasks: (() => Promise<void>)[] = [];
+      let lastTaskIsRead = false;
+      let running = false;
+      let started = false;
+      const readDelivered = async () => {
+        for (;;) {
+          if (streamClosedFlag || reply.raw.destroyed) return;
+          const page = await deliveredAgentMessagesAfter(id, lastSeen, [...inFlight].filter((n) => n > lastSeen));
+          for (const m of page) {
+            if (streamClosedFlag || reply.raw.destroyed) return;
+            if (draining) await draining;
+            sendMessage(m);
+          }
+          for (const n of inFlight) if (n <= lastSeen) inFlight.delete(n);
+          if (page.length < AGENT_PAGE_SIZE) return;
+        }
+      };
+      const runTasks = async () => {
+        if (running || !started) return;
+        running = true;
+        try {
+          while (tasks.length && !streamClosedFlag && !reply.raw.destroyed) {
+            const task = tasks.shift()!;
+            if (!tasks.length) lastTaskIsRead = false;
+            if (draining) await draining;
+            await task();
+          }
+        } catch (error) {
+          request.log.error(error);
+          closeStream();
+        } finally {
+          running = false;
+        }
+      };
+      const queueRead = () => {
+        if (!lastTaskIsRead) {
+          tasks.push(readDelivered);
+          lastTaskIsRead = true;
+        }
+        void runTasks();
+      };
+      const onEvent = (event: LiveEvent) => {
+        if (tasks.length >= AGENT_PAGE_SIZE) {
+          reply.raw.destroy();
+          return;
+        }
+        if (event.type === "mode") {
+          const mode = event.mode;
+          tasks.push(async () => { sendMode(mode); });
+          lastTaskIsRead = false;
+          void runTasks();
+          return;
+        }
+        if (event.type === "message") inFlight.add(event.id);
+        queueRead();
+      };
+      // Subscribe before the first snapshot so changes during lookup are not lost; they run after the backlog.
+      const unsubscribe = subscribe(id, onEvent);
       reply.raw.once("close", unsubscribe);
       let session;
       try {
@@ -278,9 +333,11 @@ export function createWebRoutes(chat: Chat, ctx: ChatContext, presence: WebPrese
       openEventStream(reply);
       streamsBySession.set(id, count + 1);
       streamOpened(session.id);
+      // the heartbeat also reads again, for notifications lost while a process was disconnected
       const heartbeat = setInterval(() => {
         if (!streamClosedFlag && !reply.raw.destroyed && !reply.raw.writableEnded) {
           if (!draining) write(": ping\n\n");
+          queueRead();
         }
       }, HEARTBEAT_MS);
       const cleanup = () => {
@@ -291,6 +348,7 @@ export function createWebRoutes(chat: Chat, ctx: ChatContext, presence: WebPrese
         if (remaining) streamsBySession.set(id, remaining);
         else streamsBySession.delete(id);
         instanceStreams.delete(closeStream);
+        streamReads.delete(queueRead);
         clearInterval(heartbeat);
         unsubscribe();
         streamClosed(session.id);
@@ -302,52 +360,41 @@ export function createWebRoutes(chat: Chat, ctx: ChatContext, presence: WebPrese
         }
       };
       instanceStreams.add(closeStream);
+      streamReads.add(queueRead);
       reply.raw.off("close", unsubscribe);
       reply.raw.once("close", cleanup);
-      if (session.mode === "human") send({ type: "mode", mode: "human" });
-      // Merge live events into the paged backlog without advancing the cursor
-      // past an unread page. Announce AI mode after offline agent messages.
-      let announceAi = session.mode === "ai";
+      if (session.mode === "human") sendMode("human");
+      // the backlog: every staff message after the cursor, then AI mode after offline staff messages
       try {
         while (!streamClosedFlag && !reply.raw.destroyed) {
           const page = await agentMessagesAfter(session.id, lastSeen);
           for (const m of page) {
             if (streamClosedFlag || reply.raw.destroyed) return;
-            const firstLive = pending.find(event => event.type === "message");
-            if (firstLive && firstLive.id <= m.id) {
-              if (draining) await draining;
-              if (announceAi) send({ type: "mode", mode: "ai" });
-              announceAi = false;
-              while (pending.length) {
-                const event = pending[0];
-                if (event.type === "message" && event.id > m.id) break;
-                if (draining) await draining;
-                send(pending.shift()!);
-              }
-            }
             if (draining) await draining;
-            send({ type: "message", id: m.id, content: m.content });
+            sendMessage(m);
           }
           if (page.length < AGENT_PAGE_SIZE) break;
         }
         if (draining) await draining;
         if (streamClosedFlag || reply.raw.destroyed) return;
-        if (announceAi) send({ type: "mode", mode: "ai" });
-        while (pending.length || draining) {
-          if (draining) await draining;
-          if (streamClosedFlag || reply.raw.destroyed) return;
-          if (pending.length) send(pending.shift()!);
-        }
+        if (session.mode === "ai") sendMode("ai");
       } catch (error) {
         request.log.error(error);
         closeStream();
         return;
       }
-      pending = null;
+      started = true;
+      await runTasks();
     });
   }
 
-  return { chatRoutes, closeStreams };
+  // Every open stream of this channel reads its delivered staff messages again (the heartbeat does it per stream).
+  async function resyncStreams() {
+    for (const read of [...streamReads]) read();
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+
+  return { chatRoutes, closeStreams, resyncStreams };
 }
 
 function parseLastEventId(header: string | string[] | undefined): number | undefined {

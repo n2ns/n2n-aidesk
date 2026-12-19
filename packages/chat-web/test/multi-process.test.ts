@@ -202,6 +202,93 @@ test("two chat processes on one database: SSE across processes, serialized sessi
       assert.deepEqual([...delivered].sort((x, y) => x - y), [...ids].sort((x, y) => x - y));
     });
 
+    await t.test("an SSE stream gets every staff message in order when two processes deliver them (B 9, A 10)", async () => {
+      const sessionId = randomUUID();
+      await admin.query(
+        "INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since, away_notice) VALUES ($1, 'web', 'en', 'human', 'order-thread', now(), 'left')",
+        [sessionId],
+      );
+      const webOf = (chat: Chat) => chatContext(chat).customers.get("web")!;
+      const ctxA = chatContext(a);
+      const ctxB = chatContext(b);
+      await ctxA.outbox.stop();
+      await ctxB.outbox.stop();
+      try {
+        const first = await a.agentReply("order-thread", "Message nine");
+        const second = await a.agentReply("order-thread", "Message ten");
+        assert.equal(first.kind, "stored");
+        assert.equal(second.kind, "stored");
+        const nine = first.kind === "stored" ? first.messageId : 0;
+        const ten = second.kind === "stored" ? second.messageId : 0;
+        const controller = new AbortController();
+        const stream = await fetch(`${urlA}/chat/${sessionId}/events?after=${nine - 1}`, { signal: controller.signal });
+        const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
+        let text = "";
+        const readUntil = async (needle: string) => {
+          while (!text.includes(needle)) {
+            const chunk = await reader.read();
+            if (chunk.done) throw new Error("stream ended");
+            text += chunk.value;
+          }
+        };
+        // the backlog shows both; read past it, then deliver two newer ones across processes
+        await readUntil("Message ten");
+        const r11 = await a.agentReply("order-thread", "Message eleven");
+        const r12 = await a.agentReply("order-thread", "Message twelve");
+        const eleven = r11.kind === "stored" ? r11.messageId : 0;
+        const twelve = r12.kind === "stored" ? r12.messageId : 0;
+        assert.ok(ten < eleven && eleven < twelve);
+        // B has delivered 11 (its row is sent), and A delivers 12 at once
+        await admin.query("UPDATE chat_deliveries SET status = 'sent' WHERE message_id = $1", [eleven]);
+        const progress = { sentParts: 0, onPart: async () => {} };
+        await Promise.all([
+          webOf(b).deliver({ sessionId }, { id: eleven, content: "Message eleven" }, progress),
+          webOf(a).deliver({ sessionId }, { id: twelve, content: "Message twelve" }, progress),
+        ]);
+        await readUntil("Message twelve");
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        const order = [...text.matchAll(/^id: (\d+)$/gm)].map((m) => Number(m[1]));
+        assert.deepEqual(order, [nine, ten, eleven, twelve]);
+        controller.abort();
+        await reader.cancel().catch(() => {});
+      } finally {
+        await admin.query("UPDATE chat_deliveries SET status = 'sent' WHERE session_id = $1", [sessionId]);
+        ctxA.outbox.start();
+        ctxB.outbox.start();
+      }
+    });
+
+    await t.test("a staff message whose NOTIFY was lost reaches the stream through the periodic re-query", async () => {
+      const sessionId = randomUUID();
+      await admin.query(
+        "INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since, away_notice) VALUES ($1, 'web', 'en', 'human', 'lost-thread', now(), 'left')",
+        [sessionId],
+      );
+      const controller = new AbortController();
+      const stream = await fetch(`${urlA}/chat/${sessionId}/events`, { signal: controller.signal });
+      const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
+      let text = "";
+      const readUntil = async (needle: string) => {
+        while (!text.includes(needle)) {
+          const chunk = await reader.read();
+          if (chunk.done) throw new Error("stream ended");
+          text += chunk.value;
+        }
+      };
+      await readUntil('"human"');
+      // another process stored and delivered a message, but its NOTIFY never arrived
+      const { rows: [m] } = await admin.query<{ id: string }>(
+        "INSERT INTO chat_messages (session_id, role, content) VALUES ($1, 'agent', 'Lost notify') RETURNING id::text",
+        [sessionId],
+      );
+      await admin.query("INSERT INTO chat_deliveries (session_id, message_id, channel, status) VALUES ($1, $2, 'web', 'sent')", [sessionId, m.id]);
+      const routes = (chatContext(a).customers.get("web") as any)[WEB_INTERNALS].routes;
+      await routes.resyncStreams();
+      await readUntil("Lost notify");
+      controller.abort();
+      await reader.cancel().catch(() => {});
+    });
+
     await t.test("a customer who left is reported once although both processes look", async () => {
       const sessionId = randomUUID();
       await admin.query(
@@ -454,6 +541,62 @@ test("review-fix 4: refreshStreams does not resurrect a session closed while hea
     const { rows } = await pool.query("SELECT * FROM chat_web_streams WHERE session_id = $1", [s]);
     assert.equal(rows.length, 0, "in-flight refreshStreams must not resurrect a closed session row");
     await chat.stop();
+  } finally {
+    await pool.end();
+    await admin.query(`DROP SCHEMA ${schema} CASCADE`);
+    await admin.end();
+  }
+});
+
+test("a web delivery whose NOTIFY fails stays pending and is retried", { skip: !dbUrl, timeout: 10_000 }, async () => {
+  const schema = `nf_${randomUUID().replace(/-/g, "")}`;
+  const admin = new pg.Pool({ connectionString: dbUrl });
+  await admin.query(`CREATE SCHEMA ${schema}`);
+  const pool = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
+  try {
+    for (const name of ["0001_core.sql", "0002_forward_rejected.sql", "0003_deliveries.sql", "0004_web_streams.sql"]) {
+      await pool.query(readFileSync(new URL(`../../chat-core/migrations/${name}`, import.meta.url), "utf8"));
+    }
+    let failNotify = true;
+    const wrappedPool = {
+      query: async (text: string, values?: unknown[]) => {
+        if (failNotify && text.includes("pg_notify") && String(values?.[1]).match(/:\d+$/)) throw new Error("notify failed");
+        return pool.query(text, values);
+      },
+      connect: () => pool.connect(),
+    };
+    const agent: AgentChannel = {
+      maxTitleLength: 80, openThread: async () => "t1", renameThread: async () => {},
+      post: async () => {}, postLocation: async () => {},
+    };
+    const llm: LlmClient = {
+      model: "fake",
+      stream: async () => (async function* () {})(),
+      json: async () => ({ content: "{}", promptTokens: 0, completionTokens: 0 }),
+    };
+    const chat = createChat({
+      db: wrappedPool as any, llm, turn: turnPlugin(), handoff: handoffPlugin, agent: () => agent,
+      customers: [webChannel()], logger: { error: () => {}, warn: () => {} },
+    });
+    const sessionId = randomUUID();
+    await pool.query(
+      "INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since, away_notice) VALUES ($1, 'web', 'en', 'human', 'nf-thread', now(), 'left')",
+      [sessionId],
+    );
+    await chat.start();
+    try {
+      assert.equal((await chat.agentReply("nf-thread", "Hello")).kind, "stored");
+      const row = async () => (await pool.query("SELECT status, attempts, last_error FROM chat_deliveries WHERE session_id = $1", [sessionId])).rows[0];
+      await waitFor(async () => (await row()).last_error === "notify failed");
+      assert.equal((await row()).status, "pending", "not marked sent while the NOTIFY failed");
+      failNotify = false;
+      await pool.query("UPDATE chat_deliveries SET next_attempt_at = now() WHERE session_id = $1", [sessionId]);
+      chatContext(chat).outbox.kick();
+      await waitFor(async () => (await row()).status === "sent");
+      assert.ok((await row()).attempts >= 2);
+    } finally {
+      await chat.stop();
+    }
   } finally {
     await pool.end();
     await admin.query(`DROP SCHEMA ${schema} CASCADE`);

@@ -103,7 +103,7 @@ data: {"content":"Hello, this is Anna from support."}
 ```
 
 - `mode` (no id): `"ai"` or `"human"`. On connect, a session in human mode gets `human` first; a session in AI mode gets `ai` after the staff messages it missed. Later mode changes follow as they happen.
-- `message` (id = the staff message's id): every staff message (role `agent`) after `after` / `Last-Event-ID`, oldest first, read from the database in pages of 100, then live ones as they are stored; each id is sent once per stream.
-- `: ping` comment every 25 seconds.
+- `message` (id = the staff message's id): every staff message (role `agent`) after `after` / `Last-Event-ID`, oldest first, read from the database in pages of 100; then, as the delivery worker of any process delivers them, the newer ones, always in id order (a message is never sent after a newer one); each id is sent once per stream.
+- `: ping` comment every 25 seconds; with it the stream reads the delivered staff messages again, so one whose notification was lost arrives within 25 seconds.
 
-The server closes the stream when it shuts down, when a write does not drain within one second, when a live event arrives while a write is still waiting to drain, or when more than 100 live events queue up while the backlog is being read. The client reconnects with `Last-Event-ID` (or `after`) to resume.
+The server closes the stream when it shuts down, when a write does not drain within one second, when a live event arrives while a write is still waiting to drain, or when more than 100 live events queue up unsent. The client reconnects with `Last-Event-ID` (or `after`) to resume.

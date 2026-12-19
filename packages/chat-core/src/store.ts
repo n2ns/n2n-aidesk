@@ -406,6 +406,21 @@ export function createStore(db: Queryable, hooks: { bumpSessionEpoch(sessionId: 
     return rows.map(numericId);
   }
 
+  // The staff messages after afterId that open chat windows may show, oldest first: those whose delivery was sent
+  // (or that have no delivery row), plus inFlight, the ones being delivered right now. The outbox delivers a
+  // session's rows strictly in order, so a message is never returned while an earlier one is still pending.
+  async function deliveredAgentMessagesAfter(sessionId: string, afterId: number, inFlight: readonly number[] = []) {
+    const { rows } = await db.query<MessageRow>(
+      `SELECT m.id::bigint AS id, m.role, m.content FROM chat_messages m
+       WHERE m.session_id = $1 AND m.role = 'agent' AND m.id > $2
+         AND (m.id = ANY($3::bigint[])
+           OR NOT EXISTS (SELECT 1 FROM chat_deliveries d WHERE d.message_id = m.id AND d.status <> 'sent'))
+       ORDER BY m.id LIMIT $4`,
+      [sessionId, afterId, [...inFlight], AGENT_PAGE_SIZE],
+    );
+    return rows.map(numericId);
+  }
+
   // Expire messages even in long-running chats. A ticket can outlive its chat.
   async function purge(retentionDays: number, channelPurges: readonly ChannelPurge[] = []) {
     await db.query(`UPDATE chat_sessions SET shared_location = NULL
@@ -417,5 +432,5 @@ export function createStore(db: Queryable, hooks: { bumpSessionEpoch(sessionId: 
         AND NOT EXISTS (SELECT FROM chat_messages WHERE session_id = s.id)`, [retentionDays]);
   }
 
-  return { ensureSession, sessionIdByThread, getSession, invalidateDraft, setMode, closeHumanSession, addAgentReply, addAssistantMessageIfAi, hasSessionMovedPast, setPendingHandoff, clearExpiredPendingHandoff, claimPendingHandoff, setCustomerContact, setThread, addMessage, priorForward, rejectForward, releaseForwardKey, bindForward, confirmForward, listHandoffMessages, listMessages, listRecentMessages, listPublicMessages, lastCompletedReply, agentMessagesAfter, purge };
+  return { ensureSession, sessionIdByThread, getSession, invalidateDraft, setMode, closeHumanSession, addAgentReply, addAssistantMessageIfAi, hasSessionMovedPast, setPendingHandoff, clearExpiredPendingHandoff, claimPendingHandoff, setCustomerContact, setThread, addMessage, priorForward, rejectForward, releaseForwardKey, bindForward, confirmForward, listHandoffMessages, listMessages, listRecentMessages, listPublicMessages, lastCompletedReply, agentMessagesAfter, deliveredAgentMessagesAfter, purge };
 }

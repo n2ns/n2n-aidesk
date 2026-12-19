@@ -1240,8 +1240,10 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
     await setThread(histId, "thr-hist");
     const sseEvents: ChatEvent[] = [];
     const unsub = subscribe(histId, (e) => sseEvents.push(e));
+    let staffMessageId = 0;
     try {
       const reply = await recordAgentReply(histId.toUpperCase(), "Hello from staff");
+      if (reply && "id" in reply) staffMessageId = reply.id;
       assert.ok(reply && "reopened" in reply && reply.reopened === true);
       await deliverNow();
       assert.equal(await closeHumanMode(histId.toUpperCase()), true);
@@ -1250,10 +1252,10 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
       unsub();
     }
     assert.deepEqual(
-      sseEvents.map((e) => (e.type === "mode" ? ["mode", e.mode] : ["message", e.content])),
+      sseEvents.map((e) => (e.type === "mode" ? ["mode", e.mode] : e.type === "message" ? ["message", e.id] : [e.type])),
       [
         ["mode", "human"],
-        ["message", "Hello from staff"],
+        ["message", staffMessageId],
         ["mode", "ai"],
       ],
     );
@@ -1467,7 +1469,7 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
       beforeQueryHook = async sql => {
         if (!sql.includes("role = 'agent'")) return;
         publish(id, { type: "mode", mode: "human" });
-        publish(id, { type: "message", id: next, content: "live" });
+        publish(id, { type: "message", id: next });
       };
       const response = await fetch(`${address}/chat/${id}/events`, {
         headers: { "x-test-drain": "1" }, signal: AbortSignal.timeout(3000),
@@ -1481,7 +1483,8 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
         text += chunk.value;
       }
       await reader.cancel();
-      assert.match(text, /"offline"[\s\S]*"ai"[\s\S]*"human"[\s\S]*"live"/);
+      // both staff messages were stored before the stream opened; the mode change during the backlog follows it
+      assert.match(text, /"offline"[\s\S]*"live"[\s\S]*"ai"[\s\S]*"human"/);
     });
     await t.test("SSE rejects a fourth concurrent stream", async () => {
       const url = `${address}/chat/${seqSessionId}/events`;
@@ -1558,8 +1561,10 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
         if (count === 1) {
           setTimeout(() => {
             publish(id, { type: "mode", mode: "human" });
-            publish(id, { type: "message", id: 999_999, content: "after-drain" });
-            setTimeout(() => { if (!raw.destroyed) raw.emit("drain"); }, 10);
+            void addMessage(id, "agent", "after-drain").then((messageId) => {
+              publish(id, { type: "message", id: messageId });
+              setTimeout(() => { if (!raw.destroyed) raw.emit("drain"); }, 10);
+            });
           }, 10);
           return false;
         }
