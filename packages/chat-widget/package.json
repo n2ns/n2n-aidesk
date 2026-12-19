@@ -1,14 +1,29 @@
 {
   "name": "@n2ns/chat-widget",
   "version": "0.1.0",
-  "private": true,
-  "license": "UNLICENSED",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/n2ns/n2n-chat.git",
+    "directory": "packages/chat-widget"
+  },
+  "homepage": "https://github.com/n2ns/n2n-chat/tree/main/packages/chat-widget#readme",
+  "bugs": {
+    "url": "https://github.com/n2ns/n2n-chat/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=24"
+  },
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "exports": {
     ".": {

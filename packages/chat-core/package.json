@@ -1,16 +1,28 @@
 {
   "name": "@n2ns/chat-core",
   "version": "0.1.0",
-  "private": true,
-  "license": "UNLICENSED",
-  "type": "module",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/n2ns/n2n-chat.git",
+    "directory": "packages/chat-core"
+  },
+  "homepage": "https://github.com/n2ns/n2n-chat/tree/main/packages/chat-core#readme",
+  "bugs": {
+    "url": "https://github.com/n2ns/n2n-chat/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "engines": {
     "node": ">=24"
   },
+  "type": "module",
   "files": [
     "dist",
     "migrations",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "exports": {
     "./contact": {

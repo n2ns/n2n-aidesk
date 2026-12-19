@@ -2,29 +2,15 @@
 
 Site-agnostic AI customer support core providing session and message storage, an OpenAI-compatible LLM client, single-turn AI orchestration, human handoff orchestration, per-session serialization, web presence and idle handback, Redis rate limiting, contact extraction, and Fastify chat/SSE routes.
 
-## Installation and Build
+## Installation
 
-Requires Node.js 24 or later. The host application must provide `fastify` (`^5.0.0`) and `pg` (`^8.0.0`):
-
-```bash
-npm ci
-npm run build
-```
-
-Compiled output is emitted to `dist/` (`.js` and `.d.ts`).
-
-Recommended installation in a host application is via a packed tarball (`npm pack`) or `npm install --install-links`:
+Requires Node.js 24 or later. Install the package together with its peer dependencies `fastify` (`^5.0.0`) and `pg` (`^8.0.0`):
 
 ```bash
-# Option 1: install from a packed tarball
-cd packages/chat-core && npm pack
-cd /path/to/host-app && npm install /path/to/n2n-chat/packages/chat-core/n2ns-chat-core-0.1.0.tgz
-
-# Option 2: install a local directory without symlinks
-cd /path/to/host-app && npm install --install-links ../path/to/packages/chat-core
+npm i @n2ns/chat-core fastify pg
 ```
 
-Avoid bare `file:` symlinks in host applications when possible: symlinks resolve dependencies from the package's own `node_modules`, which can cause duplicate `react` instances in frontend bundlers and conflicting `fastify` type declarations across packages.
+The package ships compiled ESM (`.js` and `.d.ts` in `dist/`) and its SQL migrations. Install `fastify` and `pg` once in the host application; linking the package from a local checkout (`file:` or `npm link`) resolves them from the checkout's own `node_modules` instead and can produce conflicting `fastify` type declarations.
 
 ## Database Migrations
 
@@ -114,15 +100,19 @@ await pool.end();        // 4. Close the PostgreSQL pool (and Redis client)
 
 ## Testing
 
-By default `npm test` runs the database-free unit tests. When `CHAT_CORE_TEST_DATABASE_URL` points to an empty PostgreSQL database, it also runs the full standalone integration tests against `migrations/0001_core.sql`:
+Run from the root of the [n2n-chat repository](https://github.com/n2ns/n2n-chat) after `npm ci`. By default `npm test` runs the database-free unit tests. When `CHAT_CORE_TEST_DATABASE_URL` points to an empty PostgreSQL database, it also runs the full standalone integration tests against `migrations/0001_core.sql`:
 
 ```bash
-npm run build
-npm run typecheck
-npm test
+npm run build -w packages/chat-core
+npm run typecheck -w packages/chat-core
+npm test -w packages/chat-core
 
 # Full standalone integration test against an empty database
 createdb chat_core_test
-CHAT_CORE_TEST_DATABASE_URL="postgres:///chat_core_test?host=/var/run/postgresql" npm test
+CHAT_CORE_TEST_DATABASE_URL="postgres:///chat_core_test?host=/var/run/postgresql" npm test -w packages/chat-core
 dropdb chat_core_test
 ```
+
+## License
+
+[Apache-2.0](./LICENSE)

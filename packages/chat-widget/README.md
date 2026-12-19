@@ -2,24 +2,15 @@
 
 Standalone React chat widget targeting the HTTP and SSE endpoints exposed by `@n2ns/chat-core` (`POST /chat`, `POST /chat/handoff`, `GET /chat/:sessionId/messages`, `GET /chat/:sessionId/events`). Ships with overridable CSS custom properties and does not depend on any specific frontend framework or i18n library.
 
-## Installation and Build
+## Installation
 
-The host application must provide `react` (`^19.0.0`) and `react-dom` (`^19.0.0`):
+Install the package with its peer dependencies `react` (`^19.0.0`) and `react-dom` (`^19.0.0`):
 
 ```bash
-npm ci
-npm run build
+npm i @n2ns/chat-widget react react-dom
 ```
 
-Build output is emitted to `dist/index.js`, `dist/index.d.ts`, and `dist/styles.css`. Host application dependency:
-
-```json
-{
-  "dependencies": {
-    "@n2ns/chat-widget": "file:../path/to/packages/chat-widget"
-  }
-}
-```
+The package ships compiled ESM (`dist/index.js`, `dist/index.d.ts`) and `dist/styles.css`. Install `react` and `react-dom` once in the host application; linking the package from a local checkout (`file:` or `npm link`) resolves them from the checkout's own `node_modules` instead and can load a second `react` in the bundle.
 
 ## Integration
 
@@ -51,9 +42,15 @@ Styling: override any `--chat-*` CSS custom property in host CSS (`--chat-accent
 
 ## Testing
 
+Run from the root of the [n2n-chat repository](https://github.com/n2ns/n2n-chat) after `npm ci`:
+
 ```bash
-npm run build
-npm test
+npm run build -w packages/chat-widget
+npm test -w packages/chat-widget
 ```
 
 `test/render.test.mjs` checks server-side rendering; `test/interaction.test.mjs` mounts the built widget in a `happy-dom` document with a fake `fetch` and `EventSource` and covers sending, retries with `clientMessageId`, SSE mode and agent messages, the human button, and cross-tab updates.
+
+## License
+
+[Apache-2.0](./LICENSE)

@@ -2,25 +2,15 @@
 
 Telegram handoff and private customer-bot adapter built on `@n2ns/chat-core`, providing a Telegram Bot API client, a forum-topic `HandoffChannel`, Telegram mapping and idempotency storage, and a Fastify webhook plugin.
 
-## Installation and Build
+## Installation
 
-Build `@n2ns/chat-core` first, then install and build this package (the host application must provide `fastify` `^5.0.0` and `pg` `^8.0.0`):
+Requires Node.js 24 or later. Install the package with `@n2ns/chat-core` (a dependency, installed with it) and the peer dependencies `fastify` (`^5.0.0`) and `pg` (`^8.0.0`):
 
 ```bash
-npm ci
-npm run build
+npm i @n2ns/chat-core @n2ns/chat-telegram fastify pg
 ```
 
-Compiled output is emitted to `dist/` (`.js` and `.d.ts`). Host application dependencies:
-
-```json
-{
-  "dependencies": {
-    "@n2ns/chat-core": "file:../path/to/packages/chat-core",
-    "@n2ns/chat-telegram": "file:../path/to/packages/chat-telegram"
-  }
-}
-```
+The package ships compiled ESM (`.js` and `.d.ts` in `dist/`) and its SQL migration. Install `fastify` and `pg` once in the host application so both packages share them.
 
 ## Database Migrations
 
@@ -84,9 +74,18 @@ In support forum topics, `addAgentMessage()` atomically inserts the agent messag
 
 ## Testing
 
+Run from the root of the [n2n-chat repository](https://github.com/n2ns/n2n-chat) after `npm ci` and `npm run build` (this package compiles against `@n2ns/chat-core`). Database tests run when `CHAT_TELEGRAM_TEST_DATABASE_URL` points to an empty PostgreSQL database:
+
 ```bash
-npm run build
-npm test
+npm test -w packages/chat-telegram
+
+createdb chat_telegram_test
+CHAT_TELEGRAM_TEST_DATABASE_URL="postgres:///chat_telegram_test?host=/var/run/postgresql" npm test -w packages/chat-telegram
+dropdb chat_telegram_test
 ```
 
 Tests cover Bot API splitting, multi-part progress resumption, location accuracy filtering, and call timeouts; startup configuration, duplicate-registration rejection, and locale-coverage validation; malformed webhook payload handling; store-before-forward human-mode retries; bigint agent message IDs; private-chat delivery retries, concurrent duplicates, and support-group agent update idempotency against a temporary PostgreSQL database initialized with `@n2ns/chat-core` and `@n2ns/chat-telegram` migrations.
+
+## License
+
+[Apache-2.0](./LICENSE)

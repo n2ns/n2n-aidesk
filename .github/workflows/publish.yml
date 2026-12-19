@@ -1,0 +1,90 @@
+name: Publish Packages
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+
+      # A tag that does not name the version of every package, or a manual run on a branch, publishes nothing.
+      - name: Tag matches the package versions
+        run: |
+          if [ "$GITHUB_REF_TYPE" != tag ]; then
+            echo "::error::$GITHUB_REF_TYPE $GITHUB_REF_NAME is not a tag"
+            exit 1
+          fi
+          for pkg in chat-core chat-telegram chat-widget; do
+            version=$(node -p "require('./packages/$pkg/package.json').version")
+            if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+              echo "::error::tag $GITHUB_REF_NAME is not v$version of packages/$pkg"
+              exit 1
+            fi
+          done
+          range=$(node -p "require('./packages/chat-telegram/package.json').dependencies['@n2ns/chat-core']")
+          if [ "$range" != "^${GITHUB_REF_NAME#v}" ]; then
+            echo "::error::@n2ns/chat-telegram depends on @n2ns/chat-core $range, not ^${GITHUB_REF_NAME#v}"
+            exit 1
+          fi
+
+      - name: Upgrade npm for Trusted Publishing
+        run: npm install -g npm@latest
+
+      - run: npm ci
+      - run: npm run build
+      - run: npm run typecheck
+
+      # Each integration suite needs its own empty database.
+      - name: Create test databases
+        env:
+          PGHOST: localhost
+          PGUSER: postgres
+          PGPASSWORD: postgres
+        run: |
+          createdb chat_core_test
+          createdb chat_telegram_test
+
+      - name: Test
+        env:
+          CHAT_CORE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/chat_core_test
+          CHAT_TELEGRAM_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/chat_telegram_test
+        run: npm test
+
+      # A rerun after a later package failed skips the versions already on npm.
+      - name: Publish chat-core, chat-telegram, chat-widget
+        run: |
+          for pkg in chat-core chat-telegram chat-widget; do
+            spec=$(node -p "const p = require('./packages/$pkg/package.json'); p.name + '@' + p.version")
+            if npm view "$spec" version > /dev/null 2>&1; then
+              echo "$spec is already published"
+              continue
+            fi
+            npm publish -w "packages/$pkg" --access public
+          done

@@ -1,22 +1,35 @@
 # n2n-chat
 
-Version `0.1.0` (private packages, `UNLICENSED`).
+Version `0.1.0`. Licensed under [Apache-2.0](./LICENSE).
 
-Site-agnostic AI customer support chat building blocks split into three standalone TypeScript packages: a server core, a Telegram handoff and customer-bot adapter, and a React web chat widget.
+Site-agnostic AI customer support chat building blocks split into three standalone TypeScript packages published on npm under the `@n2ns` scope: a server core, a Telegram handoff and customer-bot adapter, and a React web chat widget. Any website adds its own knowledge, checks and texts through plugins and reuses the rest.
 
 ## Packages
 
 | Package | Path | Purpose | Dependencies |
 | --- | --- | --- | --- |
 | `@n2ns/chat-core` | [`packages/chat-core`](./packages/chat-core) | Session and message storage, OpenAI-compatible LLM client, single-turn AI orchestration, human handoff orchestration, per-session serialization, web presence and idle handback, Redis rate limiting, contact extraction, Fastify HTTP/SSE routes, and `migrations/0001_core.sql` | Peer: `fastify` (`^5.0.0`), `pg` (`^8.0.0`) |
-| `@n2ns/chat-telegram` | [`packages/chat-telegram`](./packages/chat-telegram) | Telegram Bot API client, support supergroup forum-topic handoff channel (`HandoffChannel`), Telegram mapping and idempotency store, Fastify webhook route (both support group and private customer bot), and `migrations/0001_telegram.sql` | `@n2ns/chat-core` (`file:../chat-core`); Peer: `fastify` (`^5.0.0`), `pg` (`^8.0.0`) |
+| `@n2ns/chat-telegram` | [`packages/chat-telegram`](./packages/chat-telegram) | Telegram Bot API client, support supergroup forum-topic handoff channel (`HandoffChannel`), Telegram mapping and idempotency store, Fastify webhook route (both support group and private customer bot), and `migrations/0001_telegram.sql` | `@n2ns/chat-core` (`^0.1.0`); Peer: `fastify` (`^5.0.0`), `pg` (`^8.0.0`) |
 | `@n2ns/chat-widget` | [`packages/chat-widget`](./packages/chat-widget) | Framework-agnostic React chat widget (`ChatWidget`) and overridable CSS variables (`styles.css`) targeting `@n2ns/chat-core` routes | Peer: `react` (`^19.0.0`), `react-dom` (`^19.0.0`) |
 
-Each package manages its own `package.json`, `package-lock.json`, `tsconfig.json`, `npm run build`, and `npm test` (no workspace manager is used; `@n2ns/chat-telegram` references `@n2ns/chat-core` via `file:../chat-core`).
+The repository is an npm workspaces monorepo (`packages/*`) with one root `package-lock.json`. Each package keeps its own `package.json`, `tsconfig.json`, `build` and `test` scripts. `@n2ns/chat-telegram` depends on `@n2ns/chat-core` by version range; inside the repository that range resolves to the local workspace.
 
 ## Installing in a Host Application
 
-Install packages in a host application using packed tarballs (`npm pack`) or `npm install --install-links` rather than bare `file:` symlinks. Bare `file:` symlinks resolve peer packages from each package's own `node_modules`, which can load duplicate `react` copies in frontend bundlers and produce conflicting `fastify` TypeScript declarations across packages.
+Install the packages from npm. Node.js 24 or later is required on the server.
+
+```bash
+# Server: core routes, storage and AI turns (Fastify and PostgreSQL)
+npm i @n2ns/chat-core fastify pg
+
+# Optional: Telegram support-group handoff channel and private customer bot
+npm i @n2ns/chat-telegram
+
+# Browser: React chat widget
+npm i @n2ns/chat-widget react react-dom
+```
+
+`fastify`, `pg`, `react` and `react-dom` are peer dependencies: install them once in the host application so every package uses the same copy. Linking the packages from a local checkout (`file:` dependencies or `npm link`) resolves them from the checkout's own `node_modules` instead, which can load a second `react` in frontend bundlers and conflicting `fastify` type declarations.
 
 ## Package Relationships
 
@@ -27,8 +40,8 @@ Install packages in a host application using packed tarballs (`npm pack`) or `np
 ## Integration Overview
 
 1. **Initialize PostgreSQL migrations**:
-   - For new databases, run all numbered SQL files in `packages/chat-core/migrations/` in ascending numeric order starting from `0001_core.sql` (`chat_sessions`, `chat_messages`). Packages do not ship a migration runner; the host application's migration tool executes and tracks applied files.
-   - If using Telegram, run `packages/chat-telegram/migrations/0001_telegram.sql` next (`chat_telegram_customers`, `chat_telegram_agent_updates`, `chat_telegram_closes`, `chat_telegram_rejections`, `chat_telegram_customer_updates`).
+   - For new databases, run all numbered SQL files in `@n2ns/chat-core`'s `migrations/` (`node_modules/@n2ns/chat-core/migrations/`) in ascending numeric order starting from `0001_core.sql` (`chat_sessions`, `chat_messages`). Packages do not ship a migration runner; the host application's migration tool executes and tracks applied files.
+   - If using Telegram, run `node_modules/@n2ns/chat-telegram/migrations/0001_telegram.sql` next (`chat_telegram_customers`, `chat_telegram_agent_updates`, `chat_telegram_closes`, `chat_telegram_rejections`, `chat_telegram_customer_updates`).
 2. **Register the core runtime once at startup**:
    - Call `setChatRuntime({ db, redis, llm, turn, handoff, channel })` from `@n2ns/chat-core/runtime` (see [`packages/chat-core/examples/minimal.ts`](./packages/chat-core/examples/minimal.ts) in this repository for a complete, typechecked example; `examples/` is not included in the npm tarball):
      - `db` (`ChatDb`): PostgreSQL pool/client implementing `query(text, values)`.
@@ -58,32 +71,32 @@ See each package README for full API and configuration details:
 
 ## Build and Test
 
-Requires Node.js 24 or later. Build `@n2ns/chat-core` before `@n2ns/chat-telegram`:
+Requires Node.js 24 or later. Run everything from the repository root:
 
 ```bash
-# 1. Core (unit tests, example typecheck, and optional empty-database integration test)
-cd packages/chat-core
 npm ci
-npm run build
-npm run typecheck
-npm test
+npm run build      # chat-core, then chat-telegram (which compiles against chat-core), then chat-widget
+npm run typecheck  # chat-core examples
+npm test           # unit tests of every package; database tests are skipped
 
-# Full core integration test against an empty PostgreSQL database
+# Full integration tests, each against its own empty PostgreSQL database
 createdb n2n_chat_core_test
-CHAT_CORE_TEST_DATABASE_URL="postgres:///n2n_chat_core_test?host=/var/run/postgresql" npm test
+createdb n2n_chat_telegram_test
+CHAT_CORE_TEST_DATABASE_URL="postgres:///n2n_chat_core_test?host=/var/run/postgresql" \
+CHAT_TELEGRAM_TEST_DATABASE_URL="postgres:///n2n_chat_telegram_test?host=/var/run/postgresql" \
+npm test
 dropdb n2n_chat_core_test
-
-# 2. Telegram adapter
-cd ../chat-telegram
-npm ci
-npm run build
-npm test
-
-# 3. React chat widget
-cd ../chat-widget
-npm ci
-npm run build
-npm test
+dropdb n2n_chat_telegram_test
 ```
 
-Verify tarball contents for any package with `npm pack --dry-run` inside its directory.
+A single package runs with `-w`, for example `npm test -w packages/chat-core`. Verify a package's tarball contents with `npm pack --dry-run -w packages/<name>`.
+
+The CI workflow (`.github/workflows/ci.yml`) runs the same build and both integration suites against a PostgreSQL service on every push to `main` and every pull request.
+
+## Releasing
+
+All three packages share one version. Pushing a tag `v<version>` runs `.github/workflows/publish.yml`: it checks that the tag matches every package's version (and that `@n2ns/chat-telegram` depends on `^<version>` of `@n2ns/chat-core`), builds and tests with the integration suites, then publishes `@n2ns/chat-core`, `@n2ns/chat-telegram` and `@n2ns/chat-widget` in that order through npm Trusted Publishing. A rerun skips package versions that are already on npm.
+
+## License
+
+Licensed under the [Apache-2.0 License](./LICENSE). Each package ships the same `LICENSE` file.
