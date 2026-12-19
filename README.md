@@ -22,6 +22,8 @@ n2n-chat provides online AI customer support for websites.
 | `@n2ns/chat-widget` | [`packages/chat-widget`](./packages/chat-widget) | Framework-agnostic React chat widget (`ChatWidget`) with built-in `en`/`zh` texts and overridable CSS variables (`styles.css`) targeting the `@n2ns/chat-web` routes | Peer: `react` (`^19.0.0`), `react-dom` (`^19.0.0`) |
 | `@n2ns/chat-embed` | [`packages/chat-embed`](./packages/chat-embed) | One `<script>` file that mounts the widget in a Shadow DOM on any page, React bundled in | none at runtime |
 
+The service a website runs is the application in [`service/`](./service): its README describes how to build the release, deploy it, configure it and add the chat to a site.
+
 The repository is an npm workspaces monorepo (`packages/*` and the service application in [`service/`](./service)) with one root `package-lock.json`. Each package keeps its own `package.json`, `tsconfig.json`, `build` and `test` scripts. The packages built on `@n2ns/chat-core` depend on it by version range; inside the repository that range resolves to the local workspace.
 
 ## Installing in a Host Application
