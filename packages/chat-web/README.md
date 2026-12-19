@@ -18,9 +18,10 @@ The package ships compiled ESM (`.js` and `.d.ts` in `dist/`). Install `fastify`
 import Fastify from "fastify";
 import cors from "@fastify/cors";
 import rateLimit from "@fastify/rate-limit";
-import { createChat } from "@n2ns/chat-core";
+import { createChat, createChatDb } from "@n2ns/chat-core";
 import { webChannel } from "@n2ns/chat-web";
 
+const db = createChatDb(pool); // use db (not pool) in plugin and host code too
 const chat = createChat({ db, llm, turn, customers: [webChannel()] });
 const app = Fastify({ trustProxy: true });
 await app.register(cors, { origin: ["https://www.example.com"] });

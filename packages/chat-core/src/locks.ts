@@ -32,23 +32,43 @@ export class SessionLockTimeout extends Error {
 }
 
 // The database of a Chat: the locking connection inside a session's serialized work, the pool everywhere else.
+// connect() inside held work hands out the locking connection too (its release() does nothing), so a transaction
+// of host or plugin code runs there instead of waiting for a second pool connection.
 export function routedDb(pool: ChatDb): ChatDb {
   const raw = unwrapDb(pool);
+  const heldClient = (): SessionStore | undefined => {
+    const held = sessionClient.getStore();
+    return held && held.db === raw ? held : undefined;
+  };
+  const onHeld = (held: SessionStore, text: string, values?: unknown[]) => {
+    if (!held.active || held.signal.aborted) {
+      return Promise.reject(held.signal.reason ?? new Error("The session lock is no longer held"));
+    }
+    return held.client.query(text, values);
+  };
   const proxy: ChatDb = {
     query: ((text: string, values?: unknown[]) => {
-      const held = sessionClient.getStore();
-      if (held && held.db === raw) {
-        if (!held.active || held.signal.aborted) {
-          return Promise.reject(held.signal.reason ?? new Error("The session lock is no longer held"));
-        }
-        return held.client.query(text, values);
-      }
-      return raw.query(text, values);
+      const held = heldClient();
+      return held ? onHeld(held, text, values) : raw.query(text, values);
     }) as ChatDb["query"],
-    connect: () => raw.connect(),
+    connect: async () => {
+      const held = heldClient();
+      if (!held) return raw.connect();
+      if (!held.active || held.signal.aborted) throw held.signal.reason ?? new Error("The session lock is no longer held");
+      return {
+        query: ((text: string, values?: unknown[]) => onHeld(held, text, values)) as ChatDb["query"],
+        release() {},
+      };
+    },
   };
   rawPools.set(proxy, raw);
   return proxy;
+}
+
+// The database to give createChat() and to use in host and plugin code: inside a session's serialized work its
+// queries and connect() run on the connection holding the session lock, elsewhere it is the pool.
+export function createChatDb(pool: ChatDb): ChatDb {
+  return routedDb(pool);
 }
 
 const lockKey = (name: string) => `n2n-chat:${name}`;

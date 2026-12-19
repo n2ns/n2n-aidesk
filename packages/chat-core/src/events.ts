@@ -1,4 +1,4 @@
-import { outsideSessionLock, removeClientListener } from "./locks.js";
+import { outsideSessionLock, removeClientListener, unwrapDb } from "./locks.js";
 import type { ChatDb, ChatDbClient, ChatLogger } from "./types.js";
 
 // Live updates for open chat windows, per session. A change is published to the subscribers of this process at once
@@ -205,7 +205,7 @@ export function createLiveEvents(db?: ChatDb, logger: ChatLogger = console) {
     const onEnd = () => onDisconnect();
 
     try {
-      next = await db.connect() as ListenClient;
+      next = await unwrapDb(db).connect() as ListenClient;
       if (!listening || myGen !== generation) {
         releaseClient();
         return;

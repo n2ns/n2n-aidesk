@@ -35,13 +35,14 @@ Package names follow the platform (`chat-telegram`, later `chat-whatsapp`); the 
 The only entry point. There is no global runtime: every module receives the `Chat` instance it belongs to, so one process can run several sites and tests never share state.
 
 ```ts
-import { createChat } from "@n2ns/chat-core";
+import { createChat, createChatDb } from "@n2ns/chat-core";
 import { webChannel } from "@n2ns/chat-web";
 import { telegramAgent } from "@n2ns/chat-telegram/agent";
 import { telegramCustomer } from "@n2ns/chat-telegram/customer";
 
+const db = createChatDb(pool); // the pool, routed to the locking connection inside a session's work; use it in plugin code too
 const chat = createChat({
-  db,                 // ChatDb: pg.Pool (query + connect)
+  db,                 // ChatDb: createChatDb(pool) or a bare pg.Pool
   redis,              // optional ChatRedis; without it rate limits count per process
   llm,                // LlmClient, e.g. createOpenAiClient()
   turn,               // TurnPlugin
@@ -58,7 +59,7 @@ await app.register(chat.fastify); // registers every channel's routes and ties s
 // without Fastify: await chat.start(); … await chat.stop();
 ```
 
-- `ChatDb` is `{ query(text, values), connect(): Promise<{ query, release() }> }`; a `pg.Pool` satisfies it. `connect()` is used for advisory locks and `LISTEN`.
+- `ChatDb` is `{ query(text, values), connect(): Promise<{ query, release() }> }`; a `pg.Pool` satisfies it. `connect()` is used for advisory locks and `LISTEN`. `createChatDb(pool)` returns a `ChatDb` that runs `query()` and `connect()` on the locking connection inside a session's serialized work (that connection's `release()` does nothing) and on the pool elsewhere; `createChat` accepts it or a bare pool.
 - `chat.start()` starts the delivery worker, the idle handback sweep, the channels' own jobs (such as web presence), the `LISTEN` connection and the daily purge. `chat.stop()` ends open SSE streams, waits for in-flight work, stops timers and releases connections; it does not close the pool or Redis, which the host owns.
 - Channel factories receive the `Chat` instance when `createChat` builds them; they register their routes through `chat.fastify`.
 - Storage belongs to the instance: `chat.store` holds the storage functions bound to its database (`addMessage`, `invalidateDraft`, `getSession`, `lastCompletedReply`, …, same signatures as before). Plugin hooks receive the same object as `turn.store` (and `HandoffPlugin.handoffLabel` as `context.store`) and never read a global; eval and operations scripts use `chat.store`.
@@ -136,7 +137,7 @@ All coordination uses PostgreSQL:
 
 The SSE stream limit per session (`maxStreamsPerSession`, default 3) counts per process.
 
-An AI turn holds its session connection while it waits for the model, so concurrent turns are limited by the pool size: size the pool for the expected concurrent turns plus a few connections for the `LISTEN` connection, background jobs and plain queries (for example `max: 20` for up to about 15 concurrent turns). Requests beyond that wait for a connection; they never deadlock.
+An AI turn holds its session connection while it waits for the model, so concurrent turns are limited by the pool size: size the pool for the expected concurrent turns plus a few connections for the `LISTEN` connection, background jobs and plain queries (for example `max: 20` for up to about 15 concurrent turns). Requests beyond that wait for a connection. Plugin and host code running inside a session's work must query through `createChatDb(pool)` (the same value passed as `db`): its `query()` and `connect()` then use the locking connection, while a bare pool would need a second connection and, with every connection holding a session lock, wait until `sessionLockTimeoutMs` fails the turns.
 
 ## Database
 

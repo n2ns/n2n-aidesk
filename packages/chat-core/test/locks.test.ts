@@ -216,3 +216,38 @@ test("L4: migrate rolls back a failing SQL file without recording it while keepi
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("createChatDb: queries and transactions of host code inside held session locks use the locking connection", { skip: !dbUrl, timeout: 10_000 }, async () => {
+  const { createChatDb } = await import("../dist/index.js");
+  const pool = new pg.Pool({ connectionString: dbUrl, max: 2 });
+  const db = createChatDb(pool);
+  try {
+    const work = async (sessionId: string, holding: Promise<void>, ready: () => void) =>
+      withSessionLock(db, sessionId, 3_000, quiet, async () => {
+        ready();
+        await holding; // both locks are held at once: the pool has no free connection
+        const { rows } = await db.query<{ n: number }>("SELECT 1 AS n");
+        const client = await db.connect();
+        try {
+          await client.query("BEGIN");
+          await client.query("SELECT 2");
+          await client.query("COMMIT");
+        } finally {
+          client.release();
+        }
+        return rows[0].n;
+      });
+    const a = Promise.withResolvers<void>();
+    const b = Promise.withResolvers<void>();
+    const both = Promise.all([a.promise, b.promise]);
+    const results = await Promise.all([work(randomUUID(), both, a.resolve), work(randomUUID(), both, b.resolve)]);
+    assert.deepEqual(results, [1, 1]);
+    assert.equal(pool.totalCount, 2);
+    // outside a lock it is the pool
+    const outside = await db.connect();
+    outside.release();
+    assert.equal((await db.query<{ n: number }>("SELECT 3 AS n")).rows[0].n, 3);
+  } finally {
+    await pool.end();
+  }
+});

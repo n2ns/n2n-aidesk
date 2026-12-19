@@ -20,7 +20,7 @@ import type {
 const DAY_MS = 86_400_000;
 
 export type ChatOptions = {
-  // a pg.Pool (query + connect)
+  // a pg.Pool (query + connect), or createChatDb(pool), which host and plugin code should use for their own queries
   db: ChatDb;
   // optional: without it, rate limits count per process
   redis?: ChatRedis;
