@@ -23,7 +23,8 @@ export function createIdleHandback(ctx: ChatContext) {
     if (activeSweep) return activeSweep;
     const run = (async () => {
       try {
-        // one process at a time hands sessions back
+        // one process at a time hands sessions back; a sweep stuck past the job timeout is given up (stop() then
+        // never waits longer than that)
         await withJobLock(ctx.db, "idle-handback", ctx.logger, sweepOnce);
       } catch (err) {
         logError(err);

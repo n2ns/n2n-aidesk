@@ -251,3 +251,42 @@ test("createChatDb: queries and transactions of host code inside held session lo
     await pool.end();
   }
 });
+
+test("a hanging unlock destroys the connection instead of holding the caller", { timeout: 5_000 }, async () => {
+  const released: unknown[] = [];
+  const fakePool = {
+    query: async () => ({ rows: [], rowCount: 0 }),
+    connect: async () => ({
+      query: (text: string) => text.includes("pg_advisory_unlock")
+        ? new Promise(() => {})
+        : Promise.resolve({ rows: [{ ok: true }], rowCount: 1 }),
+      release: (destroy?: unknown) => { released.push(destroy); },
+    }),
+  };
+  const started = Date.now();
+  assert.equal(await withSessionLock(fakePool as any, "s-unlock", 100, quiet, async () => "done"), "done");
+  assert.ok(Date.now() - started < 2_000, "the unlock is bounded");
+  assert.equal(released.length, 1);
+  assert.ok(released[0], "the connection is destroyed, which releases the lock");
+});
+
+test("a job that runs past its timeout is aborted and its lock connection destroyed", { timeout: 5_000 }, async () => {
+  const released: unknown[] = [];
+  const fakePool = {
+    query: async () => ({ rows: [], rowCount: 0 }),
+    connect: async () => ({
+      query: async () => ({ rows: [{ ok: true, unlocked: true }], rowCount: 1 }),
+      release: (destroy?: unknown) => { released.push(destroy); },
+    }),
+  };
+  let signal: AbortSignal | undefined;
+  const started = Date.now();
+  await assert.rejects(
+    (withJobLock as any)(fakePool, "hanging-job", quiet, (s: AbortSignal) => { signal = s; return new Promise(() => {}); }, 100),
+    /did not finish within 100 ms/,
+  );
+  assert.ok(Date.now() - started < 2_000);
+  assert.ok(signal?.aborted, "the job's signal is aborted");
+  assert.equal(released.length, 1);
+  assert.ok(released[0], "the connection is destroyed, which releases the job lock");
+});
