@@ -28,6 +28,7 @@ This document lists the decided design. The goal is stated in the [README](../RE
 
 - The service serves the chat window itself. A site adds one tag: `<script src="https://<service>/widget.js" defer></script>`. The window runs inside a Shadow DOM, so it works on any page and the page's styles do not affect it.
 - React sites may also use the React component of the chat window.
+- Action buttons are defined in the service configuration (name, label and the message sent when pressed, per language). A tool result that names an action shows that button under the reply.
 - The service accepts requests only from the site origins listed in its configuration.
 
 ## Site business logic
@@ -36,16 +37,35 @@ This document lists the decided design. The goal is stated in the [README](../RE
 - Primary: the site exposes an MCP server; the service is an MCP client and discovers the site's tools from it.
 - Fallback for sites without MCP: HTTP endpoints described by an OpenAPI document, which the service turns into tools.
 - Requests from the service to the site are authenticated with a shared secret set in both configurations.
+- Every tool call carries the conversation context: conversation id, channel, current language and, when the visitor shared one, the location. MCP calls send it in the request's `_meta` (`n2n-chat/session`, `n2n-chat/channel`, `n2n-chat/locale`, `n2n-chat/place`); OpenAPI calls send it in the headers `X-N2n-Session`, `X-N2n-Channel`, `X-N2n-Locale`, `X-N2n-Place` (JSON).
+- A tool result may carry hints for the service: an action button for the chat window, a note and a topic label for staff when the conversation is handed over, and a request to hand the conversation over. MCP results carry them in the result's `_meta` (`n2n-chat/action`, `n2n-chat/staffNote`, `n2n-chat/handoffLabel`, `n2n-chat/handoff`); OpenAPI responses in the headers `X-N2n-Action`, `X-N2n-Staff-Note`, `X-N2n-Handoff-Label`, `X-N2n-Handoff`.
 
 ## Human handoff
 
 - Handoff to a Telegram support group is optional: it runs only when the bot token and group are configured.
 - When it is not configured, the chat window has no handoff button and the service never asks for contact details.
 - Staff answer in the forum topic the handoff opens and send `/close` to give the conversation back to the AI.
+- Optionally, visitors can also chat with the Telegram bot privately; the private chat is a second customer entry point next to the website and uses the same AI, tools and handoff.
+
+## Languages and contact details
+
+- The site's languages are configured. For each language the configuration may add the phrases that announce a handoff, so a reply that says it is connecting a person without calling the handoff tool still hands over.
+- When a reply comes back in another language than the conversation's, the service asks the model to translate it before sending.
+- Phone-number recognition is configured: country calling code, the local trunk prefix, and extra digit sets to read as 0-9 (for example Khmer digits).
+
+## Locations
+
+- A shared location is stored with the visitor's message and passed to tools in the call context; the model sees it as text.
+- Whether a message that only shares a location counts toward the daily message limit is configured.
+
+## Conversation records and events
+
+- The service offers a read-only records API (list with filters, one conversation with its messages and token totals), authenticated with an admin token from the configuration, so the site's own admin pages can show conversations.
+- The service can send events (conversation started, handoff started, handoff closed) to a configured site URL, signed with the shared secret, so the site can link conversations to its own records and notify its staff.
 
 ## Configuration
 
-- One configuration file per instance: listen address, site origins, model provider and key, the AI's instructions and knowledge, the site's MCP server or OpenAPI document and its shared secret, and the optional Telegram bot and group.
+- One configuration file per instance: listen address, site origins, model provider and key, the AI's instructions and knowledge, the site's MCP server or OpenAPI document and its shared secret, the optional Telegram bot, group and private chats, languages and handoff phrases, phone-number rules, location limit rule, action buttons, the admin token for the records API, and the events URL.
 
 ## Packaging
 
