@@ -246,3 +246,22 @@ test("waits for DOMContentLoaded when document.readyState is loading and bundles
   assert.equal(inputs.filter((p) => p.endsWith("/react/index.js")).length, 1, "expected exactly one react/index.js input");
   assert.equal(inputs.filter((p) => p.endsWith("/react-dom/index.js")).length, 1, "expected exactly one react-dom/index.js input");
 });
+
+test("isolates typography from host html root font-size by avoiding rem units inside Shadow DOM", async () => {
+  document.documentElement.style.fontSize = "10px";
+  executeBundle();
+  await settle();
+
+  const handle = window.N2nChat.mount({
+    apiUrl: "https://api.example.com",
+    locale: "en",
+    storageKey: "rem-isolation-test",
+  });
+  await settle();
+
+  const styleText = handle.shadowRoot.querySelector("style")?.textContent ?? "";
+  assert.ok(styleText.includes("font-size:16px"), "shadow :host should declare a fixed 16px base font-size");
+  assert.doesNotMatch(styleText, /(?:^|[^\w-])\d*\.?\d+rem\b/i, "shadow stylesheet must not rely on host root rem units");
+  handle.unmount();
+  document.documentElement.style.fontSize = "";
+});

@@ -7,7 +7,7 @@ declare const __CHAT_WIDGET_STYLES__: string;
 
 const DEFAULT_STORAGE_KEY = "chat-widget";
 const BASE_SHADOW_CSS =
-  ':host{all:initial;font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:var(--chat-ink,#0E2240)}*,*::before,*::after{box-sizing:border-box}';
+  ':host{all:initial;font-size:16px;font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:var(--chat-ink,#0E2240);--chat-text-body:16px;--chat-text-small:14px}*,*::before,*::after{box-sizing:border-box}';
 
 const SAFE_CSS_VAR_NAME = /^--[A-Za-z0-9_-]+$/;
 const UNSAFE_CSS_VALUE = /[{};]|\/\*|\*\/|[\r\n]/;
