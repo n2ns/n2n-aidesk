@@ -7,7 +7,7 @@ export {
   type TranslateReplyOptions,
   type TranslateReplyResult,
 } from "./language.js";
-export { formatStoredLocation, mapLink, stripStoredLocation } from "./location.js";
+export { accuracyNote, formatStoredLocation, mapLink, stripStoredLocation, type AccuracyFormats } from "./location.js";
 export {
   BASIC_TURN_TEXTS,
   createBasicTurnPlugin,

@@ -63,7 +63,7 @@ test("the configuration is checked and its file paths are read relative to the f
     const config = loadConfig(writeConfig(dir));
     assert.equal(config.databasePath, join(dir, "data/chat.db"));
     assert.deepEqual(config.assistant, { instructions: join(dir, "instructions.md"), knowledge: [join(dir, "faq.md")] });
-    assert.deepEqual(config.languages, [{ locale: "en", handoffPhrases: [] }, { locale: "zh", handoffPhrases: ["正在为您转接"] }]);
+    assert.deepEqual(config.languages, [{ locale: "en", handoffPhrases: [], texts: {} }, { locale: "zh", handoffPhrases: ["正在为您转接"], texts: {} }]);
     assert.equal(config.maxConcurrentModelRequests, 4);
     assert.equal(config.telegram, undefined);
     const base = JSON.parse(JSON.stringify({ ...config, databasePath: "x.db" }));
@@ -447,6 +447,188 @@ test("backup refuses a database file that does not exist instead of backing up a
     assert.equal(existsSync(join(dir, "data/chat.db")), false, "no empty database is created");
     assert.equal(existsSync(target), false);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const KM_TEXTS = {
+  "connecting": "កំពុងភ្ជាប់អ្នកទៅកាន់បុគ្គលិករបស់យើង។",
+  "askContact": "តើអ្នកអាចទុកលេខទូរស័ព្ទ ឬ Telegram បានទេ?",
+  "toolError": "km-tool-error",
+  "failureNote": "km-failure",
+  "minuteLimit": "km-minute Example AI +855 12 345 678 @example",
+  "dayLimit": "km-day Example AI +855 12 345 678 @example",
+  "locationAccuracy": " (ភាពជាក់លាក់ប្រហែល {meters} ម៉ែត្រ)"
+};
+
+test("model.extraBody, limits, the UTC offset, maxStreamsPerSession and the km texts reach the chat", async (t) => {
+  const dir = tempDir();
+  let modelBody: Record<string, unknown> | undefined;
+  const realFetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (input: string | URL, init?: RequestInit) => {
+    if (!String(input).startsWith("https://llm.invalid/")) return realFetch(input, init);
+    modelBody = JSON.parse(String(init?.body));
+    const sse = ['data: {"choices":[{"delta":{"content":"Hi"},"finish_reason":"stop"}]}', "data: [DONE]", ""].join("\n");
+    return new Response(sse);
+  });
+  const service = await createService(loadConfig(writeConfig(dir, {
+    model: { baseUrl: "https://llm.invalid/v1", apiKey: "k", model: "m", extraBody: { thinking: { type: "disabled" } } },
+    limits: { ipDaily: 7, sessionDaily: 6, messageMinute: 5, handoffMinute: 4, idleMinutes: 3, utcOffsetMinutes: 420 },
+    web: { maxStreamsPerSession: 20 },
+    languages: [{ locale: "en" }, { locale: "km", texts: KM_TEXTS }],
+  })), { toolProvider: null, logger: false });
+  try {
+    const reply = await service.app.inject({ method: "POST", url: "/chat", payload: { sessionId: randomUUID(), locale: "en", messages: [{ role: "user", content: "Hello" }] } });
+    assert.equal(reply.body, "Hi");
+    assert.deepEqual(modelBody?.thinking, { type: "disabled" }, "extraBody is merged into the request");
+
+    const { turn } = chatContext(service.chat);
+    assert.deepEqual(await turn.settings(), { ipDaily: 7, sessionDaily: 6, messageMinute: 5, handoffMinute: 4, idleMinutes: 3 });
+    assert.equal(turn.rateLimit.timezoneOffsetMs, 420 * 60_000);
+    assert.equal(turn.text.connecting.km, KM_TEXTS.connecting);
+    assert.equal(turn.text.askContact.km, KM_TEXTS.askContact);
+    const settings = await turn.settings();
+    assert.equal(turn.limitNotice("km", { window: "minute", retryAfter: 30 }, settings).message, KM_TEXTS.minuteLimit);
+    assert.equal(turn.limitNotice("km", { window: "day", retryAfter: 30 }, settings).message, KM_TEXTS.dayLimit);
+    assert.match(turn.limitNotice("en", { window: "day", retryAfter: 30 }, settings).message, /today/, "en keeps its built-in text");
+    assert.equal(turn.failureNote({ language: "km" } as never), KM_TEXTS.failureNote);
+    const stored = turn.formatStored("ទីតាំង", { latitude: 11.5, longitude: 104.9, accuracy: 24.6 }, "km");
+    assert.equal(stored, "ទីតាំង (ភាពជាក់លាក់ប្រហែល 25 ម៉ែត្រ)\nhttps://www.google.com/maps?q=11.5,104.9");
+    assert.equal(turn.historyContent?.(stored, "user"), "ទីតាំង", "the km accuracy note is stripped from history");
+
+    // 20 open chat streams per conversation are allowed (the default is 3)
+    await service.app.listen({ host: "127.0.0.1", port: 0 });
+    const { port } = service.app.server.address() as { port: number };
+    const sessionId = randomUUID();
+    await service.app.inject({ method: "POST", url: "/chat", payload: { sessionId, locale: "en", messages: [{ role: "user", content: "Hello" }] } });
+    const controllers: AbortController[] = [];
+    const statuses: number[] = [];
+    for (let i = 0; i < 4; i++) {
+      const ac = new AbortController();
+      controllers.push(ac);
+      statuses.push((await realFetch(`http://127.0.0.1:${port}/chat/${sessionId}/events`, { signal: ac.signal })).status);
+    }
+    assert.deepEqual(statuses, [200, 200, 200, 200]);
+    for (const ac of controllers) ac.abort();
+  } finally {
+    await service.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a language without built-in texts needs every text, and its bot texts with private chats", () => {
+  const dir = tempDir();
+  try {
+    const base = JSON.parse(JSON.stringify(loadConfig(writeConfig(dir))));
+    const { toolError: _omit, ...partial } = KM_TEXTS;
+    assert.throws(() => parseConfig({ ...base, languages: [{ locale: "km", texts: partial }] }, dir), /languages\[0\]\.texts\.toolError is required for "km"/);
+    assert.throws(
+      () => parseConfig({ ...base, languages: [{ locale: "km", texts: { ...KM_TEXTS, locationAccuracy: "(about m)" } }] }, dir),
+      /locationAccuracy must contain \{meters\}/,
+    );
+    const telegram = { botToken: "123:t", supportChatId: "-1001", webhookSecret: "s", privateChats: true };
+    assert.throws(() => parseConfig({ ...base, telegram, languages: [{ locale: "km", texts: KM_TEXTS }] }, dir), /texts\.telegram\.welcome is required/);
+    assert.throws(() => parseConfig({ ...base, alerts: { telegramChatId: "-1009" } }, dir), /alerts needs telegram/);
+    assert.throws(() => parseConfig({ ...base, telegram: { ...telegram, notices: { closd: "x" } } }, dir), /unknown key telegram\.notices\.closd/);
+    assert.throws(() => parseConfig({ ...base, telegram: { ...telegram, privateChats: false, staffTexts: { label: "楼宇" } } }, dir), /label must contain \{label\}/);
+    assert.ok(parseConfig({ ...base, languages: [{ locale: "en" }, { locale: "zh-CN" }] }, dir), "region locales of en and zh use the built-in texts");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const KM_BOT = { welcome: "km-welcome", unsupported: "km-unsupported", unavailable: "km-unavailable", humanActive: "km-human", myLocation: "ទីតាំងរបស់ខ្ញុំ" };
+
+test("staff texts, group notices and private-chat texts come from the configuration", async (t) => {
+  const dir = tempDir();
+  const telegramCalls = fakeTelegram(t);
+  const service = await createService(loadConfig(writeConfig(dir, {
+    languages: [{ locale: "en" }, { locale: "km", texts: { ...KM_TEXTS, telegram: KM_BOT } }],
+    telegram: {
+      ...TELEGRAM, privateChats: true, staffLanguage: "zh",
+      notices: { closed: "已结束人工服务，之后由 AI 回答这位客户。" },
+      staffTexts: {
+        languageName: { en: "英文", km: "高棉文", zh: "中文" },
+        speakers: { user: "客户", assistant: "AI", agent: "客服" },
+        historyLine: "{speaker}：{content}",
+        client: { web: "网站客户", telegram: "TG客户" },
+        heading: { web: "网站客服", telegram: "Telegram 客服" },
+        contact: "联系方式：{contact}",
+        label: "楼宇：{label}",
+        customer: "客户：{text}",
+        customerLocation: "客户：位置{accuracy}",
+        presence: { idle: "双方已 {minutes} 分钟没有新消息" },
+      },
+    },
+  })), { llm: fakeLlm, toolProvider: null, logger: false });
+  try {
+    const { handoff } = chatContext(service.chat);
+    const staff = handoff.staff;
+    assert.equal(staff.historyLine("agent", "你好"), "客服：你好");
+    assert.equal(staff.client("telegram"), "TG客户");
+    assert.equal(staff.heading("web"), "网站客服");
+    assert.equal(staff.contact("+85512345678"), "联系方式：+85512345678");
+    assert.equal(staff.label("Harbor Tower"), "楼宇：Harbor Tower");
+    assert.equal(staff.noteHasLabel("备注\n楼宇：Harbor Tower", "Harbor Tower"), true);
+    assert.equal(staff.noteHasLabel("楼宇：Harbor Tower 2", "Harbor Tower"), false);
+    assert.equal(staff.customer("hi"), "客户：hi");
+    assert.equal(staff.customerLocation({ latitude: 1, longitude: 2, accuracy: 30 }), "客户：位置（精度约 30 米）");
+    assert.equal(staff.customerLocation({ latitude: 1, longitude: 2 }), "客户：位置");
+    assert.equal(staff.presence.idle(30), "双方已 30 分钟没有新消息");
+    assert.equal(staff.languageName.km, "高棉文");
+    assert.equal(staff.replyHint, "在本话题回复客户，发送 /close 结束人工接待。", "texts not configured stay the built-in Chinese ones");
+
+    await service.chat.start();
+    const webhook = (update: object) => service.app.inject({
+      method: "POST", url: "/telegram/webhook", headers: { "x-telegram-bot-api-secret-token": TELEGRAM.webhookSecret }, payload: update,
+    });
+    // a private chat in Khmer gets the configured welcome
+    await webhook({ update_id: 1, message: { message_id: 1, chat: { id: 555, type: "private" }, from: { id: 555, is_bot: false, language_code: "km" }, text: "/start" } });
+    assert.ok(telegramCalls.some((c) => c.method === "sendMessage" && c.body.chat_id === 555 && c.body.text === "km-welcome"), JSON.stringify(telegramCalls));
+
+    // a handed-over web conversation closed in its topic gets the configured notice
+    const sessionId = randomUUID();
+    await service.app.inject({ method: "POST", url: "/chat", payload: { sessionId, locale: "en", messages: [{ role: "user", content: "Hi" }] } });
+    await service.app.inject({ method: "POST", url: "/chat", payload: { sessionId, locale: "en", messages: [{ role: "user", content: "+1 555 010 0123" }] } });
+    await service.app.inject({ method: "POST", url: "/chat/handoff", payload: { sessionId, locale: "en" } });
+    assert.equal((await service.chat.store.getSession(sessionId))?.mode, "human");
+    await webhook({ update_id: 2, message: { message_id: 2, chat: { id: -1001, type: "supergroup", is_forum: true }, message_thread_id: 77, from: { id: 9, is_bot: false }, text: "/close" } });
+    assert.ok(
+      telegramCalls.some((c) => c.method === "sendMessage" && c.body.text === "已结束人工服务，之后由 AI 回答这位客户。"),
+      JSON.stringify(telegramCalls.map((c) => [c.method, c.body.text])),
+    );
+  } finally {
+    await service.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a model API refusal of the key or the balance is told to the alerts chat once a day per reason", async (t) => {
+  const dir = tempDir();
+  const telegramCalls = fakeTelegram(t);
+  let status = 402;
+  const telegramFetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (input: string | URL, init?: RequestInit) => {
+    if (String(input).startsWith("https://llm.invalid/")) return new Response("{}", { status });
+    return telegramFetch(input, init);
+  });
+  const service = await createService(loadConfig(writeConfig(dir, {
+    telegram: { ...TELEGRAM, staffLanguage: "zh" },
+    alerts: { telegramChatId: "-1009" },
+  })), { toolProvider: null, logger: false });
+  try {
+    const ask = () => service.app.inject({ method: "POST", url: "/chat", payload: { sessionId: randomUUID(), locale: "en", messages: [{ role: "user", content: "Hi" }] } });
+    await ask();
+    await ask();
+    status = 401;
+    await ask();
+    status = 500;
+    await ask();
+    await new Promise((r) => setTimeout(r, 50));
+    const alerts = telegramCalls.filter((c) => c.method === "sendMessage" && c.body.chat_id === "-1009").map((c) => c.body.text);
+    assert.deepEqual(alerts, ["n2n-chat 调用模型接口：余额不足（HTTP 402）。", "n2n-chat 调用模型接口：鉴权失败（HTTP 401）。"]);
+  } finally {
+    await service.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

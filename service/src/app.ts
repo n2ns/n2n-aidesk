@@ -4,7 +4,8 @@ import cors from "@fastify/cors";
 import rateLimit from "@fastify/rate-limit";
 import Fastify, { type FastifyInstance } from "fastify";
 import { createChat, createOpenAiClient, createPhoneRules, type Chat, type ChatLogger, type CustomerChannel, type LlmClient, type ToolProvider } from "@n2ns/chat-core";
-import { createBasicTurnPlugin, createDefaultHandoffPlugin } from "@n2ns/chat-core/helpers";
+import { createBasicTurnPlugin, createCooldownAlert, createDefaultHandoffPlugin } from "@n2ns/chat-core/helpers";
+import { telegramAlert } from "@n2ns/chat-telegram/alert";
 import { telegramAgent } from "@n2ns/chat-telegram/agent";
 import { createTelegramBot } from "@n2ns/chat-telegram/bot";
 import { telegramCustomer } from "@n2ns/chat-telegram/customer";
@@ -14,6 +15,7 @@ import { createMcpToolProvider, createOpenApiToolProvider } from "@n2ns/chat-too
 import { webChannel } from "@n2ns/chat-web";
 import type { ServiceConfig } from "./config.js";
 import { recordsRoutes } from "./records.js";
+import { botTexts, modelAlert, perLocale, staffOverrides } from "./texts.js";
 
 export type Service = {
   app: FastifyInstance;
@@ -58,10 +60,24 @@ export async function createService(config: ServiceConfig, overrides: ServiceOve
   const logger: ChatLogger = { error: (e) => app.log.error(e), warn: (m) => app.log.warn(m) };
   const locales = config.languages.map((l) => l.locale);
   const telegram = config.telegram;
+  const locationAccuracy = perLocale(config, "locationAccuracy");
+  const text = {
+    ...Object.fromEntries((["connecting", "askContact", "toolError", "failureNote", "minuteLimit", "dayLimit"] as const)
+      .flatMap((key) => {
+        const value = perLocale(config, key);
+        return value ? [[key, value]] : [];
+      })),
+    ...(locationAccuracy ? { locationAccuracy } : {}),
+  };
 
+  const { utcOffsetMinutes, ...settings } = config.limits;
   const turn = createBasicTurnPlugin({
     system,
     locales,
+    settings,
+    // daily counts restart at the configured midnight
+    rateLimit: { timezoneOffsetMs: utcOffsetMinutes * 60_000 },
+    text,
     // without a support group there is no handoff: the model gets no handoff tool
     ...(telegram ? {} : { handoffTool: false as const }),
     ...(tools ? { toolProvider: tools } : {}),
@@ -72,21 +88,42 @@ export async function createService(config: ServiceConfig, overrides: ServiceOve
     ...(config.locationCountsTowardDailyLimit ? {} : { countsTowardDailyLimit: ({ place }: { place?: unknown }) => !place }),
   });
 
-  const customers: ((chat: Chat) => CustomerChannel)[] = [webChannel()];
+  const customers: ((chat: Chat) => CustomerChannel)[] = [webChannel({ maxStreamsPerSession: config.web.maxStreamsPerSession })];
   let agent: Parameters<typeof createChat>[0]["agent"];
+  let handoff: Parameters<typeof createChat>[0]["handoff"];
+  // model API refusals (key, balance) are told to the alerts chat once a day per reason
+  let onHttpError: ((status: number) => void) | undefined;
   if (telegram) {
     const bot = createTelegramBot({ token: telegram.botToken, chatId: telegram.supportChatId });
     const webhook = telegramWebhook({ bot, secret: telegram.webhookSecret });
-    agent = telegramAgent({ bot, supportChatId: telegram.supportChatId, webhook, language: telegram.staffLanguage });
-    if (telegram.privateChats) customers.push(telegramCustomer({ bot, webhook }));
+    agent = telegramAgent({ bot, supportChatId: telegram.supportChatId, webhook, language: telegram.staffLanguage, notices: telegram.notices });
+    const base = createDefaultHandoffPlugin({ locale: telegram.staffLanguage });
+    handoff = createDefaultHandoffPlugin({
+      locale: telegram.staffLanguage,
+      staff: staffOverrides(telegram.staffTexts, telegram.staffLanguage, base.staff, locationAccuracy),
+    });
+    if (telegram.privateChats) customers.push(telegramCustomer({ bot, webhook, texts: botTexts(config) }));
+    if (config.alerts) {
+      const alert = createCooldownAlert({
+        prefix: "model-api:",
+        cooldownSeconds: 24 * 60 * 60,
+        send: telegramAlert({ bot, chatId: config.alerts.telegramChatId }),
+        onError: (err) => logger.error(err),
+      });
+      const staffLanguage = telegram.staffLanguage;
+      onHttpError = (status) => {
+        const message = modelAlert(status, staffLanguage);
+        if (message) void alert(message.key, message.text).catch((err) => logger.error(err));
+      };
+    }
   }
 
   const chat = createChat({
     databasePath: config.databasePath,
     migrations: [TELEGRAM_MIGRATIONS],
-    llm: overrides.llm ?? createOpenAiClient(config.model),
+    llm: overrides.llm ?? createOpenAiClient({ ...config.model, ...(onHttpError ? { onHttpError } : {}) }),
     turn,
-    ...(agent ? { agent, handoff: createDefaultHandoffPlugin({ locale: telegram!.staffLanguage }) } : {}),
+    ...(agent ? { agent, handoff } : {}),
     customers,
     maxConcurrentModelRequests: config.maxConcurrentModelRequests,
     ...(config.site?.eventsUrl ? { siteEvents: { url: config.site.eventsUrl, secret: config.site.secret } } : {}),

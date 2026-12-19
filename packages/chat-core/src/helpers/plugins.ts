@@ -24,7 +24,7 @@ import type {
 } from "../types.js";
 import { announcesHandoff, stripHandoffAnnouncement, type HandoffPhrases } from "./handoff.js";
 import { createScriptLanguageDetector, inLanguage, translateReply } from "./language.js";
-import { formatStoredLocation, stripStoredLocation } from "./location.js";
+import { formatStoredLocation, stripStoredLocation, type AccuracyFormats } from "./location.js";
 
 export const TRANSFER_TO_HUMAN_TOOL: ToolSpec = {
   name: "transfer_to_human",
@@ -175,10 +175,20 @@ export type BasicTurnPluginOptions = {
   detectAnnouncedHandoff?: boolean;
   // Additional per-locale phrases that announce a handoff, merged with built-in en/zh matchers.
   handoffPhrases?: HandoffPhrases;
+  // Customer-facing texts per locale; a locale without one uses the built-in English or Chinese text.
   text?: {
     connecting?: Record<string, string>;
     askContact?: Record<string, string>;
     withoutHandoffAnnouncement?: (text: string, locale: string) => string;
+    // the reply when a tool round failed and the model gave no text
+    toolError?: Record<string, string>;
+    // the rate-limit notices (used by the default limitNotice)
+    minuteLimit?: Record<string, string>;
+    dayLimit?: Record<string, string>;
+    // the staff note of a failed turn (used by the default failureNote)
+    failureNote?: Record<string, string>;
+    // the accuracy note after a shared location (used by the default formatStored and historyContent)
+    locationAccuracy?: AccuracyFormats;
   };
   limitNotice?: (locale: string, rejection: RateLimitRejection, settings: CoreChatSettings) => LimitNotice;
   languageOf?: (text: string, siteLocale: string) => string;
@@ -255,13 +265,14 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
     return { ...DEFAULT_CHAT_SETTINGS, ...options.settings };
   };
 
-  const defaultLimitNotice = (locale: string, rejection: RateLimitRejection): LimitNotice => {
-    const texts = BASIC_TURN_TEXTS[builtinLocale(locale)];
-    return {
-      code: "chat_rate_limit",
-      message: rejection.window === "day" ? texts.dayLimit : texts.minuteLimit,
-    };
-  };
+  // a configured text of the locale, or the built-in one of its language
+  const localeText = (field: "toolError" | "minuteLimit" | "dayLimit" | "failureNote", locale: string) =>
+    options.text?.[field]?.[locale] ?? BASIC_TURN_TEXTS[builtinLocale(locale)][field];
+
+  const defaultLimitNotice = (locale: string, rejection: RateLimitRejection): LimitNotice => ({
+    code: "chat_rate_limit",
+    message: localeText(rejection.window === "day" ? "dayLimit" : "minuteLimit", locale),
+  });
 
   const buildBaseModelRequest = async (
     turn: TurnInput,
@@ -364,8 +375,10 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
     settings: resolveSettings,
     languageOf: detectLocale,
     askedForPlace: options.askedForPlace ?? (() => false),
-    formatStored: options.formatStored ?? ((content, place, locale) => formatStoredLocation(content, place, locale)),
-    historyContent: options.historyContent ?? ((content, role) => (role === "user" ? stripStoredLocation(content) : content)),
+    formatStored: options.formatStored
+      ?? ((content, place, locale) => formatStoredLocation(content, place, locale, options.text?.locationAccuracy)),
+    historyContent: options.historyContent
+      ?? ((content, role) => (role === "user" ? stripStoredLocation(content, options.text?.locationAccuracy) : content)),
     ...(options.countsTowardDailyLimit ? { countsTowardDailyLimit: options.countsTowardDailyLimit } : {}),
     text: {
       connecting,
@@ -501,7 +514,7 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
         }
 
         const fallbackConnecting = connecting[turn.language] ?? connecting[locales[0]] ?? BASIC_TURN_TEXTS.en.connecting;
-        const toolFallback = BASIC_TURN_TEXTS[builtinLocale(turn.language)].toolError;
+        const toolFallback = localeText("toolError", turn.language);
 
         let finalText = currentDraft.text.trim();
         let translationFallbackHandoff = false;
@@ -564,7 +577,7 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
 
     failureNote:
       options.failureNote ??
-      ((turn) => BASIC_TURN_TEXTS[builtinLocale(turn.language)].failureNote),
+      ((turn) => localeText("failureNote", turn.language)),
   };
 
   return plugin;
