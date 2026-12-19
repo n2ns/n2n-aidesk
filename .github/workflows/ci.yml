@@ -35,7 +35,8 @@ jobs:
       - run: npm run build
       - run: npm run typecheck
 
-      # Each integration suite needs its own empty database.
+      # Create 3 empty test databases: chat_core_test (shared sequentially by chat-core and chat-web),
+      # chat_telegram_test (chat-telegram), and chat_admin_test (chat-admin).
       - name: Create test databases
         env:
           PGHOST: localhost

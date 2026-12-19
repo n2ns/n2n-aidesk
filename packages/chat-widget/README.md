@@ -1,6 +1,6 @@
 # `@n2ns/chat-widget`
 
-Standalone React chat widget targeting the HTTP and SSE endpoints exposed by `@n2ns/chat-core` (`POST /chat`, `POST /chat/handoff`, `GET /chat/:sessionId/messages`, `GET /chat/:sessionId/events`). Ships with built-in `en` and `zh` string presets and overridable CSS custom properties, without depending on any specific frontend framework or i18n library.
+Standalone React chat widget targeting the HTTP and SSE endpoints exposed by `@n2ns/chat-web` (`POST /chat`, `POST /chat/handoff`, `GET /chat/:sessionId/messages`, `GET /chat/:sessionId/events`). Ships with built-in `en` and `zh` string presets and overridable CSS custom properties, without depending on any specific frontend framework or i18n library.
 
 ## Installation
 

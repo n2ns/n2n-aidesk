@@ -140,10 +140,15 @@ test("rejects CSS injection in theme keys/values and ships self-contained declar
   assert.ok(!styleText.includes("--chat-border:blue"), "theme value with newline/brace must be dropped");
   handle.unmount();
 
-  const dts = readFileSync(new URL("../dist/types.d.ts", import.meta.url), "utf8");
-  assert.ok(!dts.includes("@n2ns/chat-widget"), "published .d.ts must not reference devDependency @n2ns/chat-widget");
-  assert.ok(!dts.includes("export declare function mount"), "IIFE bundle must not declare non-existent ESM function export");
-  assert.ok(dts.includes("interface Window") && dts.includes("N2nChat?: N2nChatGlobal"));
+  const typesDts = readFileSync(new URL("../dist/types.d.ts", import.meta.url), "utf8");
+  const esmDts = readFileSync(new URL("../dist/esm.d.ts", import.meta.url), "utf8");
+  const mountDts = readFileSync(new URL("../dist/mount.d.ts", import.meta.url), "utf8");
+  for (const [name, content] of [["types.d.ts", typesDts], ["esm.d.ts", esmDts], ["mount.d.ts", mountDts]]) {
+    assert.ok(!content.includes("@n2ns/chat-widget"), `published ${name} must not reference devDependency @n2ns/chat-widget`);
+  }
+  assert.ok(esmDts.includes("export { mount }"), "ESM declaration entry must re-export mount");
+  assert.ok(mountDts.includes("export declare function mount("), "mount declaration must declare mount()");
+  assert.ok(typesDts.includes("interface Window") && typesDts.includes("N2nChat?: N2nChatGlobal"));
 });
 
 test("prevents duplicate auto-mount, rejects duplicate active storageKey, and exposes window.N2nChat.auto", async () => {
@@ -264,4 +269,23 @@ test("isolates typography from host html root font-size by avoiding rem units in
   assert.doesNotMatch(styleText, /(?:^|[^\w-])\d*\.?\d+rem\b/i, "shadow stylesheet must not rely on host root rem units");
   handle.unmount();
   document.documentElement.style.fontSize = "";
+});
+
+test("package main export supports ESM import of mount() without requiring Node 24 engines", async () => {
+  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  assert.equal(pkg.engines?.node, undefined, "browser-only @n2ns/chat-embed should not pin engines.node");
+
+  const entryPath = pkg.exports["."].import ?? pkg.exports["."].default;
+  const mod = await import(new URL(`../${entryPath}`, import.meta.url).href);
+  assert.equal(typeof mod.mount, "function", "ESM main entry must export mount()");
+
+  const handle = mod.mount({
+    apiUrl: "https://api.example.com",
+    locale: "en",
+    assistantName: "ESM Bot",
+    storageKey: "esm-import-test",
+  });
+  await settle();
+  assert.equal(handle.shadowRoot.querySelector("#chat-title")?.textContent, "ESM Bot");
+  handle.unmount();
 });

@@ -25,11 +25,12 @@ Install the packages from npm. Node.js 24 or later is required on the server.
 ```bash
 # Server: storage and AI turns (PostgreSQL) and the web channel's routes (Fastify)
 npm i @n2ns/chat-core @n2ns/chat-web fastify pg @fastify/cors @fastify/rate-limit
+npm i -D @types/pg # for TypeScript projects
 
 # Optional: Telegram support-group handoff channel and private customer bot
 npm i @n2ns/chat-telegram
 
-# Browser: React chat widget
+# Browser: React chat widget (or use @n2ns/chat-embed for a standalone script / non-React bundler)
 npm i @n2ns/chat-widget react react-dom
 ```
 
@@ -82,10 +83,10 @@ import "@n2ns/chat-widget/styles.css";
 <ChatWidget apiUrl="https://api.example.com" locale="en" assistantName="Example Support" />;
 ```
 
-or add one script tag to any page:
+or add one script tag to any page (or `npm i @n2ns/chat-embed` and `import { mount } from "@n2ns/chat-embed"`):
 
 ```html
-<script src="https://cdn.example.com/chat-embed.js" data-api-url="https://api.example.com" data-locale="en" defer></script>
+<script src="https://cdn.jsdelivr.net/npm/@n2ns/chat-embed@0.1.0/dist/chat-embed.js" data-api-url="https://api.example.com" data-locale="en" defer></script>
 ```
 
 Set the bot's webhook to `https://api.example.com/telegram/webhook` with the same `secret_token`. Staff answer in the forum topic the handoff opens and send `/close` to give the conversation back to the AI. To let Telegram users chat with the bot as customers, add `telegramCustomer({ bot, webhook })` from `@n2ns/chat-telegram/customer` to `customers` (pass the same `webhook` object to both roles).
@@ -165,7 +166,8 @@ npm run build      # all 7 packages in dependency order
 npm run typecheck  # chat-core (including examples), chat-embed, chat-admin, chat-eval
 npm test           # unit tests of every package; database tests are skipped
 
-# Full integration tests, each against its own empty PostgreSQL database
+# Full integration tests against 3 empty PostgreSQL databases
+# (chat-core and chat-web share CHAT_CORE_TEST_DATABASE_URL sequentially)
 createdb n2n_chat_core_test
 createdb n2n_chat_telegram_test
 createdb n2n_chat_admin_test
@@ -180,11 +182,11 @@ dropdb n2n_chat_admin_test
 
 A single package runs with `-w`, for example `npm test -w packages/chat-core`. Verify a package's tarball contents with `npm pack --dry-run -w packages/<name>`.
 
-The CI workflow (`.github/workflows/ci.yml`) runs the same build and both integration suites against a PostgreSQL service on every push to `main` and every pull request.
+The CI workflow (`.github/workflows/ci.yml`) runs the same build, typecheck, and all PostgreSQL integration suites against a PostgreSQL service on every push to `main` and every pull request.
 
 ## Releasing
 
-All packages share one version. Pushing a tag `v<version>` runs `.github/workflows/publish.yml`: it checks that the tag matches every package's version (and that the packages built on `@n2ns/chat-core` depend on `^<version>` of it, and `@n2ns/chat-embed` on that of `@n2ns/chat-widget`), builds and tests with the integration suites, then publishes `@n2ns/chat-core`, `@n2ns/chat-web`, `@n2ns/chat-telegram`, `@n2ns/chat-widget`, `@n2ns/chat-embed`, `@n2ns/chat-admin` and `@n2ns/chat-eval` in that order through npm Trusted Publishing. A rerun skips package versions that are already on npm.
+All packages share one version. Pushing a tag `v<version>` runs `.github/workflows/publish.yml`: it checks that the tag matches every package's version (and that the packages built on `@n2ns/chat-core` depend on `^<version>` of it, `@n2ns/chat-embed` on that of `@n2ns/chat-widget`, and `@n2ns/chat-telegram` on that of `@n2ns/chat-web`), builds and tests with the integration suites, then publishes `@n2ns/chat-core`, `@n2ns/chat-web`, `@n2ns/chat-telegram`, `@n2ns/chat-widget`, `@n2ns/chat-embed`, `@n2ns/chat-admin` and `@n2ns/chat-eval` in that order through npm Trusted Publishing. A rerun skips package versions that are already on npm.
 
 ## License
 

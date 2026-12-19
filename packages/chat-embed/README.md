@@ -1,16 +1,30 @@
 # `@n2ns/chat-embed`
 
-Single-file browser bundle (`dist/chat-embed.js`) that mounts `@n2ns/chat-widget` inside an isolated Shadow DOM on any website, with React and widget styles bundled in.
+Self-contained browser bundle that mounts `@n2ns/chat-widget` inside an isolated Shadow DOM on any website, with React and widget styles bundled in (no runtime dependencies).
+
+## Installation & Getting the Bundle
+
+- **CDN (no build step)**: load the standalone IIFE script directly from jsDelivr or unpkg:
+  - jsDelivr: `https://cdn.jsdelivr.net/npm/@n2ns/chat-embed@0.1.0/dist/chat-embed.js`
+  - unpkg: `https://unpkg.com/@n2ns/chat-embed@0.1.0/dist/chat-embed.js`
+- **npm (bundler ESM import or self-hosting)**:
+
+```bash
+npm i @n2ns/chat-embed
+```
+
+  - **Bundler ESM entry (`@n2ns/chat-embed`)**: exports `mount(options)` and all TypeScript types (`ChatEmbedOptions`, `MountedChat`, `ChatEmbedStrings`, etc.) without requiring `react` in the host project.
+  - **Standalone IIFE script (`@n2ns/chat-embed/chat-embed.js` or `@n2ns/chat-embed/iife`)**: copy or serve `node_modules/@n2ns/chat-embed/dist/chat-embed.js` as a static asset for `<script>` tag embedding.
 
 ## Usage
 
 ### Automatic mount via `<script>` tag
 
-Add one script tag with `data-api-url` (and optional `data-locale`, `data-assistant-name`, `data-storage-key`, `data-enable-location`, `data-enable-handoff`, `data-phone`, `data-hidden`):
+Add one script tag pointing to the IIFE bundle (`dist/chat-embed.js`) with `data-api-url` (and optional `data-locale`, `data-assistant-name`, `data-storage-key`, `data-enable-location`, `data-enable-handoff`, `data-phone`, `data-hidden`):
 
 ```html
 <script
-  src="https://cdn.example.com/chat-embed.js"
+  src="https://cdn.jsdelivr.net/npm/@n2ns/chat-embed@0.1.0/dist/chat-embed.js"
   data-api-url="https://api.example.com"
   data-locale="en"
   data-assistant-name="Acme Support"
@@ -25,7 +39,7 @@ The auto-mounted instance handle is exposed on `window.N2nChat.auto` so the host
 Omit `data-api-url` on the script tag and call `window.N2nChat.mount(options)` with the full `@n2ns/chat-widget` prop set plus optional `target`, `theme` (CSS custom properties), and `css`. Each active mounted instance must use a distinct `storageKey` (default `"chat-widget"`); calling `mount()` with a `storageKey` already in use throws an error.
 
 ```html
-<script src="https://cdn.example.com/chat-embed.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@n2ns/chat-embed@0.1.0/dist/chat-embed.js"></script>
 <script>
   const chat = window.N2nChat.mount({
     apiUrl: "https://api.example.com",
@@ -38,9 +52,24 @@ Omit `data-api-url` on the script tag and call `window.N2nChat.mount(options)` w
 </script>
 ```
 
+### Bundler ESM import (`import { mount } from "@n2ns/chat-embed"`)
+
+In Vite, Astro, webpack, or any ESM bundler (including non-React apps), import `mount` directly from the package root:
+
+```ts
+import { mount, type ChatEmbedOptions } from "@n2ns/chat-embed";
+
+const options: ChatEmbedOptions = {
+  apiUrl: "https://api.example.com",
+  locale: "en",
+  assistantName: "Acme Support",
+};
+const chat = mount(options);
+```
+
 ## Style Isolation
 
-All widget styles live inside the open Shadow DOM (`[data-n2n-chat-host]`), so host page CSS does not break the widget and widget styles never leak into the host page.
+All widget styles live inside the open Shadow DOM (`[data-n2n-chat-host]`) with a fixed `16px` typography base (no `rem` units referencing the host document's `<html>` font-size), so host page CSS does not break the widget and widget styles never leak into the host page.
 
 ## Building and Testing
 
