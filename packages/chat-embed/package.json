@@ -1,0 +1,51 @@
+{
+  "name": "@n2ns/chat-embed",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/n2ns/n2n-chat.git",
+    "directory": "packages/chat-embed"
+  },
+  "homepage": "https://github.com/n2ns/n2n-chat/tree/main/packages/chat-embed#readme",
+  "bugs": {
+    "url": "https://github.com/n2ns/n2n-chat/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "type": "module",
+  "main": "./dist/chat-embed.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/chat-embed.js"
+    },
+    "./chat-embed.js": "./dist/chat-embed.js"
+  },
+  "scripts": {
+    "build": "node build.mjs && tsc --emitDeclarationOnly",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test \"test/*.test.mjs\""
+  },
+  "devDependencies": {
+    "@happy-dom/global-registrator": "^21.0.4",
+    "@n2ns/chat-widget": "^0.1.0",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "esbuild": "^0.25.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "typescript": "^6.0.3"
+  }
+}

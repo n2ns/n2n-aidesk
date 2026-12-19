@@ -10,8 +10,8 @@
     "node": ">=24"
   },
   "scripts": {
-    "build": "npm run build -w packages/chat-core -w packages/chat-telegram -w packages/chat-widget",
-    "typecheck": "npm run typecheck -w packages/chat-core",
-    "test": "npm test -w packages/chat-core -w packages/chat-telegram -w packages/chat-widget"
+    "build": "npm run build -w packages/chat-core -w packages/chat-telegram -w packages/chat-widget -w packages/chat-embed",
+    "typecheck": "npm run typecheck -w packages/chat-core -w packages/chat-embed",
+    "test": "npm test -w packages/chat-core -w packages/chat-telegram -w packages/chat-widget -w packages/chat-embed"
   }
 }
