@@ -12,6 +12,8 @@ export type PendingHandoff = {
   label?: string;
   leadReply?: string;
   createdAt?: number;
+  // told to the customer when the handoff starts, instead of the plugin's connecting text
+  connecting?: string;
 };
 export type Session = {
   id: string;

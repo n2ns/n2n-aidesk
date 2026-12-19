@@ -1037,6 +1037,48 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
     assert.equal(toolNoContactRes.body, "Please share your contact info.");
     assert.equal((await getSession(toolNoContactId))?.mode, "ai");
     assert.ok((await getSession(toolNoContactId))?.pending_handoff);
+    // Without a plugin-supplied connecting text, the handoff that starts on the next message uses text.connecting.
+    const fallbackStartRes = await app.inject({
+      method: "POST",
+      url: "/chat",
+      payload: { sessionId: toolNoContactId, locale: "en", messages: [{ role: "user", content: "+33612345678" }] },
+    });
+    assert.equal(fallbackStartRes.statusCode, 200);
+    assert.equal(fallbackStartRes.body, "Connecting you to an agent.");
+    assert.equal((await getSession(toolNoContactId))?.mode, "human");
+
+    // A connecting text from finalize() is kept with the pending handoff and told to the customer when the handoff starts.
+    const customConnectId = randomUUID();
+    const customConnecting = "Customer service will answer you here shortly.";
+    streamHook = () =>
+      (async function* () {
+        yield { type: "handoff" };
+      })();
+    finalizeHook = async (_turn, _state, draft) => ({
+      text: draft.text,
+      status: "complete",
+      handoff: draft.handoff,
+      connecting: customConnecting,
+    });
+    const customAskRes = await app.inject({
+      method: "POST",
+      url: "/chat",
+      payload: { sessionId: customConnectId, locale: "en", messages: [{ role: "user", content: "Need a person" }] },
+    });
+    streamHook = null;
+    finalizeHook = null;
+    assert.equal(customAskRes.statusCode, 200);
+    assert.equal(customAskRes.body, "Please share your contact info.");
+    assert.equal((await getSession(customConnectId))?.pending_handoff?.connecting, customConnecting);
+    const customStartRes = await app.inject({
+      method: "POST",
+      url: "/chat",
+      payload: { sessionId: customConnectId, locale: "en", messages: [{ role: "user", content: "+33612345678" }] },
+    });
+    assert.equal(customStartRes.statusCode, 200);
+    assert.equal(customStartRes.body, customConnecting);
+    assert.equal((await getSession(customConnectId))?.mode, "human");
+    assert.deepEqual((await listPublicMessages(customConnectId)).at(-1)?.content, customConnecting);
 
     // 2j. forwardToAgent, recordAgentReply, and closeHumanMode reject sessions without a handoff_thread.
     const threadlessId = randomUUID();

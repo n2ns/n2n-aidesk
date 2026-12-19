@@ -155,6 +155,8 @@ export type FinalReply = {
   action?: string;
   // store and return the reply even if the customer aborted (e.g. a submitted order)
   keepOnAbort?: boolean;
+  // told to the customer once a handoff that first asked for contact details starts, instead of text.connecting
+  connecting?: string;
 };
 
 // Everything that makes the chat one site's assistant: its knowledge, tools, checks and customer-facing texts.

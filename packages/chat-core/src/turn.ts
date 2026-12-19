@@ -96,7 +96,7 @@ async function executeAiTurn(params: RunAiTurnParams): Promise<AiTurnResult> {
     } else {
       const pending = session.pending_handoff;
       const handoffLang = pending.locale;
-      const connecting = plugin.text.connecting[handoffLang];
+      const connecting = pending.connecting ?? plugin.text.connecting[handoffLang];
       let startedHandoff: boolean;
       let messageId: number;
       try {
@@ -247,6 +247,7 @@ async function relay(
   let wantsPerson = false;
   let note: string | undefined;
   let label: string | undefined;
+  let connecting: string | undefined;
   let staffNote: string | undefined;
   let raw = "";
   let replyLang = turn.language;
@@ -305,6 +306,7 @@ async function relay(
         status = final.status;
         note = final.note;
         label = final.label;
+        connecting = final.connecting;
         staffNote = final.staffNote;
         wantsPerson = final.handoff;
         action = final.action;
@@ -354,6 +356,7 @@ async function relay(
           note,
           label,
           leadReply: lead || undefined,
+          ...(connecting ? { connecting } : {}),
           createdAt: Date.now(),
         }).catch((e) => {
           log.error(e);
