@@ -72,6 +72,16 @@ test("announcesHandoff ignores non-human connections such as routers and network
   );
 });
 
+test("announcesHandoff keeps true transfers when unrelated negation or follow-up question appears", () => {
+  assert.equal(announcesHandoff("No problem, I'm connecting you to a colleague now.", "en"), true);
+  assert.equal(announcesHandoff("正在为您转接人工客服，请不要关闭窗口。", "zh"), true);
+  assert.equal(announcesHandoff("I'm connecting you to a colleague now. Anything else?", "en"), true);
+
+  // Negation modifying the transfer itself must still be false.
+  assert.equal(announcesHandoff("I am not transferring you to a specialist.", "en"), false);
+  assert.equal(announcesHandoff("我不会为您转接人工客服。", "zh"), false);
+});
+
 test("stripHandoffAnnouncement removes transfer sentences while preserving lead text", () => {
   assert.equal(
     stripHandoffAnnouncement("Your refund needs manual review. Connecting you to a human agent now.", "en"),

@@ -1,18 +1,22 @@
 const ANNOUNCES_EN =
-  /\b(?:(?:i am|i'm|i’m|i will|i'll|i’ll|let me)\s+(?:now\s+)?(?:connect|transfer)(?:ing)?|connecting|transferring)\s+you\s+(?:now\s+)?(?:over\s+)?(?:to|with)\s+(?:(?:a|an|the|our|my|one|member|of|human|live|customer|service|support|billing|technical|sales|dedicated|real)\s+){0,5}(?:colleague|agent|specialist|representative|rep|team|human|support|staff|operator|advisor|person)\b/i;
+  /\b(?:(?:i am|i'm|i’m|i will|i'll|i’ll|let me)\s+(?:now\s+)?(?:connect(?:ing)?|transfer(?:ring)?)|connecting|transferring)\s+you\s+(?:now\s+)?(?:over\s+)?(?:to|with)\s+(?:(?:a|an|the|our|my|one|member|of|human|live|customer|service|support|billing|technical|sales|dedicated|real)\s+){0,5}(?:colleague|agent|specialist|representative|rep|team|human|support|staff|operator|advisor|person)\b/i;
 const NEGATED_EN =
-  /\b(?:not|no|never|won't|will\s+not|cannot|can't|don't|do\s+not|aren't|isn't)\b/i;
+  /\b(?:not|never|won't|won’t|will\s+not|cannot|can't|can’t|don't|don’t|do\s+not|aren't|aren’t|isn't|isn’t|no\s+longer)\s+(?:be\s+)?(?:now\s+)?(?:able\s+to\s+)?(?:connect(?:ing)?|transfer(?:ring)?)\s+you\b/i;
 const QUESTION_OR_CONDITIONAL_EN =
   /[?？]|\b(?:if|once|when\s+you|would\s+you\s+like|can\s+connect|could\s+connect|happy\s+to\s+connect|let\s+me\s+know)\b/i;
+const CONFIRMATION_QUESTION_EN =
+  /^(?:is\s+that|would\s+that\s+be|does\s+that\s+(?:sound|work)|shall\s+i|should\s+i|can\s+i|may\s+i|do\s+you\s+want|ok(?:ay)?|alright|sound\s+good)\b.*[?？]$/i;
 
 const HUMAN_TARGET_ZH = "(?:我们的|我的)?(?:人工客服|同事|人工|客服|专员|工作人员|售后|技术支持)";
 const ANNOUNCES_ZH = new RegExp(
   `正在[^，。！？；,.!?;]{0,8}(?:转接|转给|接通|连接|转)(?:给|到)?${HUMAN_TARGET_ZH}|(?:转接|连接|接通)${HUMAN_TARGET_ZH}中|(?:我|这就|现在|马上)(?:会|先|来)?(?:帮您|为您|把您|给您)?(?:转接|转给|接通|连接|转)(?:给|到)?${HUMAN_TARGET_ZH}`,
 );
 const NEGATED_ZH =
-  /不(?:会|能|要|需要|用|是)|没(?:有)?(?:正在)?(?:转接|连接|接通|转给)|并非|暂不|无需/;
+  /(?:不(?:会|能|要|需要|用|是|再)|没(?:有)?(?:正在)?|并非|暂不|无需|无法)[^，。！？；,.!?;]{0,8}(?:转接|转给|接通|连接|转(?:人工|客服))/;
 const QUESTION_OR_CONDITIONAL_ZH =
   /[?？]|[吗呢么](?:[\s。！？!?.,]|$)|如果|若|如需|需要的话|等您|待您|可以(?:为您|帮您)转接|您(?:也)?可以[^。]*我(?:来)?(?:帮|为|给)您转/;
+const CONFIRMATION_QUESTION_ZH =
+  /^(?:可以|好|行|方便|行不|好不|可以不|没问题|是否可以)[^。！？]*[?？吗呢么]$/;
 
 const SENTENCE_SPLIT = /(?<=[。！？.!?;\n])/;
 
@@ -20,10 +24,10 @@ function baseLocale(locale?: string): string | undefined {
   return locale?.toLowerCase().split(/[-_]/)[0];
 }
 
-function hasQuestionOrConditional(text: string, lang?: string): boolean {
-  if (lang === "en") return QUESTION_OR_CONDITIONAL_EN.test(text);
-  if (lang === "zh") return QUESTION_OR_CONDITIONAL_ZH.test(text);
-  return QUESTION_OR_CONDITIONAL_EN.test(text) || QUESTION_OR_CONDITIONAL_ZH.test(text);
+function isConfirmationQuestion(sentence: string, lang?: string): boolean {
+  if (lang === "en") return CONFIRMATION_QUESTION_EN.test(sentence);
+  if (lang === "zh") return CONFIRMATION_QUESTION_ZH.test(sentence);
+  return CONFIRMATION_QUESTION_EN.test(sentence) || CONFIRMATION_QUESTION_ZH.test(sentence);
 }
 
 function matchesSentenceHandoff(sentence: string, lang?: string): boolean {
@@ -42,11 +46,20 @@ function matchesSentenceHandoff(sentence: string, lang?: string): boolean {
 }
 
 // Returns true only when a reply unambiguously tells the customer they are being connected to a human now.
-// Replies containing any question, conditional, or negated transfer phrase return false (prefer false negatives over false positives).
+// Questions, conditionals, and transfer negations in the same sentence (or a confirmation question right after) return false.
 export function announcesHandoff(text: string, locale?: string): boolean {
   const lang = baseLocale(locale);
-  if (hasQuestionOrConditional(text, lang)) return false;
-  return text.split(SENTENCE_SPLIT).some((sentence) => matchesSentenceHandoff(sentence, lang));
+  const sentences = text
+    .split(SENTENCE_SPLIT)
+    .map((sentence) => sentence.trim())
+    .filter(Boolean);
+  for (let i = 0; i < sentences.length; i++) {
+    if (!matchesSentenceHandoff(sentences[i], lang)) continue;
+    const next = sentences[i + 1];
+    if (next && isConfirmationQuestion(next, lang)) continue;
+    return true;
+  }
+  return false;
 }
 
 // Removes handoff announcement sentences while preserving substantive lead text before a contact prompt.
