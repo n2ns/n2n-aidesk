@@ -253,3 +253,19 @@ test("item 3: /close of a session already with the AI records nothing, so it doe
   assert.equal(rows.length, 0);
   assert.equal(s.sent.length, 0);
 });
+
+test("item 4: a private reply refused with 429 is retried after Telegram's retry_after", { skip: !dbUrl }, async (t) => {
+  let limited = true;
+  const s = await setup(t, {
+    respond: (method) => limited && method === "sendMessage"
+      ? new Response(JSON.stringify({ ok: false, error_code: 429, description: "Too Many Requests", parameters: { retry_after: 40 } }), { status: 429 })
+      : undefined,
+  });
+  assert.equal((await s.post(s.privateMessage(4001, 641, { text: "/start" }))).statusCode, 200);
+  const { rows: [row] } = await s.pool.query<{ wait_s: number; status: string }>(
+    "SELECT extract(epoch from next_attempt_at - now())::float8 AS wait_s, status FROM chat_telegram_inbound WHERE telegram_update_id = 4001",
+  );
+  assert.equal(row.status, "pending");
+  assert.ok(row.wait_s > 35 && row.wait_s <= 40, `waits retry_after (40 s), got ${row.wait_s}`);
+  limited = false;
+});

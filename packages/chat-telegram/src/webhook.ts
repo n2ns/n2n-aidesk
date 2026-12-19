@@ -3,7 +3,7 @@ import type { FastifyInstance } from "fastify";
 import type { Chat } from "@n2ns/chat-core";
 import { chatContext, outsideSessionLock, presenceOf } from "@n2ns/chat-core/internal";
 import type { Place } from "@n2ns/chat-core/store";
-import { isPermanentTelegramError, type SendPartsOptions, type TelegramBot } from "./bot.js";
+import { isPermanentTelegramError, TelegramApiError, type SendPartsOptions, type TelegramBot } from "./bot.js";
 import { TELEGRAM_AGENT } from "./channel.js";
 import { resolveTelegramSettings, type TelegramChatSettings } from "./settings.js";
 import type { TelegramBotTexts, TelegramSupportNotices } from "./texts.js";
@@ -674,7 +674,11 @@ export function webhookFor(chat: object, telegramSettings: TelegramChatSettings)
         }
         return;
       }
-      const delay = Math.min(BASE_DELAY_MS * 2 ** Math.max(0, claimed.attempts - 1), MAX_DELAY_MS);
+      // Telegram's retry_after of a 429 replaces the backoff, as in the core outbox
+      const retryAfter = err instanceof TelegramApiError ? err.retryAfter : undefined;
+      const delay = typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter > 0
+        ? retryAfter * 1000
+        : Math.min(BASE_DELAY_MS * 2 ** Math.max(0, claimed.attempts - 1), MAX_DELAY_MS);
       await telegramStore.retryInbound(updateId, delay / 1000, error, claimed.attempts);
     }
   }
