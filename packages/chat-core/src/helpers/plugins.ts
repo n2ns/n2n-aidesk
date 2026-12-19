@@ -1,4 +1,5 @@
 import type {
+  ChatMessage,
   ContactRules,
   CoreChatSettings,
   FinalReply,
@@ -11,6 +12,7 @@ import type {
   RateLimitRejection,
   Role,
   ToolCall,
+  ToolProvider,
   ToolSpec,
   TurnInput,
   TurnPlugin,
@@ -43,6 +45,7 @@ type BasicTurnLocaleTexts = {
   minuteLimit: string;
   dayLimit: string;
   failureNote: string;
+  toolError: string;
 };
 
 export const BASIC_TURN_TEXTS: Record<BuiltinLocale, BasicTurnLocaleTexts> = {
@@ -52,6 +55,7 @@ export const BASIC_TURN_TEXTS: Record<BuiltinLocale, BasicTurnLocaleTexts> = {
     minuteLimit: "You are sending messages too quickly. Please wait a minute and try again.",
     dayLimit: "You have reached today's chat limit. Please try again tomorrow.",
     failureNote: "AI reply generation failed",
+    toolError: "I couldn't complete that lookup right now. Please try again shortly.",
   },
   zh: {
     connecting: "正在为您转接人工客服。",
@@ -59,8 +63,11 @@ export const BASIC_TURN_TEXTS: Record<BuiltinLocale, BasicTurnLocaleTexts> = {
     minuteLimit: "发送过于频繁，请过一分钟后再试。",
     dayLimit: "今天的对话次数已达上限，请明天再试。",
     failureNote: "AI 回复生成失败",
+    toolError: "暂时无法完成查询，请稍后再试。",
   },
 };
+
+const DEFAULT_MAX_TOOL_ROUNDS = 5;
 
 function builtinLocale(locale: string): BuiltinLocale {
   return locale.toLowerCase().startsWith("zh") ? "zh" : "en";
@@ -92,6 +99,10 @@ export type BasicTurnPluginOptions = {
   contact?: ContactRules;
   // Additional tools offered alongside transfer_to_human.
   tools?: ToolSpec[];
+  // Dynamic tool provider (for example MCP or OpenAPI) executed automatically across tool-call rounds.
+  toolProvider?: ToolProvider;
+  // Maximum number of tool execution rounds per turn when toolProvider is set (default 5).
+  maxToolRounds?: number;
   // Custom handoff tool, or false to disable model-initiated handoff (for AI-only sites without an agent channel).
   handoffTool?: ToolSpec | false;
   // Treat replies announcing a transfer without calling transfer_to_human as handoffs (defaults to true, or false when handoffTool is false).
@@ -117,10 +128,14 @@ export type BasicTurnPluginOptions = {
 
 // Creates a ready-to-use TurnPlugin with built-in en/zh texts so a site can start with just a system prompt.
 export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlugin {
-  if (options.tools?.length && !options.finalize) {
+  if (options.tools?.length && !options.finalize && !options.toolProvider) {
     throw new Error(
-      "createBasicTurnPlugin: custom `tools` require a `finalize` handler to process tool calls (the default finalize ignores tool calls)",
+      "createBasicTurnPlugin: custom `tools` require a `finalize` handler (or `toolProvider`) to process tool calls (the default finalize ignores tool calls)",
     );
+  }
+  const maxToolRounds = options.maxToolRounds ?? DEFAULT_MAX_TOOL_ROUNDS;
+  if (!Number.isInteger(maxToolRounds) || maxToolRounds < 1) {
+    throw new Error("createBasicTurnPlugin: `maxToolRounds` must be a positive integer");
   }
   const locales = options.locales?.length ? [...options.locales] : ["en"];
   const detectLocale = options.languageOf ?? createScriptLanguageDetector(locales);
@@ -128,6 +143,8 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
   const askContact = buildLocaleMap(locales, "askContact", options.text?.askContact);
   const handoffTool = options.handoffTool === false ? undefined : (options.handoffTool ?? TRANSFER_TO_HUMAN_TOOL);
   const detectAnnounced = options.detectAnnouncedHandoff ?? handoffTool !== undefined;
+  const selectCalls = options.selectCalls ?? ((_state: unknown, calls: ToolCall[]) => calls);
+  const turnRequests = new WeakMap<TurnInput, Omit<ModelRequest, "messages">>();
 
   const resolveSettings = async (): Promise<CoreChatSettings> => {
     if (typeof options.settings === "function") return await options.settings();
@@ -141,6 +158,51 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
       message: rejection.window === "day" ? texts.dayLimit : texts.minuteLimit,
     };
   };
+
+  const buildBaseModelRequest = async (turn: TurnInput, state: unknown): Promise<Omit<ModelRequest, "messages">> => {
+    const system = typeof options.system === "function" ? await options.system(turn, state) : options.system;
+    let providerTools: ToolSpec[] = [];
+    if (options.toolProvider) {
+      try {
+        providerTools = await options.toolProvider.list(turn.signal);
+      } catch (err) {
+        if (turn.signal.aborted) throw err;
+        turn.log.error(err);
+      }
+    }
+    const reserved = new Set<string>(handoffTool ? [handoffTool.name] : []);
+    const mergedTools: ToolSpec[] = [...(handoffTool ? [handoffTool] : [])];
+    for (const tool of [...providerTools, ...(options.tools ?? [])]) {
+      if (reserved.has(tool.name)) continue;
+      reserved.add(tool.name);
+      mergedTools.push(tool);
+    }
+    return {
+      system,
+      ...(mergedTools.length > 0 ? { tools: mergedTools } : {}),
+      ...(handoffTool ? { handoffTool: handoffTool.name } : {}),
+    };
+  };
+
+  async function executeToolCall(provider: ToolProvider, call: ToolCall, turn: TurnInput): Promise<string> {
+    let parsedArgs: unknown = {};
+    if (call.args.trim() !== "") {
+      try {
+        parsedArgs = JSON.parse(call.args);
+      } catch (err) {
+        turn.log.error(err);
+        return `Error: invalid JSON arguments for tool "${call.name}": ${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
+    try {
+      return await provider.call(call.name, parsedArgs, turn.signal);
+    } catch (err) {
+      if (turn.signal.aborted) throw err;
+      turn.log.error(err);
+      const detail = err instanceof Error ? err.message : String(err);
+      return `Error calling tool "${call.name}": ${detail}`;
+    }
+  }
 
   const plugin: TurnPlugin = {
     locales,
@@ -167,32 +229,99 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
     beforeModel: options.beforeModel ?? (async () => ({ state: null })),
     keepsPendingAction: options.keepsPendingAction ?? (() => false),
 
-    modelRequest:
-      options.modelRequest ??
-      (async (turn, state) => {
-        const system = typeof options.system === "function" ? await options.system(turn, state) : options.system;
-        const tools = [...(handoffTool ? [handoffTool] : []), ...(options.tools ?? [])];
-        return {
-          system,
-          ...(tools.length > 0 ? { tools } : {}),
-          ...(handoffTool ? { handoffTool: handoffTool.name } : {}),
-        };
-      }),
+    modelRequest: async (turn, state) => {
+      const req = options.modelRequest
+        ? await options.modelRequest(turn, state)
+        : await buildBaseModelRequest(turn, state);
+      turnRequests.set(turn, req);
+      return req;
+    },
 
-    selectCalls: options.selectCalls ?? ((_state, calls) => calls),
+    selectCalls,
 
     finalize:
       options.finalize ??
-      (async (turn, _state, draft) => {
-        const trimmed = draft.text.trim();
-        const announced = detectAnnounced && !draft.handoff && announcesHandoff(trimmed, turn.language);
-        const handoff = draft.handoff || announced;
+      (async (turn, state, draft) => {
+        const provider = options.toolProvider;
+        let currentDraft = draft;
+        let extraPrompt = 0;
+        let extraCompletion = 0;
+        let ranTools = false;
+
+        if (provider && !currentDraft.handoff && currentDraft.calls.length > 0) {
+          const baseReq = turnRequests.get(turn) ?? (await buildBaseModelRequest(turn, state));
+          const messages: ChatMessage[] = [...turn.messages];
+
+          for (let round = 0; round < maxToolRounds && currentDraft.calls.length > 0 && !currentDraft.handoff; round++) {
+            if (turn.signal.aborted) break;
+            ranTools = true;
+            const normalizedCalls: ToolCall[] = currentDraft.calls.map((call, idx) => ({
+              id: call.id || `call_${round + 1}_${idx + 1}`,
+              name: call.name,
+              args: call.args,
+            }));
+            messages.push({
+              role: "assistant",
+              content: currentDraft.text,
+              tool_calls: normalizedCalls,
+            });
+
+            for (const call of normalizedCalls) {
+              const result = await executeToolCall(provider, call, turn);
+              messages.push({
+                role: "tool",
+                tool_call_id: call.id,
+                content: result,
+              });
+            }
+
+            // On the final allowed round, drop site tools so the model answers with the gathered tool results.
+            const isFinalRound = round === maxToolRounds - 1;
+            const followUpReq: ModelRequest = isFinalRound
+              ? {
+                  system: baseReq.system,
+                  messages,
+                  ...(handoffTool ? { tools: [handoffTool], handoffTool: handoffTool.name } : {}),
+                }
+              : { ...baseReq, messages };
+
+            let roundText = "";
+            let roundHandoff = false;
+            let roundCalls: ToolCall[] = [];
+            try {
+              const stream = await turn.llm.stream(followUpReq, turn.signal);
+              for await (const event of stream) {
+                if (event.type === "text") roundText += event.text;
+                else if (event.type === "handoff") roundHandoff = true;
+                else if (event.type === "tools") roundCalls.push(...selectCalls(state, event.calls));
+                else if (event.type === "usage") {
+                  extraPrompt += event.prompt;
+                  extraCompletion += event.completion;
+                }
+              }
+            } catch (err) {
+              if (turn.signal.aborted) throw err;
+              turn.log.error(err);
+              currentDraft = { text: "", handoff: false, calls: [] };
+              break;
+            }
+            currentDraft = { text: roundText, handoff: roundHandoff, calls: roundCalls };
+          }
+        }
+
+        const trimmed = currentDraft.text.trim();
+        const announced = detectAnnounced && !currentDraft.handoff && announcesHandoff(trimmed, turn.language);
+        const handoff = currentDraft.handoff || announced;
         const fallbackConnecting = connecting[turn.language] ?? connecting[locales[0]] ?? BASIC_TURN_TEXTS.en.connecting;
-        const text = trimmed || (handoff ? fallbackConnecting : "");
+        const toolFallback = BASIC_TURN_TEXTS[builtinLocale(turn.language)].toolError;
+        const text = trimmed || (handoff ? fallbackConnecting : ranTools ? toolFallback : "");
         return {
           text,
           status: "complete",
           handoff,
+          ...(extraPrompt > 0 || extraCompletion > 0
+            ? { usage: { prompt: extraPrompt, completion: extraCompletion } }
+            : {}),
         };
       }),
 

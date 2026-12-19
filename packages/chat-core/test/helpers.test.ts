@@ -14,7 +14,7 @@ import {
   TRANSFER_TO_HUMAN_TOOL,
   translateReply,
 } from "../dist/helpers/index.js";
-import type { AgentChannel, ChatDb, ChatRedis, ChatStore, LlmClient, StreamEvent, TurnInput } from "../dist/types.js";
+import type { AgentChannel, ChatDb, ChatRedis, ChatStore, LlmClient, ModelRequest, StreamEvent, ToolProvider, TurnInput } from "../dist/types.js";
 import { runAiTurn, useFixture } from "./runtime-fixture.ts";
 
 test("TRANSFER_TO_HUMAN_TOOL defines a parameterless function tool", () => {
@@ -521,4 +521,289 @@ test("createBasicTurnPlugin runs a full turn with only a system prompt and suppo
   });
   assert.equal(withDailyFilter.countsTowardDailyLimit?.({ channel: "telegram", content: "loc", place: { latitude: 1, longitude: 2 }, language: "en" }), false);
   assert.equal(withDailyFilter.countsTowardDailyLimit?.({ channel: "web", content: "loc", place: { latitude: 1, longitude: 2 }, language: "en" }), true);
+});
+
+test("createBasicTurnPlugin executes multi-round ToolProvider calls with native tool messages, enforces maxToolRounds, and handles tool errors without 502", async () => {
+  const createMemoryDb = (): ChatDb => {
+    let nextId = 1;
+    return {
+      async connect() {
+        throw new Error("unexpected connect");
+      },
+      async query(sql) {
+        if (sql.includes("FROM chat_messages WHERE session_id = $1 ORDER BY id DESC LIMIT 1")) {
+          return { rows: [], rowCount: 0 };
+        }
+        if (sql.includes("INSERT INTO chat_messages")) {
+          return { rows: [{ id: String(++nextId) } as never], rowCount: 1 };
+        }
+        if (sql.includes("mode <> 'ai'")) {
+          return { rows: [{ mode: "ai", advanced: false } as never], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 0 };
+      },
+    };
+  };
+
+  const baseSession = {
+    id: "00000000-0000-4000-8000-000000000002",
+    channel: "web",
+    locale: "en",
+    mode: "ai" as const,
+    handoff_thread: null,
+    shared_location: null,
+    draft_version: null,
+  };
+
+  // 1. Multi-round tool calls (2 rounds of tools -> final reply) using native assistant tool_calls + role: "tool".
+  const requests: ModelRequest[] = [];
+  const calledTools: Array<{ name: string; args: unknown }> = [];
+  const provider: ToolProvider = {
+    async list() {
+      return [
+        {
+          name: "find_customer",
+          description: "Find customer ID by email",
+          parameters: { type: "object", properties: { email: { type: "string" } }, required: ["email"] },
+        },
+        {
+          name: "get_order_status",
+          description: "Look up order status",
+          parameters: { type: "object", properties: { customer_id: { type: "string" } }, required: ["customer_id"] },
+        },
+      ];
+    },
+    async call(name, args) {
+      calledTools.push({ name, args });
+      if (name === "find_customer") return JSON.stringify({ customer_id: "C-7" });
+      if (name === "get_order_status") return JSON.stringify({ status: "shipped", eta: "tomorrow" });
+      throw new Error(`unexpected tool ${name}`);
+    },
+  };
+
+  let llmCallIndex = 0;
+  const multiRoundLlm: LlmClient = {
+    model: "fake-tool-model",
+    async stream(request) {
+      requests.push(structuredClone(request));
+      const idx = llmCallIndex++;
+      return (async function* (): AsyncGenerator<StreamEvent> {
+        if (idx === 0) {
+          yield { type: "tools", calls: [{ id: "tc_1", name: "find_customer", args: '{"email":"a@b.com"}' }] };
+          yield { type: "usage", prompt: 20, completion: 10 };
+        } else if (idx === 1) {
+          yield { type: "tools", calls: [{ id: "tc_2", name: "get_order_status", args: '{"customer_id":"C-7"}' }] };
+          yield { type: "usage", prompt: 40, completion: 12 };
+        } else {
+          yield { type: "text", text: "Your order has shipped and arrives tomorrow." };
+          yield { type: "usage", prompt: 60, completion: 15 };
+        }
+      })();
+    },
+    async json() {
+      return { content: "{}", promptTokens: 0, completionTokens: 0 };
+    },
+  };
+
+  const turnPlugin = createBasicTurnPlugin({
+    system: "You help check orders.",
+    locales: ["en", "zh"],
+    handoffTool: false,
+    toolProvider: provider,
+  });
+
+  useFixture({
+    db: createMemoryDb(),
+    redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
+    llm: multiRoundLlm,
+    turn: turnPlugin,
+    handoff: createDefaultHandoffPlugin(),
+  });
+
+  const multiResult = await runAiTurn({
+    session: baseSession,
+    siteLocale: "en",
+    language: "en",
+    messages: [{ role: "user", content: "Where is my order for a@b.com?" }],
+    lastContent: "Where is my order for a@b.com?",
+    stored: "Where is my order for a@b.com?",
+    settings: await turnPlugin.settings(),
+    signal: new AbortController().signal,
+    log: { error: () => {}, warn: () => {} },
+  });
+
+  assert.deepEqual(multiResult, { kind: "reply", text: "Your order has shipped and arrives tomorrow." });
+  assert.deepEqual(calledTools, [
+    { name: "find_customer", args: { email: "a@b.com" } },
+    { name: "get_order_status", args: { customer_id: "C-7" } },
+  ]);
+  assert.equal(requests.length, 3);
+  assert.deepEqual(requests[0].tools?.map((t) => t.name), ["find_customer", "get_order_status"]);
+  assert.deepEqual(requests[1].messages.slice(-2), [
+    { role: "assistant", content: "", tool_calls: [{ id: "tc_1", name: "find_customer", args: '{"email":"a@b.com"}' }] },
+    { role: "tool", tool_call_id: "tc_1", content: '{"customer_id":"C-7"}' },
+  ]);
+  assert.deepEqual(requests[2].messages.slice(-2), [
+    { role: "assistant", content: "", tool_calls: [{ id: "tc_2", name: "get_order_status", args: '{"customer_id":"C-7"}' }] },
+    { role: "tool", tool_call_id: "tc_2", content: '{"status":"shipped","eta":"tomorrow"}' },
+  ]);
+
+  // 2. Round cap (maxToolRounds: 2) stops infinite tool loops and drops site tools on the final reply round.
+  let loopCalls = 0;
+  let finalRoundTools: unknown = "unset";
+  const infiniteToolLlm: LlmClient = {
+    model: "fake-loop-model",
+    async stream(request) {
+      loopCalls++;
+      if (loopCalls === 3) {
+        finalRoundTools = request.tools;
+        return (async function* (): AsyncGenerator<StreamEvent> {
+          yield { type: "text", text: "Summary after reaching the tool limit." };
+        })();
+      }
+      return (async function* (): AsyncGenerator<StreamEvent> {
+        yield { type: "tools", calls: [{ id: `loop_${loopCalls}`, name: "find_customer", args: '{"email":"a@b.com"}' }] };
+      })();
+    },
+    async json() {
+      return { content: "{}", promptTokens: 0, completionTokens: 0 };
+    },
+  };
+
+  const cappedPlugin = createBasicTurnPlugin({
+    system: "You help check orders.",
+    handoffTool: false,
+    toolProvider: provider,
+    maxToolRounds: 2,
+  });
+  useFixture({
+    db: createMemoryDb(),
+    redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
+    llm: infiniteToolLlm,
+    turn: cappedPlugin,
+    handoff: createDefaultHandoffPlugin(),
+  });
+  const cappedResult = await runAiTurn({
+    session: baseSession,
+    siteLocale: "en",
+    language: "en",
+    messages: [{ role: "user", content: "Keep checking" }],
+    lastContent: "Keep checking",
+    stored: "Keep checking",
+    settings: await cappedPlugin.settings(),
+    signal: new AbortController().signal,
+    log: { error: () => {}, warn: () => {} },
+  });
+  assert.deepEqual(cappedResult, { kind: "reply", text: "Summary after reaching the tool limit." });
+  assert.equal(loopCalls, 3);
+  assert.equal(finalRoundTools, undefined, "site tools must be removed on the final follow-up after maxToolRounds");
+
+  // 3. Tool call error feeds back to the model and never causes a 502; list() error also degrades cleanly.
+  const loggedErrors: unknown[] = [];
+  const failingProvider: ToolProvider = {
+    async list() {
+      return [{ name: "get_order_status", description: "Check order", parameters: { type: "object", properties: {} } }];
+    },
+    async call() {
+      throw new Error("Order service offline");
+    },
+  };
+  let errRound = 0;
+  let seenToolErrorMsg = "";
+  const errorRecoverLlm: LlmClient = {
+    model: "fake-recover-model",
+    async stream(request) {
+      const idx = errRound++;
+      if (idx === 1) {
+        const toolMsg = request.messages.find((m) => m.role === "tool");
+        seenToolErrorMsg = toolMsg?.content ?? "";
+      }
+      return (async function* (): AsyncGenerator<StreamEvent> {
+        if (idx === 0) {
+          yield { type: "tools", calls: [{ id: "tc_err", name: "get_order_status", args: "{}" }] };
+        } else {
+          yield { type: "text", text: "Sorry, the order system is currently unavailable. Please try again later." };
+        }
+      })();
+    },
+    async json() {
+      return { content: "{}", promptTokens: 0, completionTokens: 0 };
+    },
+  };
+  const errPlugin = createBasicTurnPlugin({
+    system: "Support",
+    handoffTool: false,
+    toolProvider: failingProvider,
+  });
+  useFixture({
+    db: createMemoryDb(),
+    redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
+    llm: errorRecoverLlm,
+    turn: errPlugin,
+    handoff: createDefaultHandoffPlugin(),
+  });
+  const errResult = await runAiTurn({
+    session: baseSession,
+    siteLocale: "en",
+    language: "en",
+    messages: [{ role: "user", content: "Check order 1" }],
+    lastContent: "Check order 1",
+    stored: "Check order 1",
+    settings: await errPlugin.settings(),
+    signal: new AbortController().signal,
+    log: { error: (e) => loggedErrors.push(e), warn: () => {} },
+  });
+  assert.equal(errResult.kind, "reply");
+  assert.match(seenToolErrorMsg, /Order service offline/);
+  assert.equal(loggedErrors.length, 1);
+
+  // If toolProvider.list() fails, the turn still answers without 502.
+  const listFailProvider: ToolProvider = {
+    async list() {
+      throw new Error("MCP endpoint unreachable");
+    },
+    async call() {
+      return "";
+    },
+  };
+  const listFailLlm: LlmClient = {
+    model: "fake-fallback",
+    async stream() {
+      return (async function* (): AsyncGenerator<StreamEvent> {
+        yield { type: "text", text: "我可以先解答一般问题。" };
+      })();
+    },
+    async json() {
+      return { content: "{}", promptTokens: 0, completionTokens: 0 };
+    },
+  };
+  const listFailPlugin = createBasicTurnPlugin({
+    system: "Support",
+    locales: ["zh"],
+    handoffTool: false,
+    toolProvider: listFailProvider,
+  });
+  useFixture({
+    db: createMemoryDb(),
+    redis: { isReady: false, withCommandOptions: () => ({ eval: async () => [0, 0] }) },
+    llm: listFailLlm,
+    turn: listFailPlugin,
+    handoff: createDefaultHandoffPlugin(),
+  });
+  const listFailResult = await runAiTurn({
+    session: { ...baseSession, locale: "zh" },
+    siteLocale: "zh",
+    language: "zh",
+    messages: [{ role: "user", content: "营业时间？" }],
+    lastContent: "营业时间？",
+    stored: "营业时间？",
+    settings: await listFailPlugin.settings(),
+    signal: new AbortController().signal,
+    log: { error: (e) => loggedErrors.push(e), warn: () => {} },
+  });
+  assert.deepEqual(listFailResult, { kind: "reply", text: "我可以先解答一般问题。" });
+  assert.equal(loggedErrors.length, 2);
+
+  // Invalid maxToolRounds throws at construction time.
+  assert.throws(() => createBasicTurnPlugin({ system: "Support", maxToolRounds: 0 }), /maxToolRounds/i);
 });
