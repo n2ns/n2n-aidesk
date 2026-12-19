@@ -1,12 +1,14 @@
 const ANNOUNCES_EN =
-  /\b(?:i am|i'm|i’m|i will|i'll|let me) (?:now )?(?:connect|transfer)(?:ing)? you\b|\b(?:connecting|transferring) you (?:to|with)\b/i;
+  /\b(?:(?:i am|i'm|i’m|i will|i'll|i’ll|let me)\s+(?:now\s+)?(?:connect|transfer)(?:ing)?|connecting|transferring)\s+you\s+(?:now\s+)?(?:over\s+)?(?:to|with)\s+(?:(?:a|an|the|our|my|one|member|of|human|live|customer|service|support|billing|technical|sales|dedicated|real)\s+){0,5}(?:colleague|agent|specialist|representative|rep|team|human|support|staff|operator|advisor|person)\b/i;
 const NEGATED_EN =
   /\b(?:not|no|never|won't|will\s+not|cannot|can't|don't|do\s+not|aren't|isn't)\b/i;
 const QUESTION_OR_CONDITIONAL_EN =
   /[?？]|\b(?:if|once|when\s+you|would\s+you\s+like|can\s+connect|could\s+connect|happy\s+to\s+connect|let\s+me\s+know)\b/i;
 
-const ANNOUNCES_ZH =
-  /正在.{0,8}(?:转接|连接|接通)|(?:转接|连接)(?:同事|人工客服|人工)中|(?:我|这就|现在|马上)(?:会|先|来)?(?:帮您|为您|把您|给您)?(?:转接|转给|接通|连接)(?:给)?(?:同事|人工|客服)/;
+const HUMAN_TARGET_ZH = "(?:我们的|我的)?(?:人工客服|同事|人工|客服|专员|工作人员|售后|技术支持)";
+const ANNOUNCES_ZH = new RegExp(
+  `正在[^，。！？；,.!?;]{0,8}(?:转接|转给|接通|连接|转)(?:给|到)?${HUMAN_TARGET_ZH}|(?:转接|连接|接通)${HUMAN_TARGET_ZH}中|(?:我|这就|现在|马上)(?:会|先|来)?(?:帮您|为您|把您|给您)?(?:转接|转给|接通|连接|转)(?:给|到)?${HUMAN_TARGET_ZH}`,
+);
 const NEGATED_ZH =
   /不(?:会|能|要|需要|用|是)|没(?:有)?(?:正在)?(?:转接|连接|接通|转给)|并非|暂不|无需/;
 const QUESTION_OR_CONDITIONAL_ZH =

@@ -63,6 +63,15 @@ test("announcesHandoff distinguishes active transfers from offers and questions"
   assert.equal(announcesHandoff("您要我为您转接人工吗", "zh"), false);
 });
 
+test("announcesHandoff ignores non-human connections such as routers and networks", () => {
+  assert.equal(announcesHandoff("路由器指示灯显示正在连接中。请重启路由器。", "zh"), false);
+  assert.equal(announcesHandoff("电视盒子正在连接网络，请稍等一分钟。", "zh"), false);
+  assert.equal(
+    announcesHandoff("Our technician will be connecting you to the fiber network on Monday.", "en"),
+    false,
+  );
+});
+
 test("stripHandoffAnnouncement removes transfer sentences while preserving lead text", () => {
   assert.equal(
     stripHandoffAnnouncement("Your refund needs manual review. Connecting you to a human agent now.", "en"),
