@@ -142,7 +142,7 @@ async function setup(t: TestContext, options: SetupOptions = {}) {
   };
   const modeOf = async (sessionId: string) =>
     (await pool.query<{ mode: string }>("SELECT mode FROM chat_sessions WHERE id = $1", [sessionId])).rows[0].mode;
-  return { ...first, start, newPool, pool, sent, errors, privateMessage, topicMessage, humanSession, modeOf };
+  return { ...first, start, newPool, pool, apps, sent, errors, privateMessage, topicMessage, humanSession, modeOf };
 }
 
 test("item 1: NUL characters outside message.text are stored and the update is handled", { skip: !dbUrl }, async (t) => {
@@ -318,4 +318,42 @@ test("item 6: service messages in a topic (title change, pin, topic closed or re
   // a service message in a private chat is not answered either
   assert.equal((await s.post(s.privateMessage(6010, 691, { pinned_message: { message_id: 1, date: 1, chat: { id: 691, type: "private" } } }))).statusCode, 200);
   assert.deepEqual(s.sent, []);
+});
+
+test("item 8: the same chat registered on a new Fastify instance mounts the webhook there too", { skip: !dbUrl }, async (t) => {
+  const s = await setup(t);
+  await s.app.close();
+  const app = Fastify();
+  s.apps.push(app);
+  await app.register(s.chat.fastify);
+  await app.ready();
+  assert.equal(app.printRoutes().match(/webhook/g)?.length, 1, "mounted once on the new instance");
+  const res = await app.inject({
+    method: "POST", url: "/telegram/webhook", headers: { "x-telegram-bot-api-secret-token": SECRET },
+    payload: s.privateMessage(8001, 801, { text: "/start" }),
+  });
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(s.sent.map((m) => m.text), [TELEGRAM_BOT_TEXTS.welcome.en]);
+});
+
+test("item 8: telegramAgent trims supportChatId", { skip: !dbUrl }, async (t) => {
+  const s = await setup(t, { customer: false });
+  const bot = createTelegramBot({ token: "t", chatId: String(SUPPORT) });
+  const webhook = telegramWebhook({ bot, secret: SECRET });
+  const chat = createChat({
+    db: s.pool, llm: { model: "none", stream: async () => (async function* () {})(), json: async () => ({ content: "{}", promptTokens: 0, completionTokens: 0 }) },
+    turn: turnPlugin(["en"]), handoff: handoffPlugin, agent: telegramAgent({ bot, supportChatId: ` ${SUPPORT} `, webhook }),
+  });
+  const app = Fastify();
+  s.apps.push(app);
+  await app.register(chat.fastify);
+  await app.ready();
+  const sessionId = await s.humanSession(81);
+  const res = await app.inject({
+    method: "POST", url: "/telegram/webhook", headers: { "x-telegram-bot-api-secret-token": SECRET },
+    payload: s.topicMessage(8101, 81, { text: "Reply in a trimmed group" }),
+  });
+  assert.equal(res.statusCode, 200);
+  const { rows } = await s.pool.query("SELECT content FROM chat_messages WHERE session_id = $1 AND role = 'agent'", [sessionId]);
+  assert.deepEqual(rows.map((r) => r.content), ["Reply in a trimmed group"]);
 });

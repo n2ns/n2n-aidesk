@@ -757,16 +757,20 @@ export type TelegramAgentRole = { supportChatId: string; notices: TelegramSuppor
 export type TelegramCustomerRole = { botTexts: TelegramBotTexts };
 
 // POST /telegram/webhook for whichever Telegram roles a chat has: pass the same webhook to telegramAgent() and
-// telegramCustomer(); the first of them registered by chat.fastify mounts it, once per chat. Support-group updates go
-// to the agent role and private-chat updates to the customer role; updates for a role the chat does not have are
-// acknowledged and ignored.
+// telegramCustomer(); the first of them registered by chat.fastify mounts it, once per chat and Fastify instance.
+// Support-group updates go to the agent role and private-chat updates to the customer role; updates for a role the
+// chat does not have are acknowledged and ignored.
 export function telegramWebhook({ bot, secret }: TelegramWebhookOptions) {
-  const mounted = new WeakSet<object>();
+  // per chat, the Fastify instances (the ones chat.fastify is registered on) that have the route
+  const mounted = new WeakMap<object, WeakSet<FastifyInstance>>();
   return {
     routes(chat: object) {
-      return async (app: FastifyInstance) => {
-        if (mounted.has(chat)) return;
-        mounted.add(chat);
+      // skip-override: app is the instance chat.fastify is registered on, shared by both roles' registrations
+      return Object.assign(async (app: FastifyInstance) => {
+        const apps = mounted.get(chat) ?? new WeakSet<FastifyInstance>();
+        mounted.set(chat, apps);
+        if (apps.has(app)) return;
+        apps.add(app);
         const ctx = chatContext(chat);
         const agent = (ctx.agent as { [TELEGRAM_ROLE]?: TelegramAgentRole } | undefined)?.[TELEGRAM_ROLE];
         const customer = (ctx.customers.get("telegram") as { [TELEGRAM_ROLE]?: TelegramCustomerRole } | undefined)?.[TELEGRAM_ROLE];
@@ -776,7 +780,7 @@ export function telegramWebhook({ bot, secret }: TelegramWebhookOptions) {
           ...(agent ? { supportChatId: agent.supportChatId, notices: agent.notices } : {}),
           ...(customer ? { botTexts: customer.botTexts } : {}),
         }));
-      };
+      }, { [Symbol.for("skip-override")]: true });
     },
   };
 }

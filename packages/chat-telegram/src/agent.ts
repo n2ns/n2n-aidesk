@@ -25,7 +25,7 @@ export function telegramAgent(options: TelegramAgentOptions) {
     throw new Error("telegramAgent: supportChatId must be a non-empty string");
   }
   const role: TelegramAgentRole = {
-    supportChatId: options.supportChatId,
+    supportChatId: options.supportChatId.trim(),
     notices: resolveNotices(options.language, options.notices),
   };
   const base = telegramChannel({ bot: options.bot });
