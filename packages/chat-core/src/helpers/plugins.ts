@@ -238,6 +238,11 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
       "createBasicTurnPlugin: custom `tools` require a `finalize` handler to process tool calls (the default finalize ignores custom tools)",
     );
   }
+  for (const hook of ["beforeTurn", "afterTurn"] as const) {
+    if (options[hook] && options.finalize) {
+      throw new Error(`createBasicTurnPlugin: \`${hook}\` works with the default finalize only; it cannot be combined with a custom \`finalize\``);
+    }
+  }
   const maxToolRounds = options.maxToolRounds ?? DEFAULT_MAX_TOOL_ROUNDS;
   if (!Number.isInteger(maxToolRounds) || maxToolRounds < 1) {
     throw new Error("createBasicTurnPlugin: `maxToolRounds` must be a positive integer");

@@ -80,7 +80,8 @@ export function createTurns(ctx: ChatContext) {
   async function runAiTurn(params: RunAiTurnParams): Promise<AiTurnResult> {
     const releasePin = pinSessionEpoch(params.session.id);
     const started = Date.now();
-    const usage = { prompt: 0, completion: 0 };
+    // model: "server" when the plugin gave the reply without the model (as the stored reply says)
+    const usage: { prompt: number; completion: number; model?: string } = { prompt: 0, completion: 0 };
     try {
       const result = await executeAiTurn(params, usage);
       ctx.emit({
@@ -88,7 +89,7 @@ export function createTurns(ctx: ChatContext) {
         sessionId: params.session.id,
         channel: params.session.channel ?? "web",
         status: result.kind,
-        model: ctx.llm.model,
+        model: usage.model ?? ctx.llm.model,
         promptTokens: usage.prompt,
         completionTokens: usage.completion,
         latencyMs: Date.now() - started,
@@ -99,7 +100,7 @@ export function createTurns(ctx: ChatContext) {
     }
   }
 
-  async function executeAiTurn(params: RunAiTurnParams, usageTotal: { prompt: number; completion: number }): Promise<AiTurnResult> {
+  async function executeAiTurn(params: RunAiTurnParams, usageTotal: { prompt: number; completion: number; model?: string }): Promise<AiTurnResult> {
     const { session, siteLocale, language, messages, clientPreviousReply, clientMessageId, lastContent, stored, place, settings, signal, log } = params;
     const { llm, turn: plugin, handoff: handoffPlugin } = ctx;
     const id = session.id;
@@ -184,6 +185,7 @@ export function createTurns(ctx: ChatContext) {
 
     // the plugin gives this turn's reply itself (in finalize): only the customer message is stored before it
     if ("withoutModel" in before && before.withoutModel) {
+      usageTotal.model = "server";
       const userMessageId = await addMessage(id, "user", stored, undefined, !plugin.keepsPendingAction(turn, state), place);
       const outcome = await relay(session, turn, state, (async function* (): AsyncGenerator<StreamEvent> {})(), userMessageId, startEpoch, usageTotal, clientMessageId, "server");
       return turnResult(outcome, turn, userMessageId, clientMessageId);

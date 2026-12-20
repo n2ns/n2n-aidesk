@@ -14,7 +14,7 @@ import {
   TRANSFER_TO_HUMAN_TOOL,
   translateReply,
 } from "../dist/helpers/index.js";
-import type { AgentChannel, ChatRedis, ChatStore, LlmClient, ModelRequest, StreamEvent, ToolProvider, TurnInput } from "../dist/types.js";
+import type { AgentChannel, ChatEvent, ChatRedis, ChatStore, LlmClient, ModelRequest, StreamEvent, ToolProvider, TurnInput } from "../dist/types.js";
 import { ctx, runAiTurn, useFixture } from "./runtime-fixture.ts";
 
 test("TRANSFER_TO_HUMAN_TOOL defines a parameterless function tool", () => {
@@ -1354,4 +1354,40 @@ test("review #3: auto-translation checks use the plugin's custom languageOf rule
   assert.equal(translateCalls, 1);
   assert.equal(translatedOk.handoff, false, "valid Tibetan translation must pass re-check using custom languageOf");
   assert.equal(translatedOk.text, "བཀྲ་ཤིས་བདེ་ལེགས།");
+});
+
+test("a turn beforeTurn answers is reported as the server's, and beforeTurn or afterTurn with a custom finalize is refused", async (t) => {
+  const turnPlugin = createBasicTurnPlugin({ system: "Support", beforeTurn: async () => ({ reply: "Answered by the site." }) });
+  const sessionId = "00000000-0000-4000-8000-0000000000b7";
+  await ctx.store.ensureSession(sessionId, "en", null, "web");
+  const llm: LlmClient = {
+    model: "fake-model",
+    async stream() {
+      throw new Error("the model is not asked");
+    },
+    async json() {
+      return { content: "{}", promptTokens: 0, completionTokens: 0 };
+    },
+  };
+  useFixture({ llm, turn: turnPlugin, handoff: createDefaultHandoffPlugin() });
+  const events: ChatEvent[] = [];
+  t.mock.method(ctx, "emit", (event: ChatEvent) => { events.push(event); });
+  const result = await runAiTurn({
+    session: { id: sessionId, channel: "web", locale: "en", mode: "ai", handoff_thread: null, shared_location: null, draft_version: null },
+    siteLocale: "en",
+    language: "en",
+    messages: [{ role: "user", content: "Hi" }],
+    lastContent: "Hi",
+    stored: "Hi",
+    settings: await turnPlugin.settings(),
+    signal: new AbortController().signal,
+    log: { error: () => {}, warn: () => {} },
+  });
+  assert.deepEqual(result, { kind: "reply", text: "Answered by the site." });
+  const completed = events.find((e) => e.type === "turn_completed");
+  assert.equal(completed?.type === "turn_completed" ? completed.model : undefined, "server", "the event names the same model as the stored reply");
+
+  const finalize = async () => ({ text: "x", status: "complete" as const, handoff: false });
+  assert.throws(() => createBasicTurnPlugin({ system: "Support", finalize, beforeTurn: async () => undefined }), /beforeTurn.*finalize/);
+  assert.throws(() => createBasicTurnPlugin({ system: "Support", finalize, afterTurn: async () => undefined }), /afterTurn.*finalize/);
 });
