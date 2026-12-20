@@ -79,16 +79,16 @@ test("telegramChannel marks a post as not delivered only when Telegram answered 
   const notDelivered = (err: unknown) => (err as { notDelivered?: unknown }).notDelivered === true;
   try {
     answers.push(rejected);
-    await assert.rejects(telegramChannel.post("7", "hi"), (err) => notDelivered(err));
+    await assert.rejects(telegramChannel.post("-100123456:7", "hi"), (err) => notDelivered(err));
     answers.push(rejected);
-    await assert.rejects(telegramChannel.postLocation("7", { latitude: 1, longitude: 2 }), (err) => notDelivered(err));
+    await assert.rejects(telegramChannel.postLocation("-100123456:7", { latitude: 1, longitude: 2 }), (err) => notDelivered(err));
     answers.push(() => new Response("Bad Gateway", { status: 502 }));
-    await assert.rejects(telegramChannel.post("7", "hi"), (err) => !notDelivered(err));
+    await assert.rejects(telegramChannel.post("-100123456:7", "hi"), (err) => !notDelivered(err));
     answers.push(() => new Response(JSON.stringify({ ok: false, error_code: 500, description: "Internal" }), { status: 500 }));
-    await assert.rejects(telegramChannel.post("7", "hi"), (err) => !notDelivered(err));
+    await assert.rejects(telegramChannel.post("-100123456:7", "hi"), (err) => !notDelivered(err));
     answers.push(ok, rejected);
-    await assert.rejects(telegramChannel.post("7", `${"x".repeat(3000)}\n${"y".repeat(2000)}`), (err) => !notDelivered(err));
-    await assert.rejects(telegramChannel.post("7", "hi"), (err) => !notDelivered(err));
+    await assert.rejects(telegramChannel.post("-100123456:7", `${"x".repeat(3000)}\n${"y".repeat(2000)}`), (err) => !notDelivered(err));
+    await assert.rejects(telegramChannel.post("-100123456:7", "hi"), (err) => !notDelivered(err));
   } finally {
     resetTelegramChat();
   }
@@ -316,8 +316,8 @@ test("setTelegramChat merges custom notices and webhook uses overridden notice t
   for (const text of Object.values(DEFAULT_TELEGRAM_NOTICES)) {
     assert.equal(/[^\x20-\x7e]/.test(text), false, `default notice must be plain ASCII English: ${text}`);
   }
-  assert.equal(await telegramChannel.openThread("Topic"), "42");
-  await telegramChannel.post("42", "Hello");
+  assert.equal(await telegramChannel.openThread("Topic"), "-100999:42");
+  await telegramChannel.post("-100999:42", "Hello");
   assert.deepEqual(sentToTopic, [{ threadId: 42, text: "Hello" }]);
 
   resetWebhookReminders();
@@ -948,7 +948,7 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
     const threadRow = sql.get<{ handoff_thread: string }>(
       "SELECT handoff_thread FROM chat_sessions WHERE id = ?", sessionRow.session_id
     )!;
-    const threadId = Number(threadRow.handoff_thread);
+    const threadId = Number(threadRow.handoff_thread.split(":")[1]);
     failNextChatSend = true;
     const agentFirst = await postUpdate({
       update_id: 4001,
@@ -1013,7 +1013,7 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
 
     // 7. Staff replies support bigint chat_messages.id values exceeding 32-bit INT4 max.
     sql.run("UPDATE sqlite_sequence SET seq = 2999999999 WHERE name = 'chat_messages'");
-    const bigReply = await chat.agentReply(String(threadId), "Bigint reply", "telegram:4002");
+    const bigReply = await chat.agentReply(threadRow.handoff_thread, "Bigint reply", "telegram:4002");
     assert.deepEqual(bigReply, { kind: "stored", sessionId: sessionRow.session_id, messageId: 3_000_000_000, reopened: false });
   } finally {
     await app.close();
@@ -1483,11 +1483,11 @@ test("defects 1, 2, and 5: atomic user message binding, /human handoff stage rec
          JOIN chat_telegram_customers tc ON tc.session_id = s.id
          WHERE tc.telegram_chat_id = 4001`,
       )!;
-      const threadId = Number(sess.handoff_thread);
+      const threadId = Number(sess.handoff_thread.split(":")[1]);
       sentToChat.length = 0;
 
       // The reply of update 7201 is stored (as if the process stopped right after); the outbox delivers it once.
-      const committed = await chat.agentReply(String(threadId), "Recovered staff reply", "telegram:7201");
+      const committed = await chat.agentReply(sess.handoff_thread, "Recovered staff reply", "telegram:7201");
       assert.equal(committed.kind, "stored");
       await deliverNow();
 
@@ -1720,7 +1720,7 @@ test("re-review defects 1-4: handoff completion, lost note delivery, web recover
          WHERE tc.telegram_chat_id = 5001`,
       )!;
       tgSessionId = sess.id;
-      tgThreadId = Number(sess.handoff_thread);
+      tgThreadId = Number(sess.handoff_thread.split(":")[1]);
       assert.equal(sess.mode, "human");
 
       // Staff closes the session back to AI before Telegram redelivers update 8101.
@@ -1814,7 +1814,7 @@ test("re-review defects 1-4: handoff completion, lost note delivery, web recover
       const webSessionId = "33333333-3333-4333-8333-333333333333";
       const webThreadId = 950;
       sql.run(
-        "INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread) VALUES (?, 'web', 'en', 'ai', ?)", webSessionId, String(webThreadId)
+        "INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread) VALUES (?, 'web', 'en', 'ai', ?)", webSessionId, `-100850:${webThreadId}`
       );
 
       const events: ChatEvent[] = [];
@@ -2104,7 +2104,7 @@ test("re-review round 2 defects 1-3: permanent vs transient errors, handoff dedu
          JOIN chat_telegram_customers tc ON tc.session_id = s.id
          WHERE tc.telegram_chat_id = 6001`,
       )!;
-      const threadId = Number(sess.handoff_thread);
+      const threadId = Number(sess.handoff_thread.split(":")[1]);
       const staffUpdate = (id: number, text: string) => ({
         update_id: id,
         message: { chat: { id: -100900, type: "supergroup" }, message_thread_id: threadId, from: { id: 99, is_bot: false }, text },
@@ -2198,7 +2198,7 @@ test("re-review round 2 defects 1-3: permanent vs transient errors, handoff dedu
       const webThread = 960;
       sql.run(
         "INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since, away_notice) VALUES (?, 'web', 'en', 'human', ?, ?, 'left')",
-        webId, String(webThread), Date.now() - 5 * 60_000,
+        webId, `-100900:${webThread}`, Date.now() - 5 * 60_000,
       );
 
       let releaseSelect!: () => void;
@@ -2448,7 +2448,7 @@ test("re-review round 3 defects 1-2: 401/404 retryability and concurrent failure
          JOIN chat_telegram_customers tc ON tc.session_id = s.id
          WHERE tc.telegram_chat_id = 7001`,
       )!;
-      const threadId = Number(sess.handoff_thread);
+      const threadId = Number(sess.handoff_thread.split(":")[1]);
 
       sentToChat.length = 0;
       chatErrorQueue.push({ status: 404, error_code: 404, description: "Not Found" });
@@ -2478,7 +2478,7 @@ test("re-review round 3 defects 1-2: 401/404 retryability and concurrent failure
          JOIN chat_telegram_customers tc ON tc.session_id = s.id
          WHERE tc.telegram_chat_id = 7002`,
       )!;
-      const threadId = Number(sess.handoff_thread);
+      const threadId = Number(sess.handoff_thread.split(":")[1]);
       const staffUpdate = (id: number, text: string) => ({
         update_id: id,
         message: { chat: { id: -100970, type: "supergroup" }, message_thread_id: threadId, from: { id: 99, is_bot: false }, text },

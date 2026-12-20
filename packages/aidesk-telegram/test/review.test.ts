@@ -94,12 +94,12 @@ async function setup(t: TestContext, options: SetupOptions = {}) {
   const locales = options.locales ?? ["en"];
   const apps: FastifyInstance[] = [];
   // a chat and its app
-  const start = async () => {
-    const bot = createTelegramBot({ token: "t", chatId: String(SUPPORT) });
+  const start = async (support = SUPPORT) => {
+    const bot = createTelegramBot({ token: "t", chatId: String(support) });
     const webhook = telegramWebhook({ bot, secret: SECRET });
     const chat = createChat({
       databasePath, migrations: [TELEGRAM_MIGRATIONS], llm, turn: turnPlugin(locales), logger,
-      ...(options.agent === false ? {} : { handoff: handoffPlugin, agent: telegramAgent({ bot, supportChatId: options.supportChatId ?? String(SUPPORT), webhook }) }),
+      ...(options.agent === false ? {} : { handoff: handoffPlugin, agent: telegramAgent({ bot, supportChatId: options.supportChatId ?? String(support), webhook }) }),
       customers: options.customer === false ? [] : [telegramCustomer({ bot, webhook, ...(options.customerTexts ? { texts: options.customerTexts } : {}) })],
       ...options.chatOptions,
     });
@@ -142,7 +142,7 @@ async function setup(t: TestContext, options: SetupOptions = {}) {
     const id = randomUUID();
     db.run(
       "INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since) VALUES (?, 'telegram', 'en', 'human', ?, ?)",
-      id, String(threadId), Date.now(),
+      id, `${SUPPORT}:${threadId}`, Date.now(),
     );
     db.run("INSERT INTO chat_telegram_customers (session_id, telegram_chat_id) VALUES (?, ?)", id, telegramChatId);
     return id;
@@ -585,4 +585,45 @@ test("a full batch of in-flight updates does not block a due retry", { timeout: 
     release.resolve();
     await Promise.all(requests);
   }
+});
+
+test("a group change isolates both directions even when the new group reuses a topic number", async (t) => {
+  const s = await setup(t, {
+    respond: method => method === "createForumTopic" ? Response.json({ ok: true, result: { message_thread_id: 57 } }) : undefined,
+  });
+  await s.post(s.privateMessage(7001, 101, { text: "/human" }));
+  const old = s.db.get("SELECT id, mode, handoff_thread FROM chat_sessions")!;
+  assert.equal(old.mode, "human");
+  await s.app.close();
+  const nextGroup = -100900;
+  const next = await s.start(nextGroup);
+  s.sent.length = 0;
+  const agent = chatContext(next.chat).agent!;
+  await assert.rejects(agent.post(old.handoff_thread, "Old web customer"), { notDelivered: true });
+  await assert.rejects(agent.postLocation(old.handoff_thread, { latitude: 1, longitude: 2 }), { notDelivered: true });
+  await assert.rejects(agent.renameThread(old.handoff_thread, "Old customer"), { notDelivered: true });
+  const reply = (id: number) => s.topicMessage(id, 57, { chat: { id: nextGroup, type: "supergroup" }, text: "New staff" });
+  await next.post(reply(7002));
+  await next.post(s.privateMessage(7003, 101, { text: "Old customer" }));
+  assert.deepEqual({
+    staffReplies: s.db.all("SELECT id FROM chat_messages WHERE session_id = ? AND role = 'agent'", old.id).length,
+    forwards: s.sent.filter(m => m.chatId === String(nextGroup)).length,
+  }, { staffReplies: 0, forwards: 0 });
+
+  await next.post(s.privateMessage(7004, 102, { text: "/human" }));
+  await next.post(reply(7005));
+  const rows = s.db.all("SELECT session_id FROM chat_messages WHERE role = 'agent'");
+  assert.equal(rows.length, 1);
+  assert.notEqual(rows[0].session_id, old.id);
+  assert.deepEqual(s.db.get("SELECT id, mode, handoff_thread FROM chat_sessions WHERE id = ?", old.id), old);
+});
+
+test("a legacy topic number without a group cannot route a reply or customer message", async (t) => {
+  const s = await setup(t);
+  const id = await s.humanSession(57, 101);
+  s.db.run("UPDATE chat_sessions SET handoff_thread = '57' WHERE id = ?", id);
+  await s.post(s.topicMessage(8001, 57, { text: "Staff reply" }));
+  await s.post(s.privateMessage(8002, 101, { text: "Customer message" }));
+  assert.deepEqual(s.db.all("SELECT id FROM chat_messages WHERE session_id = ? AND role = 'agent'", id), []);
+  assert.equal(s.sent.filter(m => m.chatId === String(SUPPORT)).length, 0);
 });

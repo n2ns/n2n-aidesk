@@ -154,7 +154,7 @@ export const telegramWebhook = async (app: any) => {
 };
 
 // The support-group channel bound to the registered bot, looked up on every call.
-const channelFor = () => createTelegramChannel({ bot: telegramChat().bot })(chat);
+const channelFor = () => createTelegramChannel({ bot: telegramChat().bot, supportChatId: telegramChat().supportChatId! })(chat);
 export const telegramChannel = {
   [TELEGRAM_AGENT]: true,
   maxTitleLength: 128,

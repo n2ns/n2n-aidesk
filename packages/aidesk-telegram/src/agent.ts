@@ -28,7 +28,7 @@ export function telegramAgent(options: TelegramAgentOptions) {
     supportChatId: options.supportChatId.trim(),
     notices: resolveNotices(options.language, options.notices),
   };
-  const base = telegramChannel({ bot: options.bot });
+  const base = telegramChannel({ bot: options.bot, supportChatId: role.supportChatId });
   return (chat: object): AgentChannel => Object.assign(base(chat), {
     [TELEGRAM_ROLE]: role,
     routes: options.webhook.routes(chat),

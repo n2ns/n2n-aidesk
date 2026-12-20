@@ -4,7 +4,7 @@ import type { Chat } from "@n2ns/aidesk-core";
 import { chatContext, presenceOf } from "@n2ns/aidesk-core/internal";
 import type { Place } from "@n2ns/aidesk-core/store";
 import { isPermanentTelegramError, TelegramApiError, type SendPartsOptions, type TelegramBot } from "./bot.js";
-import { TELEGRAM_AGENT } from "./channel.js";
+import { TELEGRAM_AGENT, telegramThread, telegramTopic } from "./channel.js";
 import { resolveTelegramSettings, type TelegramChatSettings } from "./settings.js";
 import type { ChatLogger, ChatMessage } from "@n2ns/aidesk-core/types";
 import { createTelegramStore } from "./store.js";
@@ -230,20 +230,21 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
 
   async function handleSupportTopic(msg: TelegramMessage, updateId: number, log: ChatLogger, isAnonymousAdmin = false) {
     const threadId = msg.message_thread_id!;
+    const thread = telegramThread(String(msg.chat.id), threadId);
     const text = msg.text?.trim();
     const previous = topicPending.get(threadId);
     const turn = Promise.withResolvers<void>();
     topicPending.set(threadId, turn.promise);
     // Bind queued commands to the handoff observed on arrival. Even a failed
     // lookup must wait its turn before releasing the next writer.
-    const [, snapshot] = await Promise.allSettled([previous, sessionByThread(String(threadId))]);
+    const [, snapshot] = await Promise.allSettled([previous, sessionByThread(thread)]);
     const notices: (() => Promise<void>)[] = [];
     try {
       if (snapshot.status === "rejected") throw snapshot.reason;
       // If a queued update arrived while the session was in AI mode and an earlier queued reply in this
       // same topic just reopened it to human, refresh the session so a following /close or non-text sees human.
       const session = previous && snapshot.value?.mode === "ai"
-        ? await sessionByThread(String(threadId))
+        ? await sessionByThread(thread)
         : snapshot.value;
       if (!session) return;
 
@@ -251,7 +252,7 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
       if (text && /^\/close(@\w+)?$/.test(text)) {
         // the handoff the session has once its serialized work is ours, not the one seen on arrival
         const closed = await ctx.queue.runSerially(session.id, async () => {
-          const current = await sessionByThread(String(threadId));
+          const current = await sessionByThread(thread);
           return current?.id === session.id ? closeFromTelegram(current, updateId) : false;
         });
         if (closed) {
@@ -265,7 +266,7 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
         // a redelivered or retried update, or one an earlier version already handled, stores nothing
         if (await agentUpdateSeen(updateId)) return;
         // stored with its delivery row in one statement; the core outbox sends it to the customer
-        const stored = await (chat as Chat).agentReply(String(threadId), text, `telegram:${updateId}`);
+        const stored = await (chat as Chat).agentReply(thread, text, `telegram:${updateId}`);
         if (stored.kind === "busy") throw new Error("The session is busy; the update is retried");
         if (stored.kind !== "stored") return;
         await recordAgentUpdate(updateId, stored.messageId, stored.reopened);
@@ -381,7 +382,7 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
 
       const forwardPayloadToStaff = async (payload: { text: string } | { place: Place }, thread: string) => {
         if ((ctx.agent as { [TELEGRAM_AGENT]?: true } | undefined)?.[TELEGRAM_AGENT]) {
-          const threadId = Number(thread);
+          const threadId = telegramTopic(settings.supportChatId!, thread);
           const { staff } = ctx.handoff;
           if ("place" in payload) {
             if (sentParts < 1) {

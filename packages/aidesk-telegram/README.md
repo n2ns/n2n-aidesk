@@ -19,6 +19,12 @@ The SQLite files of this package share one numbering with those of `@n2ns/aidesk
 - [`migrations/0004_telegram.sql`](./migrations/0004_telegram.sql): `chat_telegram_customers`, `chat_telegram_agent_updates` (which update became which staff reply), `chat_telegram_closes`, `chat_telegram_rejections` and `chat_telegram_customer_updates` (`status`, `kind`, `reply`, `sent_parts`, `user_message_id`).
 - [`migrations/0005_telegram_inbound.sql`](./migrations/0005_telegram_inbound.sql): `chat_telegram_inbound` (every webhook update, stored before it is handled).
 
+## Topic identity and upgrades
+
+A Telegram thread is stored as `<supportChatId>:<message_thread_id>`. Treat this value as an opaque string in `chat.agentReply`, `chat.closeHuman`, the records API and site events. Topic numbers are local to their group. Switching support groups keeps existing threads in the database. Only threads of the configured group can receive messages, send replies or process `/close`.
+
+Older records that store only a topic number remain unbound, even on the original site. Startup and new conversations still work. Existing unbound conversations cannot exchange messages with staff or reuse their old topics until the original group is independently verified and the mapping migrated. Webhook history can be incomplete or expired, so the package does not automatically assign a group to those records.
+
 ## Deployment Requirements
 
 - **Bot and secret**: `createTelegramBot({ token, chatId, timeoutMs })` from `@n2ns/aidesk-telegram/bot` (`chatId` is the support group, needed for forum topics only); every Bot API call has a per-request timeout (default `DEFAULT_TELEGRAM_TIMEOUT_MS`, 10,000 ms; a positive integer up to `2147483647`). Configure Telegram's `setWebhook` with the same `secret_token` as the webhook's `secret`.

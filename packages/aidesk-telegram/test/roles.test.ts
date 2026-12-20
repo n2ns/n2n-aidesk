@@ -97,7 +97,7 @@ test("telegramAgent and telegramCustomer share one webhook, use built-in zh text
     // the agent role posts zh notices: a non-text message in a topic of a handed-over customer
     assert.equal((await post(app, { update_id: 7, message: { chat: { id: 501, type: "private" }, from: { id: 501, is_bot: false }, text: "/human" } })).statusCode, 200);
     const s = chatContext(chat).db.get<{ handoff_thread: string }>("SELECT handoff_thread FROM chat_sessions WHERE channel = 'telegram'")!;
-    assert.equal((await post(app, { update_id: 8, message: { chat: { id: -100700, type: "supergroup" }, message_thread_id: Number(s.handoff_thread), from: { id: 9, is_bot: false } } })).statusCode, 200);
+    assert.equal((await post(app, { update_id: 8, message: { chat: { id: -100700, type: "supergroup" }, message_thread_id: Number(s.handoff_thread.split(":")[1]), from: { id: 9, is_bot: false } } })).statusCode, 200);
     assert.equal(sent.at(-1)?.text, TELEGRAM_NOTICES.zh.humanNonText);
 
     // only the agent role: private updates are acknowledged and ignored
@@ -183,7 +183,7 @@ test("H6: Telegram /close calls presence.handedBack for web sessions", async (t)
   try {
     const webId = randomUUID();
     chatContext(chat).db.run(
-      "INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since) VALUES (?, 'web', 'en', 'human', '55', ?)",
+      "INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since) VALUES (?, 'web', 'en', 'human', '-100700:55', ?)",
       webId, Date.now(),
     );
     const res = await app.inject({

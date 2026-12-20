@@ -7,16 +7,27 @@ export { telegramCustomerChannel } from "./customer-channel.js";
 // Marks the Telegram support-group channel, so the webhook can resume a partly sent forward part by part.
 export const TELEGRAM_AGENT = Symbol.for("n2n-aidesk.telegram-agent");
 
-// The support supergroup's forum topics as the staff desk. A thread is the topic's message_thread_id as text.
-// A null-like thread is passed on unchanged, as the callers did before (Telegram then answers with an error).
-export function telegramChannel({ bot }: { bot: TelegramBot }) {
+// Topic numbers are unique only within a group. Never guess the group of a legacy numeric thread.
+export function telegramThread(group: string, topic: number) {
+  return `${group}:${topic}`;
+}
+
+export function telegramTopic(group: string, thread: string) {
+  const topic = Number(thread?.slice(group.length + 1));
+  if (!Number.isSafeInteger(topic) || topic <= 0 || thread !== telegramThread(group, topic)) {
+    throw Object.assign(new Error("Telegram topic does not belong to the configured support group"), { notDelivered: true });
+  }
+  return topic;
+}
+
+export function telegramChannel({ bot, supportChatId }: { bot: TelegramBot; supportChatId: string }) {
   return (_chat: object): AgentChannel & { [TELEGRAM_AGENT]: true } => {
-    const topic = (thread: string) => (thread === null ? null : Number(thread))!;
+    const topic = (thread: string) => telegramTopic(supportChatId, thread);
     return {
       [TELEGRAM_AGENT]: true,
       maxTitleLength: 128,
-      openThread: async (title) => String(await bot.createTopic(title)),
-      renameThread: (thread, title) => bot.editTopic(topic(thread), title),
+      openThread: async (title) => telegramThread(supportChatId, await bot.createTopic(title)),
+      renameThread: async (thread, title) => bot.editTopic(topic(thread), title),
       post: async (thread, text) => {
         let sent = 0;
         try {
@@ -27,7 +38,7 @@ export function telegramChannel({ bot }: { bot: TelegramBot }) {
           throw err;
         }
       },
-      postLocation: (thread, place) => bot.sendLocationToTopic(topic(thread), place.latitude, place.longitude, place.accuracy),
+      postLocation: async (thread, place) => bot.sendLocationToTopic(topic(thread), place.latitude, place.longitude, place.accuracy),
       purge: purgeTelegramRecords,
     };
   };
