@@ -19,6 +19,9 @@ import {
 
 const MAX_LIST_PAGES = 50;
 const MAX_LIST_TOOLS = 500;
+const MAX_RESOURCES = 1000;
+// resources read at once
+const READ_CONCURRENCY = 8;
 
 const NETWORK_ERROR_CODES = new Set([
   "ECONNRESET",
@@ -60,7 +63,20 @@ export type McpToolProviderOptions = {
   logger?: ToolLogger;
 };
 
+// One resource of the server: its listing, and the text contents read from it joined (blob contents left out).
+export type McpResource = {
+  uri: string;
+  name: string;
+  title?: string;
+  description?: string;
+  meta?: Record<string, unknown>;
+  text: string;
+};
+
 export type McpToolProvider = ToolProvider & {
+  // The server's resources (all pages of resources/list, at most 1000, each read), or null when the server does not
+  // declare the resources capability.
+  readResources(signal: AbortSignal): Promise<McpResource[] | null>;
   close(): Promise<void>;
 };
 
@@ -276,8 +292,48 @@ export function createMcpToolProvider(options: McpToolProviderOptions): McpToolP
     return specs;
   }
 
+  async function readResources(signal: AbortSignal): Promise<McpResource[] | null> {
+    return withClient(signal, async (client) => {
+      if (!client.getServerCapabilities()?.resources) return null;
+      const listed: Omit<McpResource, "text">[] = [];
+      let cursor: string | undefined;
+      // every page counts at least one resource, or the listing stops at the limit of pages
+      for (let page = 0; page < MAX_RESOURCES && listed.length < MAX_RESOURCES; page++) {
+        const response = await client.listResources(cursor ? { cursor } : undefined, { signal, timeout: timeoutMs });
+        for (const resource of response.resources.slice(0, MAX_RESOURCES - listed.length)) {
+          listed.push({
+            uri: resource.uri,
+            name: resource.name,
+            ...(typeof resource.title === "string" ? { title: resource.title } : {}),
+            ...(typeof resource.description === "string" ? { description: resource.description } : {}),
+            ...(isPlainObject(resource._meta) ? { meta: resource._meta } : {}),
+          });
+        }
+        if (!response.nextCursor) break;
+        cursor = response.nextCursor;
+      }
+      const out: McpResource[] = new Array(listed.length);
+      let next = 0;
+      const worker = async () => {
+        while (next < listed.length) {
+          const index = next++;
+          const entry = listed[index]!;
+          const read = await client.readResource({ uri: entry.uri }, { signal, timeout: timeoutMs });
+          const text = read.contents
+            .map((content) => ("text" in content && typeof content.text === "string" ? content.text : undefined))
+            .filter((t): t is string => t !== undefined)
+            .join("\n");
+          out[index] = { ...entry, text };
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(READ_CONCURRENCY, listed.length) }, worker));
+      return out;
+    });
+  }
+
   return {
     list: listTools,
+    readResources,
 
     async call(name: string, args: unknown, context: ToolCallContext, signal: AbortSignal): Promise<ToolResult> {
       if (knownTools === null) {

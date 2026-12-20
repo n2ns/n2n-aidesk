@@ -18,7 +18,11 @@ export class UnusableResult extends Error {}
 // kind and HTTP status are given.
 export function failureReason(err: unknown): string {
   if (err instanceof UnusableResult) return `gave a result that cannot be used: ${err.message}`;
-  const status = err instanceof Error ? /\bHTTP (\d{3})\b/.exec(err.message)?.[1] : undefined;
+  // the status is in the message (OpenAPI), or the error's numeric code (the MCP transport's StreamableHTTPError)
+  const code = err instanceof Error ? (err as { code?: unknown }).code : undefined;
+  const status = err instanceof Error
+    ? /\bHTTP (\d{3})\b/.exec(err.message)?.[1] ?? (Number.isInteger(code) && (code as number) >= 100 && (code as number) <= 599 ? String(code) : undefined)
+    : undefined;
   return `failed (${err instanceof Error ? err.name : typeof err}${status ? `, HTTP ${status}` : ""})`;
 }
 

@@ -69,7 +69,7 @@ Each site keeps its own business logic and database; the service reaches them as
 
 Every request from the service to the site sends `Authorization: Bearer <secret>`, pins all requests and redirects to the configured endpoint's origin, requires `https:` (allowing `http:` only for loopback hosts `localhost`, `127.0.0.0/8`, `::1`), and enforces per-request timeouts and response byte limits.
 
-The site can also give the service per-turn settings (`site.settingsTool`), take part in every turn before and after the model (`site.beforeTurnTool`, `site.afterTurnTool`), and receive the service's events (`site.eventsUrl`); see the [service README](./service/README.md).
+The site can also publish its knowledge (FAQ entries, plans, opening hours) as MCP resources, of which each turn gets the ones that fit the visitor's message (`site.knowledge`), give the service per-turn settings (`site.settingsTool`), take part in every turn before and after the model (`site.beforeTurnTool`, `site.afterTurnTool`), and receive the service's events (`site.eventsUrl`); see the [service README](./service/README.md).
 
 ### 1. MCP (Primary)
 

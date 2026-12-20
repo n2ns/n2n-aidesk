@@ -11,10 +11,11 @@ import { createTelegramBot } from "@n2ns/chat-telegram/bot";
 import { telegramCustomer } from "@n2ns/chat-telegram/customer";
 import { TELEGRAM_MIGRATIONS } from "@n2ns/chat-telegram/migrations";
 import { telegramWebhook } from "@n2ns/chat-telegram/webhook";
-import { createMcpToolProvider, createOpenApiToolProvider } from "@n2ns/chat-tools";
+import { createMcpToolProvider, createOpenApiToolProvider, type McpToolProvider } from "@n2ns/chat-tools";
 import { webChannel } from "@n2ns/chat-web";
 import type { ServiceConfig } from "./config.js";
 import { recordsRoutes } from "./records.js";
+import { knowledgeQuery, siteKnowledge } from "./site-knowledge.js";
 import { siteSettings, siteText, type TurnSettings } from "./site-settings.js";
 import { turnHooks } from "./turn-hooks.js";
 import { botTexts, modelAlert, perLocale, staffOverrides } from "./texts.js";
@@ -29,12 +30,14 @@ export type Service = {
 // What tests replace: the model client and the site's tools.
 export type ServiceOverrides = { llm?: LlmClient; toolProvider?: ToolProvider | null; logger?: boolean };
 
-// The system prompt: the instructions, the site's instructions of the turn (from its settings tool), then each knowledge file.
+// The system prompt: the instructions, the site's instructions of the turn (from its settings tool), the site's knowledge
+// of the turn (from its resources), then each knowledge file.
 function systemPrompt(config: ServiceConfig) {
   const read = (path: string) => readFileSync(path, "utf8").trim();
   const instructions = read(config.assistant.instructions);
   const knowledge = config.assistant.knowledge.map(read);
-  return (siteInstructions?: string) => [instructions, siteInstructions, ...knowledge].filter(Boolean).join("\n\n");
+  return (siteInstructions?: string, siteKnowledge?: string) =>
+    [instructions, siteInstructions, siteKnowledge, ...knowledge].filter(Boolean).join("\n\n");
 }
 
 // The site's tools: its MCP server, or the operations of its OpenAPI document (fetched at start with the secret).
@@ -66,6 +69,11 @@ export async function createService(config: ServiceConfig, overrides: ServiceOve
     : tools;
   const app = Fastify({ trustProxy: config.trustProxy, logger: overrides.logger ?? true });
   const logger: ChatLogger = { error: (e) => app.log.error(e), warn: (m) => app.log.warn(m) };
+  // the site's knowledge: the resources of its MCP server, read in the background from the start on
+  const mcp = tools && "readResources" in tools ? tools as McpToolProvider : undefined;
+  const knowledge = mcp && config.site?.knowledge
+    ? siteKnowledge({ read: (signal) => mcp.readResources(signal), ...config.site.knowledge, warn: (m) => logger.warn(m) })
+    : undefined;
   const locales = config.languages.map((l) => l.locale);
   const telegram = config.telegram;
   const locationAccuracy = perLocale(config, "locationAccuracy");
@@ -80,7 +88,7 @@ export async function createService(config: ServiceConfig, overrides: ServiceOve
 
   const { utcOffsetMinutes, ...limits } = config.limits;
   const basic = createBasicTurnPlugin({
-    system: (input) => system((input.settings as TurnSettings).instructions),
+    system: (input) => system((input.settings as TurnSettings).instructions, knowledge?.section(knowledgeQuery(input))),
     locales,
     settings: tools && settingsTool
       ? siteSettings({ tool: settingsTool, provider: tools, limits, locales, warn: (m) => logger.warn(m) })
@@ -158,6 +166,10 @@ export async function createService(config: ServiceConfig, overrides: ServiceOve
   await app.register(cors, { origin: config.origins });
   await app.register(rateLimit, { global: false });
   await app.register(chat.fastify);
+  if (knowledge) {
+    app.addHook("onReady", async () => knowledge.start());
+    app.addHook("onClose", async () => knowledge.stop());
+  }
   app.get("/widget.js", async (_request, reply) => reply.type("application/javascript; charset=utf-8").send(widget));
   // what the chat window shows: the handoff button, the languages and the action buttons
   const windowConfig = { enableHandoff: Boolean(telegram), locales, actions: config.actions };

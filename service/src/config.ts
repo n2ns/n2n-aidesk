@@ -32,7 +32,9 @@ export type ServiceConfig = {
   // settingsTool: the site tool read once per turn for that turn's settings (see site-settings.ts); beforeTurnTool and
   // afterTurnTool: the site tools called before the model and with its final reply (see turn-hooks.ts). None of them is
   // offered to the model.
-  site?: { mcpUrl?: string; openApiUrl?: string; secret: string; eventsUrl?: string; settingsTool?: string; beforeTurnTool?: string; afterTurnTool?: string };
+  site?: { mcpUrl?: string; openApiUrl?: string; secret: string; eventsUrl?: string; settingsTool?: string; beforeTurnTool?: string; afterTurnTool?: string;
+    // with mcpUrl: how often the site's resources are read again, and how many found ones a turn gets
+    knowledge?: { refreshMinutes: number; results: number } };
   // the token of the records API (Authorization: Bearer <adminToken>); without it the API is off
   adminToken?: string;
   // the Telegram chat that gets operations alerts (the model API refusing the key or the balance), sent by the bot
@@ -312,7 +314,7 @@ export function parseConfig(raw: unknown, baseDir: string): ServiceConfig {
   let site: ServiceConfig["site"];
   if (raw.site !== undefined) {
     const s = object(raw, "site", "");
-    knownKeys(s, ["mcpUrl", "openApiUrl", "secret", "eventsUrl", "settingsTool", "beforeTurnTool", "afterTurnTool"], "site.");
+    knownKeys(s, ["mcpUrl", "openApiUrl", "secret", "eventsUrl", "settingsTool", "beforeTurnTool", "afterTurnTool", "knowledge"], "site.");
     const mcpUrlRaw = str(s, "mcpUrl", "site.", true);
     const openApiUrlRaw = str(s, "openApiUrl", "site.", true);
     const mcpUrl = mcpUrlRaw && siteUrl(mcpUrlRaw, "site.mcpUrl");
@@ -324,8 +326,14 @@ export function parseConfig(raw: unknown, baseDir: string): ServiceConfig {
       if (name && !mcpUrl && !openApiUrl) throw new ConfigError(`site.${key} needs site.mcpUrl or site.openApiUrl`);
       return name ? [[key, name]] : [];
     }));
+    if (s.knowledge !== undefined && !mcpUrl) throw new ConfigError("site.knowledge needs site.mcpUrl");
+    const knowledgeRaw = s.knowledge === undefined ? {} : object(s, "knowledge", "site.");
+    knownKeys(knowledgeRaw, ["refreshMinutes", "results"], "site.knowledge.");
+    const knowledge = mcpUrl
+      ? { refreshMinutes: int(knowledgeRaw, "refreshMinutes", "site.knowledge.", 5), results: int(knowledgeRaw, "results", "site.knowledge.", 5) }
+      : undefined;
     site = {
-      ...(mcpUrl ? { mcpUrl } : {}), ...(openApiUrl ? { openApiUrl } : {}), ...(eventsUrl ? { eventsUrl } : {}),
+      ...(mcpUrl ? { mcpUrl } : {}), ...(knowledge ? { knowledge } : {}), ...(openApiUrl ? { openApiUrl } : {}), ...(eventsUrl ? { eventsUrl } : {}),
       ...tools,
       secret: str(s, "secret", "site."),
     };

@@ -1,3 +1,3 @@
-export { createMcpToolProvider, type McpToolProvider, type McpToolProviderOptions } from "./mcp.js";
+export { createMcpToolProvider, type McpResource, type McpToolProvider, type McpToolProviderOptions } from "./mcp.js";
 export { createOpenApiToolProvider, type OpenApiToolProviderOptions } from "./openapi.js";
 export type { ToolProvider, ToolSpec } from "@n2ns/chat-core/types";

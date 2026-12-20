@@ -5,7 +5,7 @@ import type { AddressInfo } from "node:net";
 import { test } from "node:test";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { CallToolRequestSchema, ListResourcesRequestSchema, ListToolsRequestSchema, ReadResourceRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { createMcpToolProvider, createOpenApiToolProvider } from "../dist/index.js";
 
 const TEST_CTX = { sessionId: "00000000-0000-4000-8000-000000000001", channel: "web", locale: "en" };
@@ -939,6 +939,61 @@ test("MCP and OpenAPI pass ToolCallContext and parse/validate ToolResult hints",
     assert.equal(warnings.length - warnBefore, 6);
   } finally {
     await mcpProvider.close();
+    await srv.close();
+  }
+});
+
+test("createMcpToolProvider reads the server's resources: every page up to 1000, text contents joined, blobs left out; null without the capability", async () => {
+  const SECRET = "shared-mcp-secret-123";
+  const total = 1001;
+  let withResources = true;
+  const srv = await startServer(async (req, res) => {
+    if (!verifyBearer(req, SECRET) || req.method !== "POST") {
+      res.statusCode = 401;
+      res.end();
+      return;
+    }
+    const body = await readJsonBody(req);
+    const mcpServer = new Server({ name: "fake-site-mcp", version: "1.0.0" }, { capabilities: withResources ? { resources: {} } : { tools: {} } });
+    if (withResources) {
+      mcpServer.setRequestHandler(ListResourcesRequestSchema, async (request) => {
+        const start = Number(request.params?.cursor ?? 0);
+        const resources = Array.from({ length: Math.min(400, total - start) }, (_, i) => ({
+          uri: `kb://${start + i}`,
+          name: `entry-${start + i}`,
+          ...(start + i === 0 ? { title: "First", description: "The first entry", _meta: { "n2n-chat/pinned": true } } : {}),
+        }));
+        return { resources, ...(start + 400 < total ? { nextCursor: String(start + 400) } : {}) };
+      });
+      mcpServer.setRequestHandler(ReadResourceRequestSchema, async (request) => ({
+        contents: [
+          { uri: request.params.uri, text: `text of ${request.params.uri}` },
+          { uri: request.params.uri, blob: "aGVsbG8=" },
+          { uri: request.params.uri, text: "more" },
+        ],
+      }));
+    }
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+    await mcpServer.connect(transport);
+    await transport.handleRequest(req, res, body);
+    await transport.close();
+    await mcpServer.close();
+  });
+  const provider = createMcpToolProvider({ url: `${srv.baseUrl}/mcp`, secret: SECRET });
+  const plain = createMcpToolProvider({ url: `${srv.baseUrl}/mcp`, secret: SECRET });
+  try {
+    const resources = await provider.readResources(new AbortController().signal);
+    assert.ok(resources);
+    assert.equal(resources.length, 1000);
+    assert.deepEqual(resources[0], {
+      uri: "kb://0", name: "entry-0", title: "First", description: "The first entry", meta: { "n2n-chat/pinned": true }, text: "text of kb://0\nmore",
+    });
+    assert.deepEqual(resources[999], { uri: "kb://999", name: "entry-999", text: "text of kb://999\nmore" });
+    withResources = false;
+    assert.equal(await plain.readResources(new AbortController().signal), null);
+  } finally {
+    await provider.close();
+    await plain.close();
     await srv.close();
   }
 });
