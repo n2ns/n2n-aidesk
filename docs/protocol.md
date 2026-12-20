@@ -41,11 +41,11 @@ No other properties are allowed. The server uses only the last message (and its 
 | `409` | `{"error": "The session mode changed"}` | staff took the conversation over and handed it back while the reply was being written; the reply is dropped |
 | `429` | `{"code": "chat_rate_limit", "message": "..."}` with `Retry-After` (seconds) | a minute or daily limit was reached; the body is the site's `limitNotice`, and the widget shows `message` when `code` is `chat_rate_limit` |
 | `502` | `{"error": "...", "code": "chat_delivery_unknown"}` | the message was stored but it is unknown whether staff received it; every resend with the same `clientMessageId` gets this answer again. Resend under a new `clientMessageId` (staff may then see it twice). |
-| `502` | `{"error": "..."}` without `code` | the message could not be handled; a resend with the same `clientMessageId` is safe. `error` is one of `The message could not be passed on`, `No agent could be reached`, `The reply could not be saved`, `The assistant is unavailable`, `The session is busy`. When the channel definitely did not post a human-mode message, a resend with the same `clientMessageId` forwards the stored message again without storing a second copy. |
+| `502` | `{"error": "..."}` without `code` | the message could not be handled. Reuse the same `clientMessageId` when resending a message to staff. `error` is one of `The message could not be passed on`, `No agent could be reached`, `The reply could not be saved`, `The assistant is unavailable`, `The session is busy`. When the channel definitely did not post a human-mode message, a resend with the same `clientMessageId` forwards the stored message again without storing a second copy. |
 
 A site without an agent channel (AI only) never hands over: when the model asks for a person the reply is answered as usual (`200`, nothing stored for a handoff), and a turn that fails answers `502` `The assistant is unavailable`.
 
-Without a `clientMessageId`, every resend is a new message. The key never deduplicates AI turns: a resend in AI mode runs a new turn.
+Without a `clientMessageId`, every resend is a new message. The key only deduplicates forwarding to staff. Resending in AI mode starts a new turn and can repeat a site tool's actions. For example, a tool may save an order before an after-turn hook fails and the server returns `502`. Check the order's status before retrying.
 
 ## `POST /chat/handoff`
 
