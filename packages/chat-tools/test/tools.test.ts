@@ -827,10 +827,11 @@ test("MCP and OpenAPI pass ToolCallContext and parse/validate ToolResult hints",
       res.writeHead(200, {
         "content-type": "text/plain",
         "X-N2n-Action": "confirm-order",
-        "X-N2n-Staff-Note": "VIP customer needs callback",
-        "X-N2n-Handoff-Label": "Order-1001",
+        // texts are percent-encoded (UTF-8), so they may hold any language
+        "X-N2n-Staff-Note": encodeURIComponent("贵宾客户，需要回电\n100% 确认"),
+        "X-N2n-Handoff-Label": encodeURIComponent("Harbor Residence អគារ"),
         "X-N2n-Handoff": "true",
-        "X-N2n-Connecting": "Noted, our staff will call you.",
+        "X-N2n-Connecting": encodeURIComponent("យើងបានកត់ត្រាព័ត៌មានរបស់អ្នក។"),
       });
       res.end("Order ready");
       return;
@@ -843,7 +844,8 @@ test("MCP and OpenAPI pass ToolCallContext and parse/validate ToolResult hints",
         "X-N2n-Staff-Note": "   ",
         "X-N2n-Handoff-Label": "b".repeat(129),
         "X-N2n-Handoff": "yes",
-        "X-N2n-Connecting": "   ",
+        // a malformed percent sequence is dropped like any invalid hint
+        "X-N2n-Connecting": "%E4%B8",
       });
       res.end("Still succeeds");
       return;
@@ -918,10 +920,10 @@ test("MCP and OpenAPI pass ToolCallContext and parse/validate ToolResult hints",
     assert.deepEqual(openApiValid, {
       text: "Order ready",
       action: "confirm-order",
-      staffNote: "VIP customer needs callback",
-      handoffLabel: "Order-1001",
+      staffNote: "贵宾客户，需要回电\n100% 确认",
+      handoffLabel: "Harbor Residence អគារ",
       handoff: true,
-      connecting: "Noted, our staff will call you.",
+      connecting: "យើងបានកត់ត្រាព័ត៌មានរបស់អ្នក។",
     });
 
     // 4. OpenAPI drops invalid response hint headers and logs warnings.

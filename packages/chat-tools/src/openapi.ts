@@ -417,13 +417,24 @@ export function createOpenApiToolProvider(options: OpenApiToolProviderOptions): 
         throw new Error(truncateErrorMessage(detail ? `${prefix}: ${detail}` : prefix));
       }
 
+      // the text hints are percent-encoded UTF-8 (a header carries ASCII only); a value that does not decode is dropped
+      const textHint = (header: string, hint: string): string | undefined => {
+        const raw = response.headers.get(header);
+        if (raw === null) return undefined;
+        try {
+          return decodeURIComponent(raw);
+        } catch {
+          logger.warn(`OpenAPI tool "${name}": dropped ${hint} hint that is not valid percent-encoding`);
+          return undefined;
+        }
+      };
       const hints = parseToolHints(
         {
           action: response.headers.get("x-n2n-action") ?? undefined,
-          staffNote: response.headers.get("x-n2n-staff-note") ?? undefined,
-          handoffLabel: response.headers.get("x-n2n-handoff-label") ?? undefined,
+          staffNote: textHint("x-n2n-staff-note", "staffNote"),
+          handoffLabel: textHint("x-n2n-handoff-label", "handoffLabel"),
           handoff: response.headers.get("x-n2n-handoff") ?? undefined,
-          connecting: response.headers.get("x-n2n-connecting") ?? undefined,
+          connecting: textHint("x-n2n-connecting", "connecting"),
         },
         { allowStringBoolean: true, source: `OpenAPI tool "${name}"`, logger },
       );
