@@ -60,15 +60,20 @@ export function siteKnowledge(options: {
   refreshMinutes: number;
   results: number;
   warn(message: string): void;
+  info(message: string): void;
 }): SiteKnowledge {
-  const { read, refreshMinutes, results, warn } = options;
+  const { read, refreshMinutes, results, warn, info } = options;
   let pinned: Entry[] = [];
   let searched: Entry[] = [];
   let documentFrequency = new Map<string, number>();
   let averageLength = 0;
   let last: string | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
-  let minutes = 0;
+  // ten-second ticks since the last refresh; until the first read succeeds, every tick reads
+  let ticks = 0;
+  let loaded = false;
+  // the failure last logged, until a read succeeds: the same failure is logged once
+  let failure: string | undefined;
   let running: Promise<void> | undefined;
   const controller = new AbortController();
 
@@ -90,13 +95,19 @@ export function siteKnowledge(options: {
   async function refresh() {
     try {
       const resources = (await read(controller.signal)) ?? [];
+      if (!loaded || failure !== undefined) info(`Read the site's knowledge: ${resources.length} resources.`);
+      loaded = true;
+      failure = undefined;
       // the index is rebuilt only when a resource was added, changed or removed
       const snapshot = JSON.stringify(resources.map((r) => [r.uri, r.name, r.title, r.description, r.meta?.["n2n-chat/pinned"] === true, r.text.slice(0, MAX_TEXT)]));
       if (snapshot === last) return;
       build(resources);
       last = snapshot;
     } catch (err) {
-      if (!controller.signal.aborted) warn(`Reading the site's knowledge ${failureReason(err)}. The last resources are kept.`);
+      if (controller.signal.aborted) return;
+      const reason = failureReason(err);
+      if (reason !== failure) warn(`Reading the site's knowledge ${reason}. ${loaded ? "The last resources are kept." : "Trying again every 10 seconds."}`);
+      failure = reason;
     }
   }
 
@@ -128,12 +139,13 @@ export function siteKnowledge(options: {
   return {
     start() {
       refreshOnce();
-      // counted in minutes: a timer longer than about 24 days would fire at once
+      // counted in ten-second ticks (a timer longer than about 24 days would fire at once): every tick until the first read
+      // succeeds (the site may start after the service), then every refreshMinutes
       timer = setInterval(() => {
-        if (++minutes < refreshMinutes) return;
-        minutes = 0;
+        if (loaded && ++ticks < refreshMinutes * 6) return;
+        ticks = 0;
         refreshOnce();
-      }, 60_000);
+      }, 10_000);
       timer.unref?.();
     },
     stop() {

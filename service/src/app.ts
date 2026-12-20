@@ -72,7 +72,7 @@ export async function createService(config: ServiceConfig, overrides: ServiceOve
   // the site's knowledge: the resources of its MCP server, read in the background from the start on
   const mcp = tools && "readResources" in tools ? tools as McpToolProvider : undefined;
   const knowledge = mcp && config.site?.knowledge
-    ? siteKnowledge({ read: (signal) => mcp.readResources(signal), ...config.site.knowledge, warn: (m) => logger.warn(m) })
+    ? siteKnowledge({ read: (signal) => mcp.readResources(signal), ...config.site.knowledge, warn: (m) => logger.warn(m), info: (m) => app.log.info(m) })
     : undefined;
   const locales = config.languages.map((l) => l.locale);
   const telegram = config.telegram;

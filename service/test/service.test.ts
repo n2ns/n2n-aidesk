@@ -1717,7 +1717,7 @@ test("the knowledge section: a resource's text is cut at 20,000 characters, the 
   const { siteKnowledge } = await import("../dist/site-knowledge.js");
   const read = async (resources: { uri: string; name: string; text: string; meta?: Record<string, unknown> }[]) => {
     let done = false;
-    const knowledge = siteKnowledge({ read: async () => { done = true; return resources; }, refreshMinutes: 60, results: 5, warn: () => {} });
+    const knowledge = siteKnowledge({ read: async () => { done = true; return resources; }, refreshMinutes: 60, results: 5, warn: () => {}, info: () => {} });
     knowledge.start();
     await until(() => done, "the read");
     await settle();
@@ -1746,7 +1746,7 @@ test("the knowledge section: a resource's text is cut at 20,000 characters, the 
 
   // a long refreshMinutes waits that long
   let reads = 0;
-  const slow = siteKnowledge({ read: async () => { reads++; return []; }, refreshMinutes: 40_000, results: 5, warn: () => {} });
+  const slow = siteKnowledge({ read: async () => { reads++; return []; }, refreshMinutes: 40_000, results: 5, warn: () => {}, info: () => {} });
   slow.start();
   await new Promise((resolve) => setTimeout(resolve, 100));
   slow.stop();
@@ -1757,4 +1757,54 @@ test("the knowledge section: a resource's text is cut at 20,000 characters, the 
     { uri: "b", name: "b", text: "b".repeat(20_000), meta: pinned },
   ]);
   assert.equal(huge.section("").length, 24_000);
+});
+
+test("until the first read of the site's resources succeeds it is tried every 10 seconds, its failure logged once and its success once", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const dir = tempDir();
+  const knowledge = siteResources([{ uri: "kb://refund", name: "refund", title: "Refunds", text: "Refunds take seven days." }]);
+  // the site is not up yet when the service starts
+  knowledge.fail = true;
+  const site = await mcpSite([], () => ({ text: "" }), knowledge);
+  const requests: ModelRequestSeen[] = [];
+  const service = await createService(loadConfig(writeConfig(dir, {
+    site: { mcpUrl: site.url, secret: "site-secret" },
+  })), { llm: lookupLlm(requests), logger: false });
+  const warnings: string[] = [];
+  const infos: string[] = [];
+  t.mock.method(service.app.log, "warn", (message: unknown) => { warnings.push(String(message)); });
+  t.mock.method(service.app.log, "info", (message: unknown) => { infos.push(String(message)); });
+  const system = async () => {
+    assert.equal((await service.app.inject({ method: "POST", url: "/chat", payload: { sessionId: randomUUID(), locale: "en", messages: [{ role: "user", content: "refund" }] } })).statusCode, 200);
+    return requests.at(-1)!.system;
+  };
+  try {
+    await service.app.ready();
+    await until(() => warnings.length === 1, "the first failure");
+    for (let i = 0; i < 3; i++) {
+      t.mock.timers.tick(10_000);
+      await settle();
+    }
+    assert.equal(warnings.length, 1, "the same failure is logged once");
+    assert.ok(!(await system()).includes(KNOWLEDGE_HEADING));
+
+    knowledge.fail = false;
+    t.mock.timers.tick(10_000);
+    await until(() => knowledge.reads === 1, "the read after the site is up");
+    await settle();
+    assert.match(await system(), /Refunds take seven days\./);
+    assert.equal(infos.filter((m) => /site's knowledge/.test(m)).length, 1);
+
+    // then every refreshMinutes (5) only
+    const lists = knowledge.lists;
+    for (let i = 0; i < 6 * 4; i++) t.mock.timers.tick(10_000);
+    await settle();
+    assert.equal(knowledge.lists, lists);
+    for (let i = 0; i < 6; i++) t.mock.timers.tick(10_000);
+    await until(() => knowledge.lists === lists + 1, "the refresh after 5 minutes");
+  } finally {
+    await service.close();
+    await site.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
