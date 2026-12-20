@@ -16,4 +16,6 @@ export {
   TRANSFER_TO_HUMAN_TOOL,
   type BasicTurnPluginOptions,
   type DefaultHandoffPluginOptions,
+  type TurnHints,
+  type TurnToolCall,
 } from "./plugins.js";

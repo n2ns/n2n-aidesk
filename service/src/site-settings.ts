@@ -11,15 +11,23 @@ export type TurnSettings = CoreChatSettings & {
   texts?: Record<string, Partial<Record<SiteTextKey, string>>>;
 };
 
-// A result of the settings tool that cannot be used. Its message names keys only, never values.
-class UnusableSettings extends Error {}
+// A result of a site tool that cannot be used. Its message names keys only, never values.
+export class UnusableResult extends Error {}
+
+// Why a call of a site tool failed, for the log: a failed call's message may hold what the site answered, so only its
+// kind and HTTP status are given.
+export function failureReason(err: unknown): string {
+  if (err instanceof UnusableResult) return `gave a result that cannot be used: ${err.message}`;
+  const status = err instanceof Error ? /\bHTTP (\d{3})\b/.exec(err.message)?.[1] : undefined;
+  return `failed (${err instanceof Error ? err.name : typeof err}${status ? `, HTTP ${status}` : ""})`;
+}
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
 function knownKeys(obj: Record<string, unknown>, keys: readonly string[], path: string) {
   for (const key of Object.keys(obj)) {
-    if (!keys.includes(key)) throw new UnusableSettings(`unknown key ${path}${key}`);
+    if (!keys.includes(key)) throw new UnusableResult(`unknown key ${path}${key}`);
   }
 }
 
@@ -32,31 +40,31 @@ export function parseSiteSettings(text: string, locales: readonly string[]) {
   } catch {
     raw = undefined;
   }
-  if (!isObject(raw)) throw new UnusableSettings("the result is not a JSON object");
+  if (!isObject(raw)) throw new UnusableResult("the result is not a JSON object");
   knownKeys(raw, ["instructions", "limits", "texts"], "");
-  if (raw.instructions !== undefined && typeof raw.instructions !== "string") throw new UnusableSettings("instructions must be a string");
+  if (raw.instructions !== undefined && typeof raw.instructions !== "string") throw new UnusableResult("instructions must be a string");
   const limits: Partial<CoreChatSettings> = {};
   if (raw.limits !== undefined) {
-    if (!isObject(raw.limits)) throw new UnusableSettings("limits must be an object");
+    if (!isObject(raw.limits)) throw new UnusableResult("limits must be an object");
     knownKeys(raw.limits, LIMIT_KEYS, "limits.");
     for (const key of LIMIT_KEYS) {
       const value = raw.limits[key];
       if (value === undefined) continue;
-      if (!Number.isInteger(value) || (value as number) < 1) throw new UnusableSettings(`limits.${key} must be a positive integer`);
+      if (!Number.isInteger(value) || (value as number) < 1) throw new UnusableResult(`limits.${key} must be a positive integer`);
       limits[key] = value as number;
     }
   }
   const texts: NonNullable<TurnSettings["texts"]> = {};
   if (raw.texts !== undefined) {
-    if (!isObject(raw.texts)) throw new UnusableSettings("texts must be an object");
+    if (!isObject(raw.texts)) throw new UnusableResult("texts must be an object");
     knownKeys(raw.texts, locales, "texts.");
     for (const [locale, entry] of Object.entries(raw.texts)) {
-      if (!isObject(entry)) throw new UnusableSettings(`texts.${locale} must be an object`);
+      if (!isObject(entry)) throw new UnusableResult(`texts.${locale} must be an object`);
       knownKeys(entry, SITE_TEXT_KEYS, `texts.${locale}.`);
       for (const key of SITE_TEXT_KEYS) {
         const value = entry[key];
         if (value === undefined) continue;
-        if (typeof value !== "string" || !value.trim()) throw new UnusableSettings(`texts.${locale}.${key} must be a non-empty string`);
+        if (typeof value !== "string" || !value.trim()) throw new UnusableResult(`texts.${locale}.${key} must be a non-empty string`);
         (texts[locale] ??= {})[key] = value;
       }
     }
@@ -97,12 +105,7 @@ export function siteSettings(options: {
     } catch (err) {
       // a turn the visitor gave up is no failure of the site
       if (!signal?.aborted) {
-        // a failed call's message may hold what the site answered: only its kind and HTTP status are logged
-        const status = err instanceof Error ? /\bHTTP (\d{3})\b/.exec(err.message)?.[1] : undefined;
-        const reason = err instanceof UnusableSettings
-          ? `gave a result that cannot be used: ${err.message}`
-          : `failed (${err instanceof Error ? err.name : typeof err}${status ? `, HTTP ${status}` : ""})`;
-        warn(`The site's settings tool "${tool}" ${reason}. This turn uses the configured settings.`);
+        warn(`The site's settings tool "${tool}" ${failureReason(err)}. This turn uses the configured settings.`);
       }
       return { ...limits };
     }

@@ -243,7 +243,9 @@ export interface TurnPlugin {
   // Answers the turn without the model (or fails it), or returns the state the later hooks of this turn get.
   // When returning a short-circuit result after storing the customer message, include userMessageId so external
   // takeover handling can skip duplicate forwarding if handoff() already posted that message in its summary.
-  beforeModel(turn: TurnInput): Promise<{ result: TurnResult; userMessageId?: number } | { state: unknown }>;
+  // withoutModel: the model is not asked; finalize gets an empty draft and gives the reply, which is then handled like
+  // a model's (stored, handoff, contact details).
+  beforeModel(turn: TurnInput): Promise<{ result: TurnResult; userMessageId?: number } | { state: unknown; withoutModel?: boolean }>;
   // whether storing this turn's customer message keeps chat_sessions.pending_action
   keepsPendingAction(turn: TurnInput, state: unknown): boolean;
   modelRequest(turn: TurnInput, state: unknown): Promise<Omit<ModelRequest, "messages">>;

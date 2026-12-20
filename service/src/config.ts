@@ -12,8 +12,9 @@ export type ServiceConfig = {
   // extraBody: merged into every model request as it is (for example { "thinking": { "type": "disabled" } })
   model: { baseUrl: string; apiKey: string; model: string; maxTokens: number; extraBody?: Record<string, unknown> };
   maxConcurrentModelRequests: number;
-  // the AI's instructions and the files of its knowledge, read at start into the system prompt
-  assistant: { instructions: string; knowledge: string[] };
+  // the AI's instructions and the files of its knowledge, read at start into the system prompt;
+  // handoffToolDescription: replaces the description of transfer_to_human (needs telegram)
+  assistant: { instructions: string; knowledge: string[]; handoffToolDescription?: string };
   // the rate limits and the idle handback; daily counts restart at midnight utcOffsetMinutes from UTC
   limits: { ipDaily: number; sessionDaily: number; messageMinute: number; handoffMinute: number; idleMinutes: number; utcOffsetMinutes: number };
   // the web channel: open chat streams allowed per conversation
@@ -28,8 +29,10 @@ export type ServiceConfig = {
   // action buttons: label and the message sent when pressed, per language
   actions: { name: string; label: Record<string, string>; message: Record<string, string> }[];
   // the site: its MCP server or OpenAPI document (one of them), the shared secret, and the URL events are sent to.
-  // settingsTool: the site tool read once per turn for that turn's settings (see site-settings.ts); not offered to the model
-  site?: { mcpUrl?: string; openApiUrl?: string; secret: string; eventsUrl?: string; settingsTool?: string };
+  // settingsTool: the site tool read once per turn for that turn's settings (see site-settings.ts); beforeTurnTool and
+  // afterTurnTool: the site tools called before the model and with its final reply (see turn-hooks.ts). None of them is
+  // offered to the model.
+  site?: { mcpUrl?: string; openApiUrl?: string; secret: string; eventsUrl?: string; settingsTool?: string; beforeTurnTool?: string; afterTurnTool?: string };
   // the token of the records API (Authorization: Bearer <adminToken>); without it the API is off
   adminToken?: string;
   // the Telegram chat that gets operations alerts (the model API refusing the key or the balance), sent by the bot
@@ -235,7 +238,11 @@ export function parseConfig(raw: unknown, baseDir: string): ServiceConfig {
   knownKeys(model, ["baseUrl", "apiKey", "model", "maxTokens", "extraBody"], "model.");
   if (model.extraBody !== undefined && !isObject(model.extraBody)) throw new ConfigError("model.extraBody must be an object");
   const assistant = object(raw, "assistant", "");
-  knownKeys(assistant, ["instructions", "knowledge"], "assistant.");
+  knownKeys(assistant, ["instructions", "knowledge", "handoffToolDescription"], "assistant.");
+  const handoffToolDescription = str(assistant, "handoffToolDescription", "assistant.", true);
+  if (handoffToolDescription && raw.telegram === undefined) {
+    throw new ConfigError("assistant.handoffToolDescription needs telegram (without it the model has no handoff tool)");
+  }
 
   const languagesRaw = raw.languages;
   if (!Array.isArray(languagesRaw) || languagesRaw.length === 0) throw new ConfigError("languages must list at least one language");
@@ -305,18 +312,21 @@ export function parseConfig(raw: unknown, baseDir: string): ServiceConfig {
   let site: ServiceConfig["site"];
   if (raw.site !== undefined) {
     const s = object(raw, "site", "");
-    knownKeys(s, ["mcpUrl", "openApiUrl", "secret", "eventsUrl", "settingsTool"], "site.");
+    knownKeys(s, ["mcpUrl", "openApiUrl", "secret", "eventsUrl", "settingsTool", "beforeTurnTool", "afterTurnTool"], "site.");
     const mcpUrlRaw = str(s, "mcpUrl", "site.", true);
     const openApiUrlRaw = str(s, "openApiUrl", "site.", true);
     const mcpUrl = mcpUrlRaw && siteUrl(mcpUrlRaw, "site.mcpUrl");
     const openApiUrl = openApiUrlRaw && siteUrl(openApiUrlRaw, "site.openApiUrl");
     if (mcpUrl && openApiUrl) throw new ConfigError("site: give mcpUrl or openApiUrl, not both");
     const eventsUrl = str(s, "eventsUrl", "site.", true);
-    const settingsTool = str(s, "settingsTool", "site.", true);
-    if (settingsTool && !mcpUrl && !openApiUrl) throw new ConfigError("site.settingsTool needs site.mcpUrl or site.openApiUrl");
+    const tools = Object.fromEntries((["settingsTool", "beforeTurnTool", "afterTurnTool"] as const).flatMap((key) => {
+      const name = str(s, key, "site.", true);
+      if (name && !mcpUrl && !openApiUrl) throw new ConfigError(`site.${key} needs site.mcpUrl or site.openApiUrl`);
+      return name ? [[key, name]] : [];
+    }));
     site = {
       ...(mcpUrl ? { mcpUrl } : {}), ...(openApiUrl ? { openApiUrl } : {}), ...(eventsUrl ? { eventsUrl } : {}),
-      ...(settingsTool ? { settingsTool } : {}),
+      ...tools,
       secret: str(s, "secret", "site."),
     };
   }
@@ -398,6 +408,7 @@ export function parseConfig(raw: unknown, baseDir: string): ServiceConfig {
     assistant: {
       instructions: file(str(assistant, "instructions", "assistant.")),
       knowledge: strings(assistant.knowledge, "assistant.knowledge").map(file),
+      ...(handoffToolDescription ? { handoffToolDescription } : {}),
     },
     languages,
     ...(phone ? { phone } : {}),

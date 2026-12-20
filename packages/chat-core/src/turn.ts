@@ -182,6 +182,13 @@ export function createTurns(ctx: ChatContext) {
     }
     const { state } = before;
 
+    // the plugin gives this turn's reply itself (in finalize): only the customer message is stored before it
+    if ("withoutModel" in before && before.withoutModel) {
+      const userMessageId = await addMessage(id, "user", stored, undefined, !plugin.keepsPendingAction(turn, state), place);
+      const outcome = await relay(session, turn, state, (async function* (): AsyncGenerator<StreamEvent> {})(), userMessageId, startEpoch, usageTotal, clientMessageId, "server");
+      return turnResult(outcome, turn, userMessageId, clientMessageId);
+    }
+
     let raw: AsyncGenerator<StreamEvent> | undefined;
     let filtered: AsyncGenerator<StreamEvent>;
     let first: IteratorResult<StreamEvent>;
@@ -217,6 +224,10 @@ export function createTurns(ctx: ChatContext) {
     })();
 
     const outcome = await relay(session, turn, state, stream, userMessageId, startEpoch, usageTotal, clientMessageId);
+    return turnResult(outcome, turn, userMessageId, clientMessageId);
+  }
+
+  async function turnResult(outcome: RelayOutcome, turn: TurnInput, userMessageId: number, clientMessageId?: string): Promise<AiTurnResult> {
     if (outcome.kind === "superseded") {
       return resolveExternalTakeover(turn, userMessageId, clientMessageId);
     }
@@ -263,8 +274,10 @@ export function createTurns(ctx: ChatContext) {
     startEpoch: number,
     usageTotal: { prompt: number; completion: number },
     clientMessageId?: string,
+    // the model kept with the reply: "server" for a reply no model wrote
+    model = ctx.llm.model,
   ): Promise<RelayOutcome> {
-    const { llm, turn: plugin } = ctx;
+    const { turn: plugin } = ctx;
     const { signal, log } = turn;
     const id = session.id;
     let text: string | null = "";
@@ -435,7 +448,7 @@ export function createTurns(ctx: ChatContext) {
       usageTotal.completion = usage.completion;
     }
     const replyMeta = {
-      model: llm.model,
+      model,
       promptTokens: usage?.prompt,
       completionTokens: usage?.completion,
       staffNote,

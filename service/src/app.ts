@@ -4,7 +4,7 @@ import cors from "@fastify/cors";
 import rateLimit from "@fastify/rate-limit";
 import Fastify, { type FastifyInstance } from "fastify";
 import { createChat, createOpenAiClient, createPhoneRules, type Chat, type ChatLogger, type CustomerChannel, type LlmClient, type ToolProvider, type TurnPlugin } from "@n2ns/chat-core";
-import { createBasicTurnPlugin, createCooldownAlert, createDefaultHandoffPlugin } from "@n2ns/chat-core/helpers";
+import { createBasicTurnPlugin, createCooldownAlert, createDefaultHandoffPlugin, TRANSFER_TO_HUMAN_TOOL } from "@n2ns/chat-core/helpers";
 import { telegramAlert } from "@n2ns/chat-telegram/alert";
 import { telegramAgent } from "@n2ns/chat-telegram/agent";
 import { createTelegramBot } from "@n2ns/chat-telegram/bot";
@@ -16,6 +16,7 @@ import { webChannel } from "@n2ns/chat-web";
 import type { ServiceConfig } from "./config.js";
 import { recordsRoutes } from "./records.js";
 import { siteSettings, siteText, type TurnSettings } from "./site-settings.js";
+import { turnHooks } from "./turn-hooks.js";
 import { botTexts, modelAlert, perLocale, staffOverrides } from "./texts.js";
 
 export type Service = {
@@ -57,10 +58,11 @@ export async function createService(config: ServiceConfig, overrides: ServiceOve
   const system = systemPrompt(config);
   const tools: (ToolProvider & { close?(): Promise<void> }) | undefined =
     overrides.toolProvider === null ? undefined : overrides.toolProvider ?? await siteTools(config);
-  // the settings tool is read by the service, never offered to the model
+  // the settings tool and the turn tools are called by the service, never offered to the model
   const settingsTool = tools ? config.site?.settingsTool : undefined;
-  const modelTools: ToolProvider | undefined = tools && settingsTool
-    ? { list: async (signal) => (await tools.list(signal)).filter((tool) => tool.name !== settingsTool), call: (...args) => tools.call(...args) }
+  const serviceTools = new Set([config.site?.settingsTool, config.site?.beforeTurnTool, config.site?.afterTurnTool].filter(Boolean));
+  const modelTools: ToolProvider | undefined = tools && serviceTools.size
+    ? { list: async (signal) => (await tools.list(signal)).filter((tool) => !serviceTools.has(tool.name)), call: (...args) => tools.call(...args) }
     : tools;
   const app = Fastify({ trustProxy: config.trustProxy, logger: overrides.logger ?? true });
   const logger: ChatLogger = { error: (e) => app.log.error(e), warn: (m) => app.log.warn(m) };
@@ -87,7 +89,11 @@ export async function createService(config: ServiceConfig, overrides: ServiceOve
     rateLimit: { timezoneOffsetMs: utcOffsetMinutes * 60_000 },
     text,
     // without a support group there is no handoff: the model gets no handoff tool
-    ...(telegram ? {} : { handoffTool: false as const }),
+    ...(telegram
+      ? config.assistant.handoffToolDescription ? { handoffTool: { ...TRANSFER_TO_HUMAN_TOOL, description: config.assistant.handoffToolDescription } } : {}
+      : { handoffTool: false as const }),
+    // the site's tools called before the model and with its final reply
+    ...(tools ? turnHooks({ provider: tools, beforeTurnTool: config.site?.beforeTurnTool, afterTurnTool: config.site?.afterTurnTool }) : {}),
     ...(modelTools ? { toolProvider: modelTools } : {}),
     // the texts the site's settings tool gave for the turn replace the configured ones
     toolError: (input) => siteText(input.settings, input.language, "toolError"),

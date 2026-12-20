@@ -937,3 +937,339 @@ test("a tool's connecting hint waits for the handoff: it is taken out of the rep
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("site.beforeTurnTool and site.afterTurnTool need the site's MCP server or OpenAPI document; assistant.handoffToolDescription needs Telegram", () => {
+  const dir = tempDir();
+  try {
+    const parse = (extra: Record<string, unknown>) => loadConfig(writeConfig(dir, extra));
+    const mcp = { mcpUrl: "http://127.0.0.1:8000/mcp", secret: "s" };
+    const site = parse({ site: { ...mcp, beforeTurnTool: "before_turn", afterTurnTool: "after_turn" } }).site;
+    assert.equal(site?.beforeTurnTool, "before_turn");
+    assert.equal(site?.afterTurnTool, "after_turn");
+    assert.equal(parse({ site: { openApiUrl: "https://api.example.com/openapi.json", secret: "s", afterTurnTool: "after_turn" } }).site?.afterTurnTool, "after_turn");
+    assert.throws(() => parse({ site: { eventsUrl: "http://127.0.0.1:8000/events", secret: "s", beforeTurnTool: "before_turn" } }), /site.beforeTurnTool needs site.mcpUrl or site.openApiUrl/);
+    assert.throws(() => parse({ site: { eventsUrl: "http://127.0.0.1:8000/events", secret: "s", afterTurnTool: "after_turn" } }), /site.afterTurnTool needs site.mcpUrl or site.openApiUrl/);
+    assert.throws(() => parse({ site: { ...mcp, beforeTurnTool: "" } }), /site.beforeTurnTool must be a non-empty string/);
+    const assistant = { instructions: "instructions.md", knowledge: ["faq.md"] };
+    assert.equal(parse({ assistant: { ...assistant, handoffToolDescription: "Hand over on request." }, telegram: TELEGRAM }).assistant.handoffToolDescription, "Hand over on request.");
+    assert.equal(parse({}).assistant.handoffToolDescription, undefined);
+    assert.throws(() => parse({ assistant: { ...assistant, handoffToolDescription: "Hand over on request." } }), /assistant.handoffToolDescription needs telegram/);
+    assert.throws(() => parse({ assistant: { ...assistant, handoffToolDescription: "" }, telegram: TELEGRAM }), /assistant.handoffToolDescription must be a non-empty string/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+type SiteCall = { name: string; args: Record<string, unknown>; meta: Record<string, unknown> };
+type SiteAnswer = { text: string; meta?: Record<string, unknown> } | { error: string };
+
+// A site's MCP server over HTTP (JSON-RPC answered as JSON): lists the tools and answers each call with answer().
+async function mcpSite(tools: string[], answer: (call: SiteCall) => SiteAnswer) {
+  const calls: SiteCall[] = [];
+  const server = createHttpServer(async (req, res) => {
+    if (req.method !== "POST") {
+      res.writeHead(405).end();
+      return;
+    }
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw) as { id?: number; method: string; params?: Record<string, any> };
+    if (body.id === undefined) {
+      res.writeHead(202).end();
+      return;
+    }
+    const send = (payload: Record<string, unknown>) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, ...payload }));
+    };
+    if (body.method === "initialize") {
+      return send({ result: { protocolVersion: body.params?.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "site", version: "1" } } });
+    }
+    if (body.method === "tools/list") {
+      return send({ result: { tools: tools.map((name) => ({ name, description: name, inputSchema: { type: "object", properties: { id: { type: "string" } } } })) } });
+    }
+    if (body.method === "tools/call") {
+      const call = { name: body.params?.name, args: body.params?.arguments ?? {}, meta: body.params?._meta ?? {} };
+      calls.push(call);
+      const out = answer(call);
+      if ("error" in out) return send({ error: { code: -32000, message: out.error } });
+      return send({ result: { content: [{ type: "text", text: out.text }], ...(out.meta ? { _meta: out.meta } : {}) } });
+    }
+    send({ error: { code: -32601, message: "unknown method" } });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as { port: number };
+  return { url: `http://127.0.0.1:${port}/mcp`, calls, close: () => new Promise<void>((resolve) => server.close(() => resolve())) };
+}
+
+// A model that calls order_status for "lookup" and then answers with the tool's result; else it echoes the message.
+function lookupLlm(requests: ModelRequestSeen[]): LlmClient {
+  return {
+    model: "fake-hooks",
+    async stream(request) {
+      requests.push(request);
+      const last = request.messages.at(-1);
+      return (async function* () {
+        if (last?.role === "tool") yield { type: "text" as const, text: `Order 7: ${request.messages.find((m) => m.role === "tool")?.content}` };
+        else if (last?.content === "lookup") yield { type: "tools" as const, calls: [{ id: "c1", name: "order_status", args: '{"id":"7"}' }, { id: "c2", name: "order_status", args: "{oops" }] };
+        else yield { type: "text" as const, text: `You said: ${last?.content}` };
+      })();
+    },
+    async json() {
+      return { content: "{}", promptTokens: 0, completionTokens: 0 };
+    },
+  };
+}
+
+test("an MCP site's before-turn and after-turn tools: called once per message around the model, answering or replacing the reply with their hints", async (t) => {
+  const dir = tempDir();
+  let before: (call: SiteCall) => SiteAnswer = () => ({ text: "{}" });
+  let after: (call: SiteCall) => SiteAnswer = () => ({ text: "{}" });
+  const site = await mcpSite(["before_turn", "after_turn", "order_status"], (call) =>
+    call.name === "before_turn" ? before(call) : call.name === "after_turn" ? after(call) : { text: "shipped" });
+  const requests: ModelRequestSeen[] = [];
+  const service = await createService(loadConfig(writeConfig(dir, {
+    site: { mcpUrl: site.url, secret: "site-secret", beforeTurnTool: "before_turn", afterTurnTool: "after_turn" },
+    limits: { messageMinute: 30 },
+  })), { llm: lookupLlm(requests), logger: false });
+  const errors: string[] = [];
+  t.mock.method(service.app.log, "error", (e: unknown) => { errors.push(e instanceof Error ? e.message : String(e)); });
+  const sessionId = randomUUID();
+  const send = (messages: Record<string, unknown>[], session = sessionId) => service.app.inject({
+    method: "POST", url: "/chat", payload: { sessionId: session, locale: "en", messages },
+  });
+  const called = (name: string) => site.calls.filter((c) => c.name === name);
+  try {
+    // {} from both: the model answers and its reply is kept
+    const first = await send([{ role: "user", content: "Hello" }]);
+    assert.equal(first.statusCode, 200);
+    assert.equal(first.body, "You said: Hello");
+    assert.deepEqual(site.calls.map((c) => c.name), ["before_turn", "after_turn"]);
+    assert.deepEqual(called("before_turn")[0].args, { message: "Hello" });
+    assert.equal(called("before_turn")[0].meta["n2n-chat/session"], sessionId);
+    assert.equal(called("before_turn")[0].meta["n2n-chat/channel"], "web");
+    assert.equal(called("before_turn")[0].meta["n2n-chat/locale"], "en");
+    assert.deepEqual(called("after_turn")[0].args, { message: "Hello", reply: "You said: Hello", handoff: false, toolCalls: [] });
+    assert.equal(called("after_turn")[0].meta["n2n-chat/session"], sessionId);
+    assert.deepEqual(requests[0].tools?.map((tool) => tool.name), ["order_status"], "the hook tools are not offered to the model");
+
+    // the after-turn tool replaces the reply and gives an action; it sees the site tool calls in order
+    after = () => ({ text: JSON.stringify({ reply: "Your order ships today." }), meta: { "n2n-chat/action": "confirm-order" } });
+    site.calls.length = 0;
+    const second = await send([{ role: "user", content: "Hello" }, { role: "assistant", content: "Shown reply" }, { role: "user", content: "lookup" }]);
+    assert.equal(second.statusCode, 200);
+    assert.equal(second.body, "Your order ships today.");
+    assert.equal(second.headers["x-chat-action"], "confirm-order");
+    assert.deepEqual(called("before_turn")[0].args, { message: "lookup", previousReply: "Shown reply", lastReply: "You said: Hello" });
+    const afterArgs = called("after_turn")[0].args as { toolCalls: unknown[] };
+    assert.deepEqual(afterArgs, {
+      message: "lookup",
+      reply: "Order 7: shipped",
+      handoff: false,
+      toolCalls: [
+        { name: "order_status", arguments: { id: "7" }, result: "shipped" },
+        { name: "order_status", arguments: "{oops", result: (afterArgs.toolCalls[1] as { result: string }).result },
+      ],
+    });
+    assert.match((afterArgs.toolCalls[1] as { result: string }).result, /^Error: invalid JSON arguments/, "a call not sent gets the error the model saw");
+    const stored = (await service.chat.store.listMessages(sessionId)).map((m) => m.content);
+    assert.equal(stored.at(-1), "Your order ships today.", "the replaced reply is stored");
+
+    // a reply from the before-turn tool answers without the model; its hints apply; the after-turn tool is not called
+    before = () => ({ text: JSON.stringify({ reply: "Answered by the site." }), meta: { "n2n-chat/action": "confirm-order" } });
+    site.calls.length = 0;
+    requests.length = 0;
+    const third = await send([{ role: "user", content: "My location", location: { latitude: 11.5, longitude: 104.9 } }]);
+    assert.equal(third.statusCode, 200);
+    assert.equal(third.body, "Answered by the site.");
+    assert.equal(third.headers["x-chat-action"], "confirm-order");
+    assert.equal(requests.length, 0, "the model is not asked");
+    assert.deepEqual(site.calls.map((c) => c.name), ["before_turn"]);
+    assert.deepEqual(called("before_turn")[0].args, { message: "", lastReply: "Your order ships today." }, "a shared location has no words");
+    assert.equal((called("before_turn")[0].meta["n2n-chat/place"] as { latitude: number }).latitude, 11.5);
+    const records = await service.chat.store.listMessages(sessionId);
+    assert.deepEqual(records.slice(-2).map((m) => [m.role, m.content.startsWith("My location") ? "My location" : m.content]),
+      [["user", "My location"], ["assistant", "Answered by the site."]]);
+
+    // a before-turn tool that fails or gives an unusable result: the turn answers with toolError; the log has no values
+    const toolError = "I couldn't complete that lookup right now. Please try again shortly.";
+    for (const bad of [
+      () => ({ error: 'failed {"token":"leak-value"}' }),
+      () => ({ text: "not json leak-value" }),
+      () => ({ text: JSON.stringify({ reply: "" }) }),
+      () => ({ text: JSON.stringify({ reply: "fine", extra: "leak-value" }) }),
+    ] as (() => SiteAnswer)[]) {
+      before = bad;
+      errors.length = 0;
+      requests.length = 0;
+      const reply = await send([{ role: "user", content: "Hello" }], randomUUID());
+      assert.equal(reply.statusCode, 200);
+      assert.equal(reply.body, toolError);
+      assert.equal(requests.length, 0);
+      assert.equal(errors.length, 1, errors.join("\n"));
+      assert.match(errors[0], /before_turn/);
+      assert.doesNotMatch(errors[0], /leak-value/);
+    }
+
+    // an after-turn tool that fails or gives an unusable result fails the turn: without a support group, "unavailable"
+    before = () => ({ text: "{}" });
+    for (const bad of [
+      () => ({ error: 'failed {"token":"leak-value"}' }),
+      () => ({ text: JSON.stringify({ reply: 5 }) }),
+    ] as (() => SiteAnswer)[]) {
+      after = bad;
+      errors.length = 0;
+      const reply = await send([{ role: "user", content: "Hello" }], randomUUID());
+      assert.equal(reply.statusCode, 502);
+      assert.equal(reply.json().error, "The assistant is unavailable");
+      assert.ok(errors.some((e) => /after_turn/.test(e)), errors.join("\n"));
+      assert.ok(errors.every((e) => !/leak-value/.test(e)), errors.join("\n"));
+    }
+  } finally {
+    await service.close();
+    await site.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("an OpenAPI site's turn tools hand over through their headers, and a failed after-turn tool hands over with the failure note", async (t) => {
+  const dir = tempDir();
+  fakeTelegram(t);
+  const document = {
+    openapi: "3.0.3",
+    info: { title: "Site", version: "1" },
+    paths: {
+      "/before-turn": { post: { operationId: "before_turn", requestBody: { content: { "application/json": { schema: {
+        type: "object", properties: { message: { type: "string" }, previousReply: { type: "string" }, lastReply: { type: "string" } },
+      } } } }, responses: { "200": { description: "ok" } } } },
+      "/after-turn": { post: { operationId: "after_turn", requestBody: { content: { "application/json": { schema: {
+        type: "object", properties: { message: { type: "string" }, reply: { type: "string" }, handoff: { type: "boolean" }, toolCalls: { type: "array" } },
+      } } } }, responses: { "200": { description: "ok" } } } },
+    },
+  };
+  const bodies: Record<string, unknown[]> = { "/before-turn": [], "/after-turn": [] };
+  let before: () => { status?: number; body: string; headers?: Record<string, string> } = () => ({ body: "{}" });
+  let after: typeof before = () => ({ body: "{}" });
+  const site = createHttpServer(async (req, res) => {
+    if (req.url === "/openapi.json") {
+      res.setHeader("Content-Type", "application/json");
+      return res.end(JSON.stringify(document));
+    }
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    bodies[req.url ?? ""]?.push(JSON.parse(raw || "{}"));
+    const out = (req.url === "/before-turn" ? before : after)();
+    res.writeHead(out.status ?? 200, { "Content-Type": "application/json", ...out.headers });
+    res.end(out.body);
+  });
+  await new Promise<void>((resolve) => site.listen(0, "127.0.0.1", resolve));
+  const { port } = site.address() as { port: number };
+  const requests: ModelRequestSeen[] = [];
+  const service = await createService(loadConfig(writeConfig(dir, {
+    site: { openApiUrl: `http://127.0.0.1:${port}/openapi.json`, secret: "site-secret", beforeTurnTool: "before_turn", afterTurnTool: "after_turn" },
+    telegram: TELEGRAM,
+    limits: { messageMinute: 30 },
+  })), { llm: lookupLlm(requests), logger: false });
+  const errors: string[] = [];
+  t.mock.method(service.app.log, "error", (e: unknown) => { errors.push(e instanceof Error ? e.message : String(e)); });
+  const send = (sessionId: string, content: string) => service.app.inject({
+    method: "POST", url: "/chat", payload: { sessionId, locale: "en", messages: [{ role: "user", content }] },
+  });
+  try {
+    await service.chat.start();
+    assert.deepEqual((await send(randomUUID(), "Hello")).body, "You said: Hello", errors.join("\n"));
+    assert.deepEqual(bodies["/before-turn"][0], { message: "Hello" });
+    assert.deepEqual(bodies["/after-turn"][0], { message: "Hello", reply: "You said: Hello", handoff: false, toolCalls: [] });
+    assert.deepEqual(requests[0].tools?.map((tool) => tool.name), ["transfer_to_human"], "the hook operations are not offered to the model");
+
+    // the before-turn reply asks for a person: the visitor is asked for contact details, with the site's staff note kept
+    before = () => ({ body: JSON.stringify({ reply: "A colleague will help you." }), headers: { "X-N2n-Handoff": "true", "X-N2n-Staff-Note": encodeURIComponent("来自网站") } });
+    const handedOver = randomUUID();
+    const asked = await send(handedOver, "I want a person");
+    assert.equal(asked.statusCode, 200);
+    assert.match(asked.body, /^A colleague will help you\.\n.*phone number/s);
+    assert.equal((await service.chat.store.getSession(handedOver))?.pending_handoff?.note, "来自网站");
+
+    // the after-turn tool asks for a person by its header
+    before = () => ({ body: "{}" });
+    after = () => ({ body: "{}", headers: { "X-N2n-Handoff": "true" } });
+    const afterHandoff = randomUUID();
+    assert.match((await send(afterHandoff, "Hello")).body, /^You said: Hello\n.*phone number/s);
+    assert.ok((await service.chat.store.getSession(afterHandoff))?.pending_handoff);
+
+    // a failed after-turn call fails the turn: a handoff with the failure note for staff, and nothing of the site's answer logged
+    after = () => ({ status: 500, body: JSON.stringify({ token: "leak-value" }) });
+    errors.length = 0;
+    const failed = randomUUID();
+    const reply = await send(failed, "Hello");
+    assert.equal(reply.statusCode, 200);
+    assert.match(reply.body, /phone number/);
+    assert.equal((await service.chat.store.getSession(failed))?.pending_handoff?.note, "AI reply generation failed");
+    assert.ok(errors.some((e) => /after_turn.*HTTP 500/.test(e)), errors.join("\n"));
+    assert.ok(errors.every((e) => !/leak-value/.test(e)), errors.join("\n"));
+  } finally {
+    await service.close();
+    await new Promise<void>((resolve) => site.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a Telegram private chat calls the before-turn tool with the reply the customer saw and the last reply", async (t) => {
+  const dir = tempDir();
+  const telegramCalls = fakeTelegram(t);
+  const beforeCalls: { args: unknown; context: ToolCallContext }[] = [];
+  const toolProvider = {
+    async list() {
+      return [{ name: "before_turn", description: "Before", parameters: { type: "object", properties: {} } }];
+    },
+    async call(_name: string, args: unknown, context: ToolCallContext) {
+      beforeCalls.push({ args, context });
+      return { text: beforeCalls.length === 1 ? "{}" : JSON.stringify({ reply: "Answered by the site (Telegram)." }) };
+    },
+  };
+  const service = await createService(loadConfig(writeConfig(dir, {
+    site: { mcpUrl: "http://127.0.0.1:9/mcp", secret: "site-secret", beforeTurnTool: "before_turn" },
+    telegram: { ...TELEGRAM, privateChats: true },
+  })), { llm: fakeLlm, toolProvider, logger: false });
+  try {
+    await service.chat.start();
+    const webhook = (updateId: number, text: string) => service.app.inject({
+      method: "POST", url: "/telegram/webhook", headers: { "x-telegram-bot-api-secret-token": TELEGRAM.webhookSecret },
+      payload: { update_id: updateId, message: { message_id: updateId, chat: { id: 556, type: "private" }, from: { id: 556, is_bot: false, language_code: "en" }, text } },
+    });
+    const sent = (text: string) => telegramCalls.some((c) => c.method === "sendMessage" && c.body.chat_id === 556 && c.body.text === text);
+    const waitFor = async (text: string) => {
+      const deadline = Date.now() + 5_000;
+      while (!sent(text) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+      assert.ok(sent(text), JSON.stringify(telegramCalls.map((c) => [c.method, c.body.text])));
+    };
+    await webhook(1, "Hello");
+    await waitFor("You said: Hello");
+    await webhook(2, "Again");
+    await waitFor("Answered by the site (Telegram).");
+    assert.deepEqual(beforeCalls[0].args, { message: "Hello" });
+    assert.deepEqual(beforeCalls[1].args, { message: "Again", previousReply: "You said: Hello", lastReply: "You said: Hello" });
+    assert.equal(beforeCalls[1].context.channel, "telegram");
+  } finally {
+    await service.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("assistant.handoffToolDescription replaces the description of transfer_to_human", async (t) => {
+  const dir = tempDir();
+  fakeTelegram(t);
+  const requests: ModelRequestSeen[] = [];
+  const service = await createService(loadConfig(writeConfig(dir, {
+    assistant: { instructions: "instructions.md", knowledge: ["faq.md"], handoffToolDescription: "Only when the customer asks for staff." },
+    telegram: TELEGRAM,
+  })), { llm: recordingLlm(requests, []), toolProvider: null, logger: false });
+  try {
+    assert.equal((await service.app.inject({ method: "POST", url: "/chat", payload: { sessionId: randomUUID(), locale: "en", messages: [{ role: "user", content: "Hello" }] } })).statusCode, 200);
+    const tool = requests[0].tools?.find((spec) => spec.name === "transfer_to_human");
+    assert.equal(tool?.description, "Only when the customer asks for staff.");
+  } finally {
+    await service.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

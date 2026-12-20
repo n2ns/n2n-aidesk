@@ -131,6 +131,16 @@ function validateArgsAgainstSchema(schema: Record<string, unknown>, args: unknow
   return entry.ajv.errorsText(entry.validate.errors);
 }
 
+// A tool call's arguments as parsed, or the raw text when it is not JSON (no text: an empty object, as the call gets).
+function parsedArguments(args: string): unknown {
+  if (args.trim() === "") return {};
+  try {
+    return JSON.parse(args);
+  } catch {
+    return args;
+  }
+}
+
 function builtinLocale(locale: string): BuiltinLocale {
   return locale.toLowerCase().startsWith("zh") ? "zh" : "en";
 }
@@ -197,7 +207,7 @@ export type BasicTurnPluginOptions = {
   formatStored?: (content: string, place: Place | undefined, locale: string) => string;
   historyContent?: (content: string, role: "user" | "assistant") => string;
   countsTowardDailyLimit?: TurnPlugin["countsTowardDailyLimit"];
-  beforeModel?: (turn: TurnInput) => Promise<{ result: TurnResult; userMessageId?: number } | { state: unknown }>;
+  beforeModel?: (turn: TurnInput) => Promise<{ result: TurnResult; userMessageId?: number } | { state: unknown; withoutModel?: boolean }>;
   keepsPendingAction?: (turn: TurnInput, state: unknown) => boolean;
   modelRequest?: (turn: TurnInput, state: unknown) => Promise<Omit<ModelRequest, "messages">>;
   selectCalls?: (state: unknown, calls: ToolCall[]) => ToolCall[];
@@ -205,7 +215,21 @@ export type BasicTurnPluginOptions = {
   failureNote?: (turn: TurnInput) => string;
   // the reply of this turn when a tool round failed and the model gave no text; undefined: text.toolError
   toolError?: (turn: TurnInput) => string | undefined;
+  // Asked for each customer message before the model (in beforeModel, before options.beforeModel): a reply answers the
+  // turn without the model, its hints applied as a tool's; undefined lets the model answer. When it throws, the turn
+  // answers with the toolError text and the error is logged (so its message must hold nothing secret).
+  beforeTurn?: (turn: TurnInput) => Promise<({ reply: string } & TurnHints) | undefined>;
+  // Asked by the default finalize with the turn's final reply before it is sent (not for turns beforeTurn answered):
+  // its reply replaces the text, its hints are merged with the tools' (the last one wins; handoff true hands over).
+  // When it throws, the turn fails (failureNote, a handoff) and the error is logged.
+  afterTurn?: (turn: TurnInput, final: { reply: string; handoff: boolean; toolCalls: TurnToolCall[] }) => Promise<({ reply?: string } & TurnHints) | undefined>;
 };
+
+// The hints a tool result may carry, which beforeTurn and afterTurn may give too.
+export type TurnHints = Omit<ToolResult, "text">;
+// A call of a site tool in this turn, in the order the model made them: arguments as parsed (the raw text when it is
+// not JSON), result the text the model got (an error text for a call that was not made).
+export type TurnToolCall = { name: string; arguments: unknown; result: string };
 
 // Creates a ready-to-use TurnPlugin with built-in en/zh texts so a site can start with just a system prompt.
 export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlugin {
@@ -258,6 +282,8 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
   const handoffTool = options.handoffTool === false ? undefined : (options.handoffTool ?? TRANSFER_TO_HUMAN_TOOL);
   const detectAnnounced = options.detectAnnouncedHandoff ?? handoffTool !== undefined;
   const selectCalls = options.selectCalls ?? ((_state: unknown, calls: ToolCall[]) => calls);
+  // the replies beforeTurn gave, given by finalize instead of the model's
+  const siteReplies = new WeakMap<TurnInput, { reply: string } & TurnHints>();
   const turnMeta = new WeakMap<
     TurnInput,
     { baseReq: Omit<ModelRequest, "messages">; providerTools: Map<string, ToolSpec> }
@@ -374,6 +400,18 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
     }
   }
 
+  const finalReply = (text: string, handoff: boolean, hints: TurnHints, usage?: FinalReply["usage"]): FinalReply => ({
+    text,
+    status: "complete",
+    handoff,
+    ...(hints.action ? { action: hints.action } : {}),
+    ...(hints.staffNote ? { staffNote: hints.staffNote } : {}),
+    ...(hints.handoffLabel ? { label: hints.handoffLabel } : {}),
+    ...(hints.connecting ? { connecting: hints.connecting } : {}),
+    ...(handoff && hints.staffNote ? { note: hints.staffNote } : {}),
+    ...(usage ? { usage } : {}),
+  });
+
   const plugin: TurnPlugin = {
     locales,
     settings: resolveSettings,
@@ -398,7 +436,22 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
     limitNotice: options.limitNotice ?? defaultLimitNotice,
     contact: options.contact ?? {},
 
-    beforeModel: options.beforeModel ?? (async () => ({ state: null })),
+    beforeModel: async (turn) => {
+      if (options.beforeTurn) {
+        let answer: ({ reply: string } & TurnHints) | undefined;
+        try {
+          answer = await options.beforeTurn(turn);
+        } catch (err) {
+          if (!turn.signal.aborted) turn.log.error(err);
+          answer = { reply: options.toolError?.(turn) ?? localeText("toolError", turn.language) };
+        }
+        if (answer) {
+          siteReplies.set(turn, answer);
+          return { state: null, withoutModel: true };
+        }
+      }
+      return options.beforeModel ? await options.beforeModel(turn) : { state: null };
+    },
     keepsPendingAction: options.keepsPendingAction ?? (() => false),
 
     modelRequest: async (turn, state) => {
@@ -417,7 +470,13 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
     finalize:
       options.finalize ??
       (async (turn, state, draft) => {
+        const siteReply = siteReplies.get(turn);
+        if (siteReply) {
+          const { reply, ...hints } = siteReply;
+          return finalReply(reply, Boolean(hints.handoff), hints);
+        }
         const provider = options.toolProvider;
+        const toolCalls: TurnToolCall[] = [];
         let currentDraft = draft;
         let extraPrompt = 0;
         let extraCompletion = 0;
@@ -477,6 +536,7 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
                   tool_call_id: call.id,
                   content: resultText,
                 });
+                toolCalls.push({ name: call.name, arguments: parsedArguments(call.args), result: resultText });
               }
 
               // On the final allowed round, after tool-phase timeout, or once a tool requests handoff,
@@ -565,21 +625,28 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
           !hintHandoff &&
           !translationFallbackHandoff &&
           announcesHandoff(finalText, turn.language, options.handoffPhrases);
-        const handoff = currentDraft.handoff || hintHandoff || translationFallbackHandoff || announced;
-        const text = finalText || (handoff ? fallbackConnecting : ranTools ? toolFallback : "");
-        return {
-          text,
-          status: "complete",
-          handoff,
+        let handoff = currentDraft.handoff || hintHandoff || translationFallbackHandoff || announced;
+        let text = finalText || (handoff ? fallbackConnecting : ranTools ? toolFallback : "");
+        const hints: TurnHints = {
           ...(mergedAction ? { action: mergedAction } : {}),
           ...(mergedStaffNote ? { staffNote: mergedStaffNote } : {}),
-          ...(mergedHandoffLabel ? { label: mergedHandoffLabel } : {}),
+          ...(mergedHandoffLabel ? { handoffLabel: mergedHandoffLabel } : {}),
           ...(mergedConnecting ? { connecting: mergedConnecting } : {}),
-          ...(handoff && mergedStaffNote ? { note: mergedStaffNote } : {}),
-          ...(extraPrompt > 0 || extraCompletion > 0
-            ? { usage: { prompt: extraPrompt, completion: extraCompletion } }
-            : {}),
         };
+        if (options.afterTurn) {
+          const after = await options.afterTurn(turn, { reply: text, handoff, toolCalls });
+          if (after) {
+            const { reply, handoff: afterHandoff, ...afterHints } = after;
+            if (reply !== undefined) text = reply;
+            if (afterHandoff) handoff = true;
+            for (const [key, value] of Object.entries(afterHints)) {
+              if (value !== undefined) (hints as Record<string, unknown>)[key] = value;
+            }
+          }
+        }
+        return finalReply(text, handoff, hints, extraPrompt > 0 || extraCompletion > 0
+          ? { prompt: extraPrompt, completion: extraCompletion }
+          : undefined);
       }),
 
     failureNote:
