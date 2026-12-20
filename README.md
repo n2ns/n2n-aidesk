@@ -26,143 +26,65 @@ The service a website runs is the application in [`service/`](./service): its RE
 
 The repository is an npm workspaces monorepo (`packages/*` and the service application in [`service/`](./service)) with one root `package-lock.json`. Each package keeps its own `package.json`, `tsconfig.json`, `build` and `test` scripts. The packages built on `@n2ns/chat-core` depend on it by version range; inside the repository that range resolves to the local workspace.
 
-## Installing in a Host Application
+## Running the Service
 
-Install the packages from npm. Node.js 24 or later is required on the server.
+A website does not install or assemble the packages: it runs the n2n-chat service, the application in [`service/`](./service), next to it, and adds one script tag to its pages. The site's own backend can be any framework or language; it talks to the service only over HTTP. The [service README](./service/README.md) describes every step and every configuration field.
 
-```bash
-# Server: storage (SQLite) and AI turns, and the web channel's routes (Fastify)
-npm i @n2ns/chat-core @n2ns/chat-web fastify @fastify/cors @fastify/rate-limit
+1. **Build the release** on a machine with this repository and Node.js 24 or later: `npm ci && npm run package -w service` writes `release/n2n-chat-service-<version>.tar.gz`, the compiled service with its production dependencies.
+2. **Install it on the server**: unpack it (for example under `/opt`); the server needs Node.js 24 or later and nothing else (no `npm install`, no build, no database server).
+3. **Write its configuration**, one JSON file: the address to listen on, the SQLite file, the site's origins, the model API, the assistant's instructions and knowledge files, the site's languages, and optionally the site's tools (`site`) and the Telegram support group (`telegram`):
 
-# Optional: Telegram support-group handoff channel and private customer bot
-npm i @n2ns/chat-telegram
+   ```json
+   {
+     "listen": { "host": "127.0.0.1", "port": 3000 },
+     "trustProxy": true,
+     "databasePath": "/var/lib/n2n-chat/chat.db",
+     "origins": ["https://www.example.com"],
+     "model": { "baseUrl": "https://api.openai.com/v1", "apiKey": "sk-…", "model": "gpt-4o-mini" },
+     "assistant": { "instructions": "instructions.md", "knowledge": ["faq.md"] },
+     "languages": [{ "locale": "en" }, { "locale": "zh" }],
+     "site": { "mcpUrl": "https://www.example.com/mcp/chat", "secret": "…" },
+     "telegram": { "botToken": "123456:…", "supportChatId": "-100…", "webhookSecret": "…" }
+   }
+   ```
 
-# Browser: React chat widget (or use @n2ns/chat-embed for a standalone script / non-React bundler)
-npm i @n2ns/chat-widget react react-dom
-```
+   The file holds secrets: make it readable by the service user only.
+4. **Start it** with the system's process manager: `node /opt/n2n-chat/service/dist/main.js --config /etc/n2n-chat/config.json`. The database and its schema are created on the first start. Run one process per site.
+5. **Put it behind HTTPS** with a reverse proxy, for example as `chat.example.com` (response buffering off for the SSE path `GET /chat/:sessionId/events`).
+6. **Add the chat window** to every page of the site, whatever its framework, with one tag before `</body>`:
 
-`fastify`, `react` and `react-dom` are peer dependencies: install them once in the host application so every package uses the same copy. Linking the packages from a local checkout (`file:` dependencies or `npm link`) resolves them from the checkout's own `node_modules` instead, which can load a second `react` in frontend bundlers and conflicting `fastify` type declarations.
+   ```html
+   <script src="https://chat.example.com/widget.js" defer></script>
+   ```
 
-## Quick Start
+   The window reads its settings (languages, whether handoff is on, action buttons) from the service (`GET /chat/config`). React sites may render `ChatWidget` from `@n2ns/chat-widget` instead.
 
-A site with AI answers, a web chat window, and human handoff to a Telegram support group, from `@n2ns/chat-core`, `@n2ns/chat-web` and `@n2ns/chat-telegram`:
+With `telegram` configured, the conversation is handed to staff in the support group's forum topics: staff answer in the topic the handoff opens and send `/close` to give it back to the AI; point the bot's webhook at `https://chat.example.com/telegram/webhook` with the configured secret. `telegram.privateChats: true` also lets visitors chat with the bot privately, with the same AI, tools and handoff. Without `telegram` the site is AI only: the chat window has no handoff button and contact details are never asked for.
 
-```ts
-import Fastify from "fastify";
-import cors from "@fastify/cors";
-import rateLimit from "@fastify/rate-limit";
-import { createChat, createOpenAiClient } from "@n2ns/chat-core";
-import { createBasicTurnPlugin, createDefaultHandoffPlugin } from "@n2ns/chat-core/helpers";
-import { webChannel } from "@n2ns/chat-web";
-import { createTelegramBot } from "@n2ns/chat-telegram/bot";
-import { telegramAgent } from "@n2ns/chat-telegram/agent";
-import { TELEGRAM_MIGRATIONS } from "@n2ns/chat-telegram/migrations";
-import { telegramWebhook } from "@n2ns/chat-telegram/webhook";
-
-const env = process.env;
-const bot = createTelegramBot({ token: env.TELEGRAM_BOT_TOKEN!, chatId: env.SUPPORT_CHAT_ID! });
-
-const chat = createChat({
-  databasePath: "/var/lib/n2n-chat/chat.db", // created with its schema on first start
-  migrations: [TELEGRAM_MIGRATIONS],
-  llm: createOpenAiClient({ baseUrl: "https://api.openai.com/v1", apiKey: env.OPENAI_API_KEY!, model: "gpt-4o-mini", maxTokens: 800 }),
-  // the site's knowledge lives in the system prompt (or in your own TurnPlugin)
-  turn: createBasicTurnPlugin({ locales: ["en", "zh"], system: "You answer questions about Example Ltd. …" }),
-  handoff: createDefaultHandoffPlugin({ locale: "en" }),
-  agent: telegramAgent({ bot, supportChatId: env.SUPPORT_CHAT_ID!, webhook: telegramWebhook({ bot, secret: env.TELEGRAM_WEBHOOK_SECRET! }) }),
-  customers: [webChannel()],
-});
-
-const app = Fastify({ trustProxy: true });
-await app.register(cors, { origin: ["https://www.example.com"] });
-await app.register(rateLimit, { global: false });
-await app.register(chat.fastify); // web routes, POST /telegram/webhook, background jobs on onReady/onClose
-await app.listen({ port: 3000, host: "0.0.0.0" });
-```
-
-In the browser, either render the React component:
-
-```tsx
-import { ChatWidget } from "@n2ns/chat-widget";
-import "@n2ns/chat-widget/styles.css";
-
-<ChatWidget apiUrl="https://api.example.com" locale="en" assistantName="Example Support" />;
-```
-
-or add one script tag to any page (or `npm i @n2ns/chat-embed` and `import { mount } from "@n2ns/chat-embed"`):
-
-```html
-<script src="https://cdn.jsdelivr.net/npm/@n2ns/chat-embed@0.1.0/dist/chat-embed.js" data-api-url="https://api.example.com" data-locale="en" defer></script>
-```
-
-Set the bot's webhook to `https://api.example.com/telegram/webhook` with the same `secret_token`. Staff answer in the forum topic the handoff opens and send `/close` to give the conversation back to the AI. To let Telegram users chat with the bot as customers, add `telegramCustomer({ bot, webhook })` from `@n2ns/chat-telegram/customer` to `customers` (pass the same `webhook` object to both roles).
-
-### Pure AI site (no human handoff)
-
-If your site only needs AI answers without a staff desk:
-
-- On the server, omit `agent` and `handoff` in `createChat(...)`, and pass `handoffTool: false` to `createBasicTurnPlugin(...)` (this removes the `transfer_to_human` tool and disables announced-handoff detection).
-- In the browser, pass `enableHandoff={false}` on `<ChatWidget />` (or `data-enable-handoff="false"` / `enableHandoff: false` with `@n2ns/chat-embed`).
-
-```ts
-const chat = createChat({
-  databasePath: "/var/lib/n2n-chat/chat.db",
-  llm: createOpenAiClient({ baseUrl: "https://api.openai.com/v1", apiKey: env.OPENAI_API_KEY!, model: "gpt-4o-mini", maxTokens: 800 }),
-  turn: createBasicTurnPlugin({
-    locales: ["en", "zh"],
-    system: "You answer questions about Example Ltd. …",
-    handoffTool: false,
-  }),
-  customers: [webChannel()],
-});
-```
-
-```tsx
-<ChatWidget apiUrl="https://api.example.com" locale="en" assistantName="Example Support" enableHandoff={false} />
-```
-
-If a client still calls `POST /chat/handoff` when no `agent` is configured, the server replies with `409` (`code: "chat_handoff_unavailable"`), and `ChatWidget` shows `strings.humanUnavailable` and hides the handoff button for that session.
-
-For a complete runnable local demo using a fake `LlmClient` (no API keys required), `@n2ns/chat-web`, and `@n2ns/chat-embed`, see [`examples/`](./examples).
+For a runnable local demo of the chat window with a fake model (no API keys required), built directly on `@n2ns/chat-core`, `@n2ns/chat-web` and `@n2ns/chat-embed`, see [`examples/`](./examples).
 
 ## Site Business Logic Integration
 
-Each site keeps its own business logic and database; `n2n-chat` reaches them as tools the AI can call during a turn. Install `@n2ns/chat-tools` and pass a `ToolProvider` into `createBasicTurnPlugin({ ..., toolProvider })` (multi-round tool calls run automatically up to `maxToolRounds`, default `5`; tool failures are handed back to the model or turned into a safe fallback reply without returning `502`).
+Each site keeps its own business logic and database; the service reaches them as tools the AI can call during a turn (several rounds of tool calls per turn, up to 5). The site exposes the tools over one of two interfaces and names it in the service's `site` configuration, with a shared secret; tool failures are handed back to the model or turned into a safe fallback reply without failing the turn.
 
-Every request from `@n2ns/chat-tools` sends `Authorization: Bearer <secret>`, pins all requests and redirects to the configured endpoint's origin, requires `https:` (allowing `http:` only for loopback hosts `localhost`, `127.0.0.0/8`, `::1`), and enforces per-request timeouts and response byte limits.
+Every request from the service to the site sends `Authorization: Bearer <secret>`, pins all requests and redirects to the configured endpoint's origin, requires `https:` (allowing `http:` only for loopback hosts `localhost`, `127.0.0.0/8`, `::1`), and enforces per-request timeouts and response byte limits.
+
+The site can also give the service per-turn settings (`site.settingsTool`), take part in every turn before and after the model (`site.beforeTurnTool`, `site.afterTurnTool`), and receive the service's events (`site.eventsUrl`); see the [service README](./service/README.md).
 
 ### 1. MCP (Primary)
 
-Expose a Streamable HTTP MCP server from your site and connect with `createMcpToolProvider`:
+Expose a Streamable HTTP MCP server from your site and give its URL:
 
-```ts
-import { createMcpToolProvider } from "@n2ns/chat-tools";
-import { createBasicTurnPlugin } from "@n2ns/chat-core/helpers";
-
-const toolProvider = createMcpToolProvider({
-  url: "https://shop.example.com/mcp/chat",
-  secret: process.env.N2N_CHAT_SECRET!,
-});
-
-const turn = createBasicTurnPlugin({
-  locales: ["en", "zh"],
-  system: "You are Example Store's support assistant.",
-  toolProvider,
-});
+```json
+"site": { "mcpUrl": "https://shop.example.com/mcp/chat", "secret": "…" }
 ```
 
 ### 2. OpenAPI 3.x (Fallback)
 
-If your site does not run an MCP server, expose authenticated HTTP JSON routes described by an OpenAPI 3.x document and connect with `createOpenApiToolProvider` (`document.servers` is ignored and external `$ref` values are rejected so every call stays pinned to `baseUrl`):
+If your site does not run an MCP server, expose authenticated HTTP JSON routes described by an OpenAPI 3.x document and give the document's URL. The service fetches it at start with the same Bearer secret and calls the operations on the document's first `servers` URL (or on the document's origin); external `$ref` values are rejected.
 
-```ts
-import { createOpenApiToolProvider } from "@n2ns/chat-tools";
-
-const toolProvider = createOpenApiToolProvider({
-  document: openApiJson,
-  baseUrl: "https://shop.example.com",
-  secret: process.env.N2N_CHAT_SECRET!,
-});
+```json
+"site": { "openApiUrl": "https://shop.example.com/n2n-chat/openapi.json", "secret": "…" }
 ```
 
 ### How a Next.js Site Exposes Tools
@@ -201,7 +123,7 @@ export async function POST(req: Request) {
 }
 ```
 
-Alternatively, expose ordinary Next.js Route Handlers (e.g. `app/api/chat-tools/orders/[orderId]/route.ts`) guarded by the same `verifyBearer` check and pass their OpenAPI 3.x document to `createOpenApiToolProvider`.
+Alternatively, expose ordinary Next.js Route Handlers (e.g. `app/api/chat-tools/orders/[orderId]/route.ts`) guarded by the same `verifyBearer` check and give their OpenAPI 3.x document's URL as `site.openApiUrl`.
 
 ### How a Laravel Site Exposes Tools
 
@@ -210,9 +132,15 @@ See the runnable Laravel integration example in [`examples/laravel`](./examples/
 - Uses the official `laravel/mcp` package (`Mcp::web('/mcp/chat', SupportChatServer::class)`) with `GetOrderStatusTool` and `CheckProductStockTool`.
 - Protects the endpoint with [`VerifyN2nChatSecret`](./examples/laravel/app/Http/Middleware/VerifyN2nChatSecret.php) using `hash_equals` on `$request->bearerToken()`.
 - Embeds the chat widget via a single `<script>` tag in [`resources/views/layouts/app.blade.php`](./examples/laravel/resources/views/layouts/app.blade.php).
-- For Laravel versions older than 12.41.1, expose standard JSON API routes behind `VerifyN2nChatSecret` and connect via `createOpenApiToolProvider`.
+- For Laravel versions older than 12.41.1, expose standard JSON API routes behind `VerifyN2nChatSecret` and give their OpenAPI 3.x document's URL as `site.openApiUrl`.
 
-## Package Relationships
+## Using the Packages Directly
+
+The service is built from the packages, which are also published on npm for those who write their own Node.js server instead of running the service (Node.js 24 or later). A website adding the chat does not need this section.
+
+`fastify`, `react` and `react-dom` are peer dependencies: install them once in the application so every package uses the same copy. Linking the packages from a local checkout (`file:` dependencies or `npm link`) resolves them from the checkout's own `node_modules` instead, which can load a second `react` in frontend bundlers and conflicting `fastify` type declarations.
+
+### Package Relationships
 
 - `@n2ns/chat-core` provides `createChat()`, which returns one `Chat` holding its storage (`chat.store`), per-session queue, live events and background jobs (there is no global runtime), plus the database interface (`ChatDatabase`), LLM contract (`LlmClient`), `ToolProvider`, and plugin and channel interfaces (`TurnPlugin`, `HandoffPlugin`, `AgentChannel`).
 - `@n2ns/chat-tools` implements `ToolProvider` for site business logic over MCP Streamable HTTP (`createMcpToolProvider`) and OpenAPI 3.x (`createOpenApiToolProvider`), consumed by `createBasicTurnPlugin` or a custom `TurnPlugin`.
@@ -220,7 +148,7 @@ See the runnable Laravel integration example in [`examples/laravel`](./examples/
 - `@n2ns/chat-web` is a customer channel (`webChannel()`, passed as `createChat({ customers })`); its routes call `chat.customerMessage` and `chat.requestHandoff`.
 - `@n2ns/chat-widget` (and `@n2ns/chat-embed`, which bundles it) connects from the browser to the HTTP and SSE endpoints of `@n2ns/chat-web` (`POST /chat`, `POST /chat/handoff`, `GET /chat/:sessionId/messages`, `GET /chat/:sessionId/events`).
 
-## Integration Overview
+### Assembling a Server
 
 1. **The database**: `createChat({ databasePath })` opens one SQLite file (created with its directory when missing, WAL mode) and creates or upgrades its schema at once: the SQL files of `@n2ns/chat-core` (`0001_core.sql` … `0003_deliveries.sql`, `0006_site_events.sql`) and of the channel packages passed as `migrations` (`TELEGRAM_MIGRATIONS` from `@n2ns/chat-telegram/migrations`: `0004_telegram.sql`, `0005_telegram_inbound.sql`) share one numbering, and `PRAGMA user_version` records the last file applied. Pass the Telegram migrations whether or not a Telegram role is configured.
 2. **Create the chat once per site**:
@@ -239,7 +167,8 @@ See the runnable Laravel integration example in [`examples/laravel`](./examples/
    - Treat the web UUIDv4 `sessionId` as a bearer credential: all web routes reject non-web channels with `404`, and host access logs should avoid recording raw session IDs in URL paths.
 4. **Mount the web widget**:
    - Render `<ChatWidget />` from `@n2ns/chat-widget` and import `@n2ns/chat-widget/styles.css`, or add the `@n2ns/chat-embed` script tag.
-5. **Shutdown**: `await app.close()` stops the chat through its `onClose` hook (open SSE streams end, timers stop, in-flight work finishes, the database closes).
+5. **Without a staff desk**: omit `agent` and `handoff` in `createChat(...)` and pass `handoffTool: false` to `createBasicTurnPlugin(...)` (no `transfer_to_human` tool, no announced-handoff detection); pass `enableHandoff={false}` on `<ChatWidget />` (or `data-enable-handoff="false"` / `enableHandoff: false` with `@n2ns/chat-embed`). A `POST /chat/handoff` without an `agent` answers `409` (`code: "chat_handoff_unavailable"`), and `ChatWidget` shows `strings.humanUnavailable` and hides the handoff button for that session.
+6. **Shutdown**: `await app.close()` stops the chat through its `onClose` hook (open SSE streams end, timers stop, in-flight work finishes, the database closes).
 
 See each package README for full API and configuration details, and [`docs/architecture.md`](./docs/architecture.md) for the design:
 - [`packages/chat-core/README.md`](./packages/chat-core/README.md)
