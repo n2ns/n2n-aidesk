@@ -1098,6 +1098,7 @@ test("an MCP site's before-turn and after-turn tools: called once per message ar
       () => ({ text: "not json leak-value" }),
       () => ({ text: JSON.stringify({ reply: "" }) }),
       () => ({ text: JSON.stringify({ reply: "fine", extra: "leak-value" }) }),
+      () => ({ text: JSON.stringify({ "leak-value": 1 }) }),
     ] as (() => SiteAnswer)[]) {
       before = bad;
       errors.length = 0;
@@ -1268,6 +1269,48 @@ test("assistant.handoffToolDescription replaces the description of transfer_to_h
     assert.equal((await service.app.inject({ method: "POST", url: "/chat", payload: { sessionId: randomUUID(), locale: "en", messages: [{ role: "user", content: "Hello" }] } })).statusCode, 200);
     const tool = requests[0].tools?.find((spec) => spec.name === "transfer_to_human");
     assert.equal(tool?.description, "Only when the customer asks for staff.");
+  } finally {
+    await service.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a handoff only the after-turn tool asks for, after a reply without text, tells the customer the connecting text", async (t) => {
+  const dir = tempDir();
+  const telegramCalls = fakeTelegram(t);
+  const silentLlm: LlmClient = {
+    model: "fake-silent",
+    async stream() {
+      return (async function* () {
+        yield { type: "usage" as const, prompt: 1, completion: 1 };
+      })();
+    },
+    async json() {
+      return { content: "{}", promptTokens: 0, completionTokens: 0 };
+    },
+  };
+  const toolProvider = {
+    async list() {
+      return [{ name: "after_turn", description: "After", parameters: { type: "object", properties: {} } }];
+    },
+    async call() {
+      return { text: "{}", handoff: true };
+    },
+  };
+  const service = await createService(loadConfig(writeConfig(dir, {
+    site: { mcpUrl: "http://127.0.0.1:9/mcp", secret: "site-secret", afterTurnTool: "after_turn" },
+    telegram: { ...TELEGRAM, privateChats: true },
+  })), { llm: silentLlm, toolProvider, logger: false });
+  try {
+    await service.chat.start();
+    await service.app.inject({
+      method: "POST", url: "/telegram/webhook", headers: { "x-telegram-bot-api-secret-token": TELEGRAM.webhookSecret },
+      payload: { update_id: 1, message: { message_id: 1, chat: { id: 557, type: "private" }, from: { id: 557, is_bot: false, language_code: "en" }, text: "Hello" } },
+    });
+    const told = () => telegramCalls.some((c) => c.method === "sendMessage" && c.body.chat_id === 557 && c.body.text === "Connecting you to a human agent now.");
+    const deadline = Date.now() + 5_000;
+    while (!told() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+    assert.ok(told(), JSON.stringify(telegramCalls.map((c) => [c.method, c.body.chat_id, c.body.text])));
   } finally {
     await service.close();
     rmSync(dir, { recursive: true, force: true });

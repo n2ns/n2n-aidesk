@@ -33,9 +33,8 @@ function parseReply(text: string): string | undefined {
     raw = undefined;
   }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new UnusableResult("the result is not a JSON object");
-  for (const key of Object.keys(raw)) {
-    if (key !== "reply") throw new UnusableResult(`unknown key ${key}`);
-  }
+  // the key is not named: it is the site's text
+  if (Object.keys(raw).some((key) => key !== "reply")) throw new UnusableResult("it has a key other than reply");
   const { reply } = raw as { reply?: unknown };
   if (reply === undefined) return undefined;
   if (typeof reply !== "string" || !reply.trim()) throw new UnusableResult("reply must be a non-empty string");

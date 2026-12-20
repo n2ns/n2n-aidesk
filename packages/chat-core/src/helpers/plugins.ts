@@ -637,8 +637,10 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
           const after = await options.afterTurn(turn, { reply: text, handoff, toolCalls });
           if (after) {
             const { reply, handoff: afterHandoff, ...afterHints } = after;
-            if (reply !== undefined) text = reply;
             if (afterHandoff) handoff = true;
+            // a handoff the model gave no text for is announced with the connecting text, as for a tool's handoff
+            if (reply !== undefined) text = reply;
+            else if (handoff && !finalText) text = fallbackConnecting;
             for (const [key, value] of Object.entries(afterHints)) {
               if (value !== undefined) (hints as Record<string, unknown>)[key] = value;
             }
