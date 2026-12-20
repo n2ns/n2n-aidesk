@@ -1045,11 +1045,11 @@ test("an MCP site's before-turn and after-turn tools: called once per message ar
     assert.equal(first.statusCode, 200);
     assert.equal(first.body, "You said: Hello");
     assert.deepEqual(site.calls.map((c) => c.name), ["before_turn", "after_turn"]);
-    assert.deepEqual(called("before_turn")[0].args, { message: "Hello" });
+    assert.deepEqual(called("before_turn")[0].args, { message: "Hello", siteLocale: "en", history: [] });
     assert.equal(called("before_turn")[0].meta["n2n-chat/session"], sessionId);
     assert.equal(called("before_turn")[0].meta["n2n-chat/channel"], "web");
     assert.equal(called("before_turn")[0].meta["n2n-chat/locale"], "en");
-    assert.deepEqual(called("after_turn")[0].args, { message: "Hello", reply: "You said: Hello", handoff: false, toolCalls: [] });
+    assert.deepEqual(called("after_turn")[0].args, { message: "Hello", reply: "You said: Hello", handoff: false, toolCalls: [], siteLocale: "en", history: [] });
     assert.equal(called("after_turn")[0].meta["n2n-chat/session"], sessionId);
     assert.deepEqual(requests[0].tools?.map((tool) => tool.name), ["order_status"], "the hook tools are not offered to the model");
 
@@ -1060,7 +1060,8 @@ test("an MCP site's before-turn and after-turn tools: called once per message ar
     assert.equal(second.statusCode, 200);
     assert.equal(second.body, "Your order ships today.");
     assert.equal(second.headers["x-chat-action"], "confirm-order");
-    assert.deepEqual(called("before_turn")[0].args, { message: "lookup", previousReply: "Shown reply", lastReply: "You said: Hello" });
+    const history = [{ role: "user", content: "Hello" }, { role: "assistant", content: "You said: Hello" }];
+    assert.deepEqual(called("before_turn")[0].args, { message: "lookup", previousReply: "Shown reply", lastReply: "You said: Hello", siteLocale: "en", history });
     const afterArgs = called("after_turn")[0].args as { toolCalls: unknown[] };
     assert.deepEqual(afterArgs, {
       message: "lookup",
@@ -1070,6 +1071,8 @@ test("an MCP site's before-turn and after-turn tools: called once per message ar
         { name: "order_status", arguments: { id: "7" }, result: "shipped" },
         { name: "order_status", arguments: "{oops", result: (afterArgs.toolCalls[1] as { result: string }).result },
       ],
+      siteLocale: "en",
+      history,
     });
     assert.match((afterArgs.toolCalls[1] as { result: string }).result, /^Error: invalid JSON arguments/, "a call not sent gets the error the model saw");
     const stored = (await service.chat.store.listMessages(sessionId)).map((m) => m.content);
@@ -1085,11 +1088,22 @@ test("an MCP site's before-turn and after-turn tools: called once per message ar
     assert.equal(third.headers["x-chat-action"], "confirm-order");
     assert.equal(requests.length, 0, "the model is not asked");
     assert.deepEqual(site.calls.map((c) => c.name), ["before_turn"]);
-    assert.deepEqual(called("before_turn")[0].args, { message: "", lastReply: "Your order ships today." }, "a shared location has no words");
+    assert.deepEqual(called("before_turn")[0].args, { message: "", lastReply: "Your order ships today.", siteLocale: "en", history: [] }, "a shared location has no words");
     assert.equal((called("before_turn")[0].meta["n2n-chat/place"] as { latitude: number }).latitude, 11.5);
     const records = await service.chat.store.listMessages(sessionId);
     assert.deepEqual(records.slice(-2).map((m) => [m.role, m.content.startsWith("My location") ? "My location" : m.content]),
       [["user", "My location"], ["assistant", "Answered by the site."]]);
+
+    // the chat window's page language is the site language, whatever the message's language is
+    before = () => ({ text: "{}" });
+    after = () => ({ text: "{}" });
+    site.calls.length = 0;
+    const page = await service.app.inject({
+      method: "POST", url: "/chat", payload: { sessionId: randomUUID(), locale: "zh", messages: [{ role: "user", content: "Harbor Tower" }] },
+    });
+    assert.equal(page.statusCode, 200);
+    assert.deepEqual(site.calls.map((c) => [c.name, (c.args as { siteLocale?: string }).siteLocale, c.meta["n2n-chat/locale"]]),
+      [["before_turn", "zh", "en"], ["after_turn", "zh", "en"]]);
 
     // a before-turn tool that fails or gives an unusable result: the turn answers with toolError; the log has no values
     const toolError = "I couldn't complete that lookup right now. Please try again shortly.";
@@ -1141,10 +1155,10 @@ test("an OpenAPI site's turn tools hand over through their headers, and a failed
     info: { title: "Site", version: "1" },
     paths: {
       "/before-turn": { post: { operationId: "before_turn", requestBody: { content: { "application/json": { schema: {
-        type: "object", properties: { message: { type: "string" }, previousReply: { type: "string" }, lastReply: { type: "string" } },
+        type: "object", properties: { message: { type: "string" }, previousReply: { type: "string" }, lastReply: { type: "string" }, siteLocale: { type: "string" }, history: { type: "array" } },
       } } } }, responses: { "200": { description: "ok" } } } },
       "/after-turn": { post: { operationId: "after_turn", requestBody: { content: { "application/json": { schema: {
-        type: "object", properties: { message: { type: "string" }, reply: { type: "string" }, handoff: { type: "boolean" }, toolCalls: { type: "array" } },
+        type: "object", properties: { message: { type: "string" }, reply: { type: "string" }, handoff: { type: "boolean" }, toolCalls: { type: "array" }, siteLocale: { type: "string" }, history: { type: "array" } },
       } } } }, responses: { "200": { description: "ok" } } } },
     },
   };
@@ -1179,8 +1193,8 @@ test("an OpenAPI site's turn tools hand over through their headers, and a failed
   try {
     await service.chat.start();
     assert.deepEqual((await send(randomUUID(), "Hello")).body, "You said: Hello", errors.join("\n"));
-    assert.deepEqual(bodies["/before-turn"][0], { message: "Hello" });
-    assert.deepEqual(bodies["/after-turn"][0], { message: "Hello", reply: "You said: Hello", handoff: false, toolCalls: [] });
+    assert.deepEqual(bodies["/before-turn"][0], { message: "Hello", siteLocale: "en", history: [] });
+    assert.deepEqual(bodies["/after-turn"][0], { message: "Hello", reply: "You said: Hello", handoff: false, toolCalls: [], siteLocale: "en", history: [] });
     assert.deepEqual(requests[0].tools?.map((tool) => tool.name), ["transfer_to_human"], "the hook operations are not offered to the model");
 
     // the before-turn reply asks for a person: the visitor is asked for contact details, with the site's staff note kept
@@ -1215,28 +1229,44 @@ test("an OpenAPI site's turn tools hand over through their headers, and a failed
   }
 });
 
-test("a Telegram private chat calls the before-turn tool with the reply the customer saw and the last reply", async (t) => {
+test("a Telegram private chat calls the turn tools with the reply the customer saw, the last reply, the history and its site language", async (t) => {
   const dir = tempDir();
   const telegramCalls = fakeTelegram(t);
-  const beforeCalls: { args: unknown; context: ToolCallContext }[] = [];
+  const calls: { name: string; args: unknown; context: ToolCallContext }[] = [];
+  const beforeAnswers = ["{}", JSON.stringify({ language: "zh" }), JSON.stringify({ reply: "Answered by the site (Telegram)." })];
   const toolProvider = {
     async list() {
-      return [{ name: "before_turn", description: "Before", parameters: { type: "object", properties: {} } }];
+      return [
+        { name: "before_turn", description: "Before", parameters: { type: "object", properties: {} } },
+        { name: "after_turn", description: "After", parameters: { type: "object", properties: {} } },
+      ];
     },
-    async call(_name: string, args: unknown, context: ToolCallContext) {
-      beforeCalls.push({ args, context });
-      return { text: beforeCalls.length === 1 ? "{}" : JSON.stringify({ reply: "Answered by the site (Telegram)." }) };
+    async call(name: string, args: unknown, context: ToolCallContext) {
+      calls.push({ name, args, context });
+      return { text: name === "before_turn" ? beforeAnswers[calls.filter((c) => c.name === "before_turn").length - 1] : "{}" };
+    },
+  };
+  const llm: LlmClient = {
+    model: "fake-telegram",
+    async stream(request) {
+      const last = request.messages.at(-1)?.content;
+      return (async function* () {
+        yield { type: "text" as const, text: last === "Again" ? "好的。" : `You said: ${last}` };
+      })();
+    },
+    async json() {
+      return { content: "{}", promptTokens: 0, completionTokens: 0 };
     },
   };
   const service = await createService(loadConfig(writeConfig(dir, {
-    site: { mcpUrl: "http://127.0.0.1:9/mcp", secret: "site-secret", beforeTurnTool: "before_turn" },
+    site: { mcpUrl: "http://127.0.0.1:9/mcp", secret: "site-secret", beforeTurnTool: "before_turn", afterTurnTool: "after_turn" },
     telegram: { ...TELEGRAM, privateChats: true },
-  })), { llm: fakeLlm, toolProvider, logger: false });
+  })), { llm, toolProvider, logger: false });
   try {
     await service.chat.start();
     const webhook = (updateId: number, text: string) => service.app.inject({
       method: "POST", url: "/telegram/webhook", headers: { "x-telegram-bot-api-secret-token": TELEGRAM.webhookSecret },
-      payload: { update_id: updateId, message: { message_id: updateId, chat: { id: 556, type: "private" }, from: { id: 556, is_bot: false, language_code: "en" }, text } },
+      payload: { update_id: updateId, message: { message_id: updateId, chat: { id: 556, type: "private" }, from: { id: 556, is_bot: false, language_code: "zh" }, text } },
     });
     const sent = (text: string) => telegramCalls.some((c) => c.method === "sendMessage" && c.body.chat_id === 556 && c.body.text === text);
     const waitFor = async (text: string) => {
@@ -1247,10 +1277,23 @@ test("a Telegram private chat calls the before-turn tool with the reply the cust
     await webhook(1, "Hello");
     await waitFor("You said: Hello");
     await webhook(2, "Again");
+    await waitFor("好的。");
+    await webhook(3, "Third");
     await waitFor("Answered by the site (Telegram).");
-    assert.deepEqual(beforeCalls[0].args, { message: "Hello" });
-    assert.deepEqual(beforeCalls[1].args, { message: "Again", previousReply: "You said: Hello", lastReply: "You said: Hello" });
-    assert.equal(beforeCalls[1].context.channel, "telegram");
+    const args = calls.map((c) => [c.name, c.args]);
+    // before_turn: the language the conversation had before this message (a new one: the customer's app language);
+    // after_turn: the turn's language as it ended
+    assert.deepEqual(args, [
+      ["before_turn", { message: "Hello", siteLocale: "zh", history: [] }],
+      ["after_turn", { message: "Hello", reply: "You said: Hello", handoff: false, toolCalls: [], siteLocale: "en", history: [] }],
+      ["before_turn", { message: "Again", previousReply: "You said: Hello", lastReply: "You said: Hello", siteLocale: "en",
+        history: [{ role: "user", content: "Hello" }, { role: "assistant", content: "You said: Hello" }] }],
+      ["after_turn", { message: "Again", reply: "好的。", handoff: false, toolCalls: [], siteLocale: "zh",
+        history: [{ role: "user", content: "Hello" }, { role: "assistant", content: "You said: Hello" }] }],
+      ["before_turn", { message: "Third", previousReply: "好的。", lastReply: "好的。", siteLocale: "en",
+        history: [{ role: "user", content: "Hello" }, { role: "assistant", content: "You said: Hello" }, { role: "user", content: "Again" }, { role: "assistant", content: "好的。" }] }],
+    ]);
+    assert.equal(calls[0].context.channel, "telegram");
   } finally {
     await service.close();
     rmSync(dir, { recursive: true, force: true });
@@ -1375,6 +1418,124 @@ test("the before-turn tool may set the turn's language: the reply, the contact q
       assert.equal(errors.length, 1, errors.join("\n"));
       assert.match(errors[0], /before_turn.*language/);
       assert.doesNotMatch(errors[0], /\bfr\b/);
+    }
+  } finally {
+    await service.close();
+    await site.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("an after-turn reply decides the turn's hints and handoff; {} merges them", async (t) => {
+  const dir = tempDir();
+  fakeTelegram(t);
+  let after: () => SiteAnswer = () => ({ text: "{}" });
+  const site = await mcpSite(["after_turn", "order_status"], (call) => call.name === "after_turn"
+    ? after()
+    : { text: "covered", meta: { "n2n-chat/action": "confirm-order", "n2n-chat/handoff": true, "n2n-chat/staffNote": "From the tool" } });
+  const llm: LlmClient = {
+    model: "fake-decide",
+    async stream(request) {
+      const last = request.messages.at(-1);
+      return (async function* () {
+        if (last?.role === "tool") yield { type: "text" as const, text: "We cover your building." };
+        else if (last?.content === "person") {
+          yield { type: "text" as const, text: "Let me check." };
+          yield { type: "handoff" as const };
+        } else yield { type: "tools" as const, calls: [{ id: "c1", name: "order_status", args: "{}" }] };
+      })();
+    },
+    async json() {
+      return { content: "{}", promptTokens: 0, completionTokens: 0 };
+    },
+  };
+  const service = await createService(loadConfig(writeConfig(dir, {
+    site: { mcpUrl: site.url, secret: "site-secret", afterTurnTool: "after_turn" },
+    telegram: TELEGRAM,
+    actions: [{ name: "confirm-order", label: { en: "Confirm", zh: "确认" }, message: { en: "Confirm", zh: "确认" } }],
+    limits: { messageMinute: 30 },
+  })), { llm, logger: false });
+  const send = (sessionId: string, content: string) => service.app.inject({
+    method: "POST", url: "/chat", payload: { sessionId, locale: "en", messages: [{ role: "user", content }] },
+  });
+  try {
+    await service.chat.start();
+    // {}: the tool's action and handoff stay
+    const kept = randomUUID();
+    const merged = await send(kept, "coverage?");
+    assert.equal(merged.headers["x-chat-action"], "confirm-order");
+    assert.ok((await service.chat.store.getSession(kept))?.pending_handoff, "the tool's handoff stays");
+
+    // a reply without hints: no action, no handoff, no staff note
+    after = () => ({ text: JSON.stringify({ reply: "Only coverage." }) });
+    const plain = randomUUID();
+    const replaced = await send(plain, "coverage?");
+    assert.equal(replaced.body, "Only coverage.");
+    assert.equal(replaced.headers["x-chat-action"], undefined);
+    assert.equal((await service.chat.store.getSession(plain))?.pending_handoff, null);
+    const stored = await service.chat.store.listMessages(plain);
+    assert.equal(stored.at(-1)?.staff_note, null, "the tool's staff note is dropped");
+
+    // a reply cancels the model's own handoff too
+    const own = randomUUID();
+    assert.equal((await send(own, "person")).body, "Only coverage.");
+    assert.equal((await service.chat.store.getSession(own))?.pending_handoff, null);
+
+    // a reply with its own hints: only those count
+    after = () => ({ text: JSON.stringify({ reply: "Please confirm." }), meta: { "n2n-chat/action": "confirm-order" } });
+    const withHints = randomUUID();
+    const confirm = await send(withHints, "person");
+    assert.equal(confirm.body, "Please confirm.");
+    assert.equal(confirm.headers["x-chat-action"], "confirm-order");
+    assert.equal((await service.chat.store.getSession(withHints))?.pending_handoff, null);
+  } finally {
+    await service.close();
+    await site.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a clearPlace hint of a tool, the before-turn or the after-turn tool forgets the conversation's shared location", async () => {
+  const dir = tempDir();
+  let toolClears = false;
+  let beforeAnswer: SiteAnswer = { text: "{}" };
+  let afterAnswer: SiteAnswer = { text: "{}" };
+  const site = await mcpSite(["before_turn", "after_turn", "order_status"], (call) => {
+    if (call.name === "before_turn") return beforeAnswer;
+    if (call.name === "after_turn") return afterAnswer;
+    return { text: "submitted", ...(toolClears ? { meta: { "n2n-chat/clearPlace": true } } : {}) };
+  });
+  const requests: ModelRequestSeen[] = [];
+  const service = await createService(loadConfig(writeConfig(dir, {
+    site: { mcpUrl: site.url, secret: "site-secret", beforeTurnTool: "before_turn", afterTurnTool: "after_turn" },
+    limits: { messageMinute: 30 },
+  })), { llm: lookupLlm(requests), logger: false });
+  const place = { latitude: 11.5, longitude: 104.9 };
+  const send = (sessionId: string, content: string, location?: typeof place) => service.app.inject({
+    method: "POST", url: "/chat", payload: { sessionId, locale: "en", messages: [{ role: "user", content, ...(location ? { location } : {}) }] },
+  });
+  const shared = async (sessionId: string) => (await service.chat.store.getSession(sessionId))?.shared_location ?? null;
+  try {
+    for (const [name, arrange] of [
+      ["a tool", () => { toolClears = true; }],
+      ["the before-turn tool", () => { beforeAnswer = { text: JSON.stringify({ reply: "Order placed." }), meta: { "n2n-chat/clearPlace": true } }; }],
+      ["the after-turn tool", () => { afterAnswer = { text: JSON.stringify({ reply: "Order placed." }), meta: { "n2n-chat/clearPlace": true } }; }],
+    ] as [string, () => void][]) {
+      toolClears = false;
+      beforeAnswer = { text: "{}" };
+      afterAnswer = { text: "{}" };
+      const sessionId = randomUUID();
+      assert.equal((await send(sessionId, "My location", place)).statusCode, 200);
+      assert.equal((await shared(sessionId))?.latitude, 11.5, name);
+      arrange();
+      assert.equal((await send(sessionId, "lookup")).statusCode, 200);
+      assert.equal(await shared(sessionId), null, `${name} clears the place`);
+      toolClears = false;
+      beforeAnswer = { text: "{}" };
+      afterAnswer = { text: "{}" };
+      site.calls.length = 0;
+      await send(sessionId, "lookup");
+      assert.ok(site.calls.every((c) => c.meta["n2n-chat/place"] === undefined), `${name}: later turns carry no place`);
     }
   } finally {
     await service.close();

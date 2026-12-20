@@ -220,8 +220,10 @@ export type BasicTurnPluginOptions = {
   // becomes the turn's language (turn.language) from then on. When it throws, the turn answers with the toolError text
   // and the error is logged (so its message must hold nothing secret).
   beforeTurn?: (turn: TurnInput) => Promise<({ reply?: string; language?: string } & TurnHints) | undefined>;
-  // Asked by the default finalize with the turn's final reply before it is sent (not for turns beforeTurn answered):
-  // its reply replaces the text, its hints are merged with the tools' (the last one wins; handoff true hands over).
+  // Asked by the default finalize with the turn's final reply before it is sent (not for turns beforeTurn answered).
+  // With a reply, the site decides the turn: its reply replaces the text, only its own hints count and it hands over
+  // only with handoff true. Without one, its hints are merged with the tools' (the last one wins; handoff true hands over).
+  // clearPlace (here, from beforeTurn or from a tool) forgets the conversation's shared location.
   // When it throws, the turn fails (failureNote, a handoff) and the error is logged.
   afterTurn?: (turn: TurnInput, final: { reply: string; handoff: boolean; toolCalls: TurnToolCall[] }) => Promise<({ reply?: string } & TurnHints) | undefined>;
 };
@@ -290,6 +292,11 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
   const selectCalls = options.selectCalls ?? ((_state: unknown, calls: ToolCall[]) => calls);
   // the replies beforeTurn gave, given by finalize instead of the model's
   const siteReplies = new WeakMap<TurnInput, { reply: string } & TurnHints>();
+  // the turns whose beforeTurn asked to forget the shared location (done in finalize, once the customer message is stored)
+  const placesToClear = new WeakSet<TurnInput>();
+  const clearPlace = async (turn: TurnInput) => {
+    await turn.store.clearSharedLocation(turn.session.id).catch((err) => turn.log.error(err));
+  };
   const turnMeta = new WeakMap<
     TurnInput,
     { baseReq: Omit<ModelRequest, "messages">; providerTools: Map<string, ToolSpec> }
@@ -387,7 +394,9 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
     };
     try {
       const result = await provider.call(call.name, parsedArgs, context, callSignal);
-      const { text, action, staffNote, handoffLabel, handoff, connecting } = result;
+      const { text, action, staffNote, handoffLabel, handoff, connecting, clearPlace: clears } = result;
+      // done at once: the site acted on it (for example an order was placed), whatever the turn's reply becomes
+      if (clears) await clearPlace(turn);
       const hints: Omit<ToolResult, "text"> = {
         ...(action !== undefined ? { action } : {}),
         ...(staffNote !== undefined ? { staffNote } : {}),
@@ -451,8 +460,9 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
           if (!turn.signal.aborted) turn.log.error(err);
           answer = { reply: options.toolError?.(turn) ?? localeText("toolError", turn.language) };
         }
-        const { reply, language, ...hints } = answer ?? {};
+        const { reply, language, clearPlace: clears, ...hints } = answer ?? {};
         if (language !== undefined) turn.language = language;
+        if (clears) placesToClear.add(turn);
         if (reply !== undefined) {
           siteReplies.set(turn, { reply, ...hints });
           return { state: null, withoutModel: true };
@@ -478,6 +488,7 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
     finalize:
       options.finalize ??
       (async (turn, state, draft) => {
+        if (placesToClear.has(turn)) await clearPlace(turn);
         const siteReply = siteReplies.get(turn);
         if (siteReply) {
           const { reply, ...hints } = siteReply;
@@ -644,11 +655,18 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
         if (options.afterTurn) {
           const after = await options.afterTurn(turn, { reply: text, handoff, toolCalls });
           if (after) {
-            const { reply, handoff: afterHandoff, ...afterHints } = after;
-            if (afterHandoff) handoff = true;
-            // a handoff the model gave no text for is announced with the connecting text, as for a tool's handoff
-            if (reply !== undefined) text = reply;
-            else if (handoff && !finalText) text = fallbackConnecting;
+            const { reply, handoff: afterHandoff, clearPlace: clears, ...afterHints } = after;
+            if (clears) await clearPlace(turn);
+            if (reply !== undefined) {
+              // a reply is the site's last word on the turn: only its own hints count, and it hands over only if it says so
+              text = reply;
+              handoff = Boolean(afterHandoff);
+              for (const key of Object.keys(hints)) delete (hints as Record<string, unknown>)[key];
+            } else {
+              if (afterHandoff) handoff = true;
+              // a handoff the model gave no text for is announced with the connecting text, as for a tool's handoff
+              if (handoff && !finalText) text = fallbackConnecting;
+            }
             for (const [key, value] of Object.entries(afterHints)) {
               if (value !== undefined) (hints as Record<string, unknown>)[key] = value;
             }

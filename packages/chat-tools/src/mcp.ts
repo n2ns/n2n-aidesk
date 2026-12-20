@@ -320,6 +320,7 @@ export function createMcpToolProvider(options: McpToolProviderOptions): McpToolP
               handoffLabel: rawMeta["n2n-chat/handoffLabel"],
               connecting: rawMeta["n2n-chat/connecting"],
               handoff: rawMeta["n2n-chat/handoff"],
+              clearPlace: rawMeta["n2n-chat/clearPlace"],
             },
             { allowStringBoolean: false, source: `MCP tool "${name}"`, logger },
           )

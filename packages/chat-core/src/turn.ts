@@ -20,6 +20,7 @@ export type RunAiTurnParams = {
   language: string;
   messages: ChatMessage[];
   clientPreviousReply?: string;
+  sessionLocale?: string;
   clientMessageId?: string;
   lastContent: string;
   stored: string;
@@ -101,7 +102,7 @@ export function createTurns(ctx: ChatContext) {
   }
 
   async function executeAiTurn(params: RunAiTurnParams, usageTotal: { prompt: number; completion: number; model?: string }): Promise<AiTurnResult> {
-    const { session, siteLocale, language, messages, clientPreviousReply, clientMessageId, lastContent, stored, place, settings, signal, log } = params;
+    const { session, siteLocale, language, messages, clientPreviousReply, sessionLocale, clientMessageId, lastContent, stored, place, settings, signal, log } = params;
     const { llm, turn: plugin, handoff: handoffPlugin } = ctx;
     const id = session.id;
     const startEpoch = sessionEpoch(id);
@@ -169,6 +170,7 @@ export function createTurns(ctx: ChatContext) {
     const turn: TurnInput = {
       session, store: ctx.store, llm: ctx.llm, siteLocale, language, messages,
       ...(clientPreviousReply !== undefined ? { clientPreviousReply } : {}),
+      ...(sessionLocale !== undefined ? { sessionLocale } : {}),
       lastContent, stored, place, previous, settings, signal, log,
     };
     const before = await plugin.beforeModel(turn);

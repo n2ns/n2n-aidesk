@@ -594,6 +594,7 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
         session,
         siteLocale: language,
         language: language,
+        sessionLocale: fallbackLocale,
         messages,
         lastContent: content,
         stored,

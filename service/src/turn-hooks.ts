@@ -25,6 +25,16 @@ function previousReply(turn: TurnInput): string | undefined {
   return before?.role === "assistant" ? before.content : undefined;
 }
 
+// The site's language for a hook: in the chat window the page's language; elsewhere, before the model the conversation's
+// language before this message, and with the final reply the turn's language as it ended.
+function siteLocale(turn: TurnInput, stage: "before" | "after"): string {
+  if ((turn.session.channel ?? "web") === "web") return turn.siteLocale;
+  return stage === "before" ? turn.sessionLocale ?? turn.siteLocale : turn.language;
+}
+
+// The conversation the model gets, without this turn's message.
+const history = (turn: TurnInput) => turn.messages.slice(0, -1).map(({ role, content }) => ({ role, content }));
+
 // Reads { "reply"?: non-empty string, "language"?: one of languages (when languages is given) } and nothing else.
 function parseResult(text: string, languages?: readonly string[]): { reply?: string; language?: string } {
   let raw: unknown;
@@ -65,6 +75,8 @@ export function turnHooks(options: { provider: ToolProvider; locales: readonly s
         message: message(turn),
         ...(shown !== undefined ? { previousReply: shown } : {}),
         ...(turn.previous !== null ? { lastReply: turn.previous } : {}),
+        siteLocale: siteLocale(turn, "before"),
+        history: history(turn),
       }, turn, locales);
       return {
         ...(language !== undefined ? { language } : {}),
@@ -77,6 +89,7 @@ export function turnHooks(options: { provider: ToolProvider; locales: readonly s
     hooks.afterTurn = async (turn, final) => {
       const { reply, hints } = await callHook(provider, "after-turn", afterTurnTool, {
         message: message(turn), reply: final.reply, handoff: final.handoff, toolCalls: final.toolCalls,
+        siteLocale: siteLocale(turn, "after"), history: history(turn),
       }, turn);
       return { ...hints, ...(reply !== undefined ? { reply } : {}) };
     };

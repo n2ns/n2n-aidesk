@@ -434,6 +434,7 @@ export function createOpenApiToolProvider(options: OpenApiToolProviderOptions): 
           staffNote: textHint("x-n2n-staff-note", "staffNote"),
           handoffLabel: textHint("x-n2n-handoff-label", "handoffLabel"),
           handoff: response.headers.get("x-n2n-handoff") ?? undefined,
+          clearPlace: response.headers.get("x-n2n-clear-place") ?? undefined,
           connecting: textHint("x-n2n-connecting", "connecting"),
         },
         { allowStringBoolean: true, source: `OpenAPI tool "${name}"`, logger },

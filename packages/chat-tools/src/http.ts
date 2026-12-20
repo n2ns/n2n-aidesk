@@ -27,6 +27,7 @@ export type RawToolHints = {
   handoffLabel?: unknown;
   handoff?: unknown;
   connecting?: unknown;
+  clearPlace?: unknown;
 };
 
 // Validates optional service hints returned by a tool (from MCP _meta or OpenAPI headers).
@@ -77,15 +78,17 @@ export function parseToolHints(
     }
   }
 
-  if (raw.handoff !== undefined && raw.handoff !== null) {
-    if (typeof raw.handoff === "boolean") {
-      if (raw.handoff) hints.handoff = true;
-    } else if (allowStringBoolean && typeof raw.handoff === "string") {
-      const normalized = raw.handoff.trim().toLowerCase();
-      if (normalized === "true") hints.handoff = true;
-      else if (normalized !== "false") logger.warn(`${source}: dropped invalid handoff hint`);
+  for (const key of ["handoff", "clearPlace"] as const) {
+    const value = raw[key];
+    if (value === undefined || value === null) continue;
+    if (typeof value === "boolean") {
+      if (value) hints[key] = true;
+    } else if (allowStringBoolean && typeof value === "string") {
+      const normalized = value.trim().toLowerCase();
+      if (normalized === "true") hints[key] = true;
+      else if (normalized !== "false") logger.warn(`${source}: dropped invalid ${key} hint`);
     } else {
-      logger.warn(`${source}: dropped invalid handoff hint`);
+      logger.warn(`${source}: dropped invalid ${key} hint`);
     }
   }
 

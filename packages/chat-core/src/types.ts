@@ -30,8 +30,9 @@ export type ToolCallContext = { sessionId: string; channel: string; locale: stri
 
 // Result returned by a site tool call: text for the model plus optional hints for the service.
 // connecting: told to the customer when the handoff this turn asks for starts after contact details were asked for
-// (FinalReply.connecting), and kept out of this turn's reply
-export type ToolResult = { text: string; action?: string; staffNote?: string; handoffLabel?: string; handoff?: boolean; connecting?: string };
+// (FinalReply.connecting), and kept out of this turn's reply. clearPlace: forget the conversation's shared location
+// (chat_sessions.shared_location), so later turns and tool calls no longer get it.
+export type ToolResult = { text: string; action?: string; staffNote?: string; handoffLabel?: string; handoff?: boolean; connecting?: string; clearPlace?: boolean };
 
 // The site's tools (from its MCP server or OpenAPI document), offered to the model.
 export interface ToolProvider {
@@ -161,6 +162,9 @@ export type TurnInput = {
   // Plugins may only use this field to make validation stricter (e.g., rejecting a stale confirmation),
   // never as a basis to authorize or bypass checks.
   readonly clientPreviousReply?: string;
+  // the conversation's language before this message, on channels where it follows the messages (Telegram: the stored
+  // language, or the customer's app language for a new conversation); unset in the chat window, whose siteLocale is the page's
+  readonly sessionLocale?: string;
   lastContent: string;
   // the customer's message as it is stored (with its shared location, see SitePlugin.formatStored)
   stored: string;

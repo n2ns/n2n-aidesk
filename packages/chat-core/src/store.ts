@@ -393,6 +393,11 @@ export function createStore(db: ChatDatabase, hooks: { bumpSessionEpoch(sessionI
     ).map((row) => ({ ...row, created_at: new Date(row.created_at) }));
   }
 
+  // Forgets the conversation's shared location (a site tool's clearPlace hint).
+  async function clearSharedLocation(sessionId: string): Promise<void> {
+    db.run("UPDATE chat_sessions SET shared_location = NULL WHERE id = ?", sessionId);
+  }
+
   async function lastCompletedReply(sessionId: string): Promise<string | null> {
     const row = db.get<{ content: string | null }>(
       `SELECT CASE WHEN role = 'assistant' AND status = 'complete' THEN content END AS content
@@ -513,5 +518,5 @@ export function createStore(db: ChatDatabase, hooks: { bumpSessionEpoch(sessionI
     };
   }
 
-  return { listConversations, conversationRecord, ensureSession, sessionIdByThread, getSession, invalidateDraft, setMode, closeHumanSession, addAgentReply, addAssistantMessageIfAi, hasSessionMovedPast, setPendingHandoff, clearExpiredPendingHandoff, claimPendingHandoff, setCustomerContact, setThread, addMessage, priorForward, rejectForward, releaseForwardKey, bindForward, confirmForward, listHandoffMessages, listMessages, listRecentMessages, listPublicMessages, lastCompletedReply, agentMessagesAfter, deliveredAgentMessagesAfter, purge };
+  return { listConversations, conversationRecord, ensureSession, sessionIdByThread, getSession, invalidateDraft, setMode, closeHumanSession, addAgentReply, addAssistantMessageIfAi, hasSessionMovedPast, setPendingHandoff, clearExpiredPendingHandoff, claimPendingHandoff, setCustomerContact, setThread, addMessage, priorForward, rejectForward, releaseForwardKey, bindForward, confirmForward, listHandoffMessages, listMessages, listRecentMessages, listPublicMessages, lastCompletedReply, clearSharedLocation, agentMessagesAfter, deliveredAgentMessagesAfter, purge };
 }
