@@ -1316,3 +1316,69 @@ test("a handoff only the after-turn tool asks for, after a reply without text, t
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("the before-turn tool may set the turn's language: the reply, the contact question and the later tool calls use it", async (t) => {
+  const dir = tempDir();
+  let before: (call: SiteCall) => SiteAnswer = () => ({ text: "{}" });
+  const site = await mcpSite(["before_turn", "after_turn", "order_status"], (call) =>
+    call.name === "before_turn" ? before(call) : call.name === "after_turn" ? { text: "{}" } : { text: "已发货" });
+  let round = 0;
+  const llm: LlmClient = {
+    model: "fake-language",
+    async stream(request) {
+      const last = request.messages.at(-1);
+      return (async function* () {
+        if (last?.role === "tool") yield { type: "text" as const, text: `订单状态：${last.content}` };
+        else if (round++ === 0) yield { type: "tools" as const, calls: [{ id: "c1", name: "order_status", args: '{"id":"7"}' }] };
+        else yield { type: "text" as const, text: "好的。" };
+      })();
+    },
+    async json() {
+      return { content: "{}", promptTokens: 0, completionTokens: 0 };
+    },
+  };
+  fakeTelegram(t);
+  const service = await createService(loadConfig(writeConfig(dir, {
+    site: { mcpUrl: site.url, secret: "site-secret", beforeTurnTool: "before_turn", afterTurnTool: "after_turn" },
+    telegram: TELEGRAM,
+    limits: { messageMinute: 30 },
+  })), { llm, logger: false });
+  const errors: string[] = [];
+  t.mock.method(service.app.log, "error", (e: unknown) => { errors.push(e instanceof Error ? e.message : String(e)); });
+  const send = (sessionId: string, content: string) => service.app.inject({
+    method: "POST", url: "/chat", payload: { sessionId, locale: "en", messages: [{ role: "user", content }] },
+  });
+  try {
+    await service.chat.start();
+    // an English-looking message the site knows to be Chinese: the tools of the turn get zh, and the reply is not translated
+    before = () => ({ text: JSON.stringify({ language: "zh" }) });
+    const first = await send(randomUUID(), "Harbor Tower");
+    assert.equal(first.statusCode, 200, errors.join("\n"));
+    assert.equal(first.body, "订单状态：已发货");
+    assert.equal(site.calls[0].meta["n2n-chat/locale"], "en", "the before-turn tool gets the language read from the message");
+    assert.deepEqual(site.calls.slice(1).map((c) => [c.name, c.meta["n2n-chat/locale"]]), [["order_status", "zh"], ["after_turn", "zh"]]);
+
+    // with a reply that hands over: the contact question is asked in the site's language
+    before = () => ({ text: JSON.stringify({ reply: "好的，马上为您转接。", language: "zh" }), meta: { "n2n-chat/handoff": true } });
+    const handedOver = randomUUID();
+    const asked = await send(handedOver, "Harbor Tower");
+    assert.equal(asked.statusCode, 200);
+    assert.match(asked.body, /方便留个电话/);
+    assert.equal((await service.chat.store.getSession(handedOver))?.pending_handoff?.locale, "zh");
+
+    // a language that is not configured, or not a string, makes the result unusable
+    for (const language of ["fr", 5]) {
+      before = () => ({ text: JSON.stringify({ language }) });
+      errors.length = 0;
+      const reply = await send(randomUUID(), "Hello");
+      assert.equal(reply.body, "I couldn't complete that lookup right now. Please try again shortly.");
+      assert.equal(errors.length, 1, errors.join("\n"));
+      assert.match(errors[0], /before_turn.*language/);
+      assert.doesNotMatch(errors[0], /\bfr\b/);
+    }
+  } finally {
+    await service.close();
+    await site.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

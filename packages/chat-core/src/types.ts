@@ -152,6 +152,7 @@ export type TurnInput = {
   // the model client of the Chat this turn runs in, for plugins that make their own requests (for example tool rounds)
   llm: LlmClient;
   siteLocale: string;
+  // the language of the turn; beforeModel may change it (one of the plugin's locales), and the rest of the turn uses it
   language: string;
   // recent server-stored history followed by the current customer message
   messages: ChatMessage[];

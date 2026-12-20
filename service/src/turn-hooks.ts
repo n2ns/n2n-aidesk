@@ -3,7 +3,8 @@ import type { BasicTurnPluginOptions, TurnHints } from "@n2ns/chat-core/helpers"
 import { failureReason, UnusableResult } from "./site-settings.js";
 
 // The site tools called around the model in each turn: beforeTurnTool before it, afterTurnTool with its final reply.
-// Each answers with a JSON object: {} (go on as usual) or { "reply": "…" } (this reply instead); the hints of the result
+// Each answers with a JSON object: {} (go on as usual) or { "reply": "…" } (this reply instead), and the before-turn tool
+// may add { "language": "<a configured locale>" } (the turn's language from then on); the hints of the result
 // (action, handoff, staffNote, handoffLabel, connecting) are read as for any tool. A call that fails or a result that
 // cannot be used throws an error that names the tool and the reason only (never what the site answered).
 
@@ -24,8 +25,8 @@ function previousReply(turn: TurnInput): string | undefined {
   return before?.role === "assistant" ? before.content : undefined;
 }
 
-// Reads { "reply"?: non-empty string } and nothing else.
-function parseReply(text: string): string | undefined {
+// Reads { "reply"?: non-empty string, "language"?: one of languages (when languages is given) } and nothing else.
+function parseResult(text: string, languages?: readonly string[]): { reply?: string; language?: string } {
   let raw: unknown;
   try {
     raw = JSON.parse(text);
@@ -33,35 +34,43 @@ function parseReply(text: string): string | undefined {
     raw = undefined;
   }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new UnusableResult("the result is not a JSON object");
+  const keys = languages ? ["reply", "language"] : ["reply"];
   // the key is not named: it is the site's text
-  if (Object.keys(raw).some((key) => key !== "reply")) throw new UnusableResult("it has a key other than reply");
-  const { reply } = raw as { reply?: unknown };
-  if (reply === undefined) return undefined;
-  if (typeof reply !== "string" || !reply.trim()) throw new UnusableResult("reply must be a non-empty string");
-  return reply;
+  if (Object.keys(raw).some((key) => !keys.includes(key))) throw new UnusableResult(`it has a key other than ${keys.join(" and ")}`);
+  const { reply, language } = raw as { reply?: unknown; language?: unknown };
+  if (reply !== undefined && (typeof reply !== "string" || !reply.trim())) throw new UnusableResult("reply must be a non-empty string");
+  if (language !== undefined && (typeof language !== "string" || !languages?.includes(language))) {
+    throw new UnusableResult("language must be one of the configured languages");
+  }
+  return { ...(reply !== undefined ? { reply: reply as string } : {}), ...(language !== undefined ? { language: language as string } : {}) };
 }
 
-async function callHook(provider: ToolProvider, kind: string, tool: string, args: Record<string, unknown>, turn: TurnInput) {
+async function callHook(provider: ToolProvider, kind: string, tool: string, args: Record<string, unknown>, turn: TurnInput, languages?: readonly string[]) {
   try {
     const { text, ...hints } = await provider.call(tool, args, contextOf(turn), turn.signal);
-    return { reply: parseReply(text), hints: hints as TurnHints };
+    return { ...parseResult(text, languages), hints: hints as TurnHints };
   } catch (err) {
     throw new Error(`The site's ${kind} tool "${tool}" ${failureReason(err)}`);
   }
 }
 
-export function turnHooks(options: { provider: ToolProvider; beforeTurnTool?: string; afterTurnTool?: string }) {
-  const { provider, beforeTurnTool, afterTurnTool } = options;
+// locales: the configured languages, the ones the before-turn tool may give
+export function turnHooks(options: { provider: ToolProvider; locales: readonly string[]; beforeTurnTool?: string; afterTurnTool?: string }) {
+  const { provider, locales, beforeTurnTool, afterTurnTool } = options;
   const hooks: Pick<BasicTurnPluginOptions, "beforeTurn" | "afterTurn"> = {};
   if (beforeTurnTool) {
     hooks.beforeTurn = async (turn) => {
       const shown = previousReply(turn);
-      const { reply, hints } = await callHook(provider, "before-turn", beforeTurnTool, {
+      const { reply, language, hints } = await callHook(provider, "before-turn", beforeTurnTool, {
         message: message(turn),
         ...(shown !== undefined ? { previousReply: shown } : {}),
         ...(turn.previous !== null ? { lastReply: turn.previous } : {}),
-      }, turn);
-      return reply === undefined ? undefined : { reply, ...hints };
+      }, turn, locales);
+      return {
+        ...(language !== undefined ? { language } : {}),
+        // the hints count only with a reply: without one the model answers
+        ...(reply !== undefined ? { reply, ...hints } : {}),
+      };
     };
   }
   if (afterTurnTool) {

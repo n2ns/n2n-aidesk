@@ -93,7 +93,7 @@ export async function createService(config: ServiceConfig, overrides: ServiceOve
       ? config.assistant.handoffToolDescription ? { handoffTool: { ...TRANSFER_TO_HUMAN_TOOL, description: config.assistant.handoffToolDescription } } : {}
       : { handoffTool: false as const }),
     // the site's tools called before the model and with its final reply
-    ...(tools ? turnHooks({ provider: tools, beforeTurnTool: config.site?.beforeTurnTool, afterTurnTool: config.site?.afterTurnTool }) : {}),
+    ...(tools ? turnHooks({ provider: tools, locales, beforeTurnTool: config.site?.beforeTurnTool, afterTurnTool: config.site?.afterTurnTool }) : {}),
     ...(modelTools ? { toolProvider: modelTools } : {}),
     // the texts the site's settings tool gave for the turn replace the configured ones
     toolError: (input) => siteText(input.settings, input.language, "toolError"),

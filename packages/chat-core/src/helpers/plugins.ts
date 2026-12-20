@@ -216,9 +216,10 @@ export type BasicTurnPluginOptions = {
   // the reply of this turn when a tool round failed and the model gave no text; undefined: text.toolError
   toolError?: (turn: TurnInput) => string | undefined;
   // Asked for each customer message before the model (in beforeModel, before options.beforeModel): a reply answers the
-  // turn without the model, its hints applied as a tool's; undefined lets the model answer. When it throws, the turn
-  // answers with the toolError text and the error is logged (so its message must hold nothing secret).
-  beforeTurn?: (turn: TurnInput) => Promise<({ reply: string } & TurnHints) | undefined>;
+  // turn without the model, its hints applied as a tool's; no reply lets the model answer. A language (one of locales)
+  // becomes the turn's language (turn.language) from then on. When it throws, the turn answers with the toolError text
+  // and the error is logged (so its message must hold nothing secret).
+  beforeTurn?: (turn: TurnInput) => Promise<({ reply?: string; language?: string } & TurnHints) | undefined>;
   // Asked by the default finalize with the turn's final reply before it is sent (not for turns beforeTurn answered):
   // its reply replaces the text, its hints are merged with the tools' (the last one wins; handoff true hands over).
   // When it throws, the turn fails (failureNote, a handoff) and the error is logged.
@@ -443,15 +444,17 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
 
     beforeModel: async (turn) => {
       if (options.beforeTurn) {
-        let answer: ({ reply: string } & TurnHints) | undefined;
+        let answer: ({ reply?: string; language?: string } & TurnHints) | undefined;
         try {
           answer = await options.beforeTurn(turn);
         } catch (err) {
           if (!turn.signal.aborted) turn.log.error(err);
           answer = { reply: options.toolError?.(turn) ?? localeText("toolError", turn.language) };
         }
-        if (answer) {
-          siteReplies.set(turn, answer);
+        const { reply, language, ...hints } = answer ?? {};
+        if (language !== undefined) turn.language = language;
+        if (reply !== undefined) {
+          siteReplies.set(turn, { reply, ...hints });
           return { state: null, withoutModel: true };
         }
       }
