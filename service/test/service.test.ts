@@ -185,7 +185,8 @@ test("main.js stops on SIGTERM, and its backup command copies the database onlin
   }
 });
 
-test("the configuration drives the window config, phone rules, the location rule and the staff language", async () => {
+test("the configuration drives the window config, phone rules, the location rule and the staff language", async (t) => {
+  fakeTelegram(t);
   const dir = tempDir();
   const actions = [{ name: "book", label: { en: "Book now", zh: "立即预订" }, message: { en: "I want to book", zh: "我要预订" } }];
   const service = await createService(loadConfig(writeConfig(dir, {
@@ -297,6 +298,7 @@ function fakeTelegram(t: { mock: { method: (obj: object, name: string, impl: (..
     const url = String(input);
     if (!url.startsWith("https://api.telegram.org/")) return realFetch(input, init);
     const method = url.slice(url.lastIndexOf("/") + 1);
+    if (method === "getMe") return Response.json({ ok: true, result: { username: "DeskBot" } });
     const body = JSON.parse(String(init?.body ?? "{}"));
     calls.push({ method, body });
     const result = method === "createForumTopic" ? { message_thread_id: 77 } : { message_id: calls.length };

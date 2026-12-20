@@ -57,7 +57,8 @@ const handoffPlugin = {
 test("telegramAgent and telegramCustomer share one webhook, use built-in zh texts, and let the plugin decide whether a location counts", async (t) => {
   const dir = tempDir(t);
   const sent: { chatId: unknown; text: string }[] = [];
-  t.mock.method(globalThis, "fetch", async (_url: string, init?: RequestInit) => {
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    if (String(url).endsWith("/getMe")) return Response.json({ ok: true, result: { username: "DeskBot" } });
     const body = JSON.parse(String(init?.body ?? "{}"));
     sent.push({ chatId: body.chat_id, text: body.text });
     return new Response(JSON.stringify({ ok: true, result: { message_id: 1, message_thread_id: 9 } }), { status: 200 });
@@ -166,7 +167,7 @@ test("createChat applies the core and Telegram migration files once, in order", 
 
 test("H6: Telegram /close calls presence.handedBack for web sessions", async (t) => {
   const dir = tempDir(t);
-  t.mock.method(globalThis, "fetch", async () => new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }));
+  t.mock.method(globalThis, "fetch", async (url: string) => Response.json({ ok: true, result: String(url).endsWith("/getMe") ? { username: "DeskBot" } : { message_id: 1 } }));
   const handedBackIds: string[] = [];
   const spyWeb: CustomerChannel = {
     id: "web",
@@ -210,7 +211,8 @@ test("H6: Telegram /close calls presence.handedBack for web sessions", async (t)
 test("M4 & M5 & L2: askedForPlace keeps session locale only for Latin place names, countsTowardDailyLimit receives channel, and /human without agent answers cleanly", async (t) => {
   const dir = tempDir(t);
   const sent: { chatId: unknown; text: string }[] = [];
-  t.mock.method(globalThis, "fetch", async (_url: string, init?: RequestInit) => {
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    if (String(url).endsWith("/getMe")) return Response.json({ ok: true, result: { username: "DeskBot" } });
     const body = JSON.parse(String(init?.body ?? "{}"));
     sent.push({ chatId: body.chat_id, text: body.text });
     return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
@@ -281,7 +283,7 @@ test("M4 & M5 & L2: askedForPlace keeps session locale only for Latin place name
 
 test("review-fix 6: handlePrivateCustomer forwards session lock AbortSignal to runAiTurn", { timeout: 5_000 }, async (t) => {
   const dir = tempDir(t);
-  t.mock.method(globalThis, "fetch", async () => new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }));
+  t.mock.method(globalThis, "fetch", async (url: string) => Response.json({ ok: true, result: String(url).endsWith("/getMe") ? { username: "DeskBot" } : { message_id: 1 } }));
   let llmSignal: AbortSignal | undefined;
   let turnNum = 0;
   const bot = createTelegramBot({ token: "t" });
@@ -323,4 +325,60 @@ test("review-fix 6: handlePrivateCustomer forwards session lock AbortSignal to r
   } finally {
     await app.close();
   }
+});
+
+test("the shared webhook caches getMe at startup and ignores commands for other bots in both roles", async (t) => {
+  let lookups = 0;
+  const sent: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    if (String(url).endsWith("/getMe")) {
+      lookups++;
+      return Response.json({ ok: true, result: { username: "DeskBot" } });
+    }
+    sent.push(JSON.parse(String(init?.body)).text);
+    return Response.json({ ok: true, result: { message_id: 1, message_thread_id: 9 } });
+  });
+  const bot = createTelegramBot({ token: "t", chatId: "-100700" });
+  const webhook = telegramWebhook({ bot, secret: "s" });
+  const chat = createChat({
+    databasePath: ":memory:", migrations: [TELEGRAM_MIGRATIONS],
+    llm: { model: "none", stream: async () => (async function* () {})(), json: async () => ({ content: "{}", promptTokens: 0, completionTokens: 0 }) },
+    turn: turnPlugin(["zh"], () => true), handoff: handoffPlugin,
+    agent: telegramAgent({ bot, supportChatId: "-100700", webhook, language: "zh" }),
+    customers: [telegramCustomer({ bot, webhook })],
+  });
+  const app = Fastify();
+  t.after(() => app.close());
+  await app.register(chat.fastify);
+  await app.ready();
+  const startupLookups = lookups;
+  let updateId = 0;
+  async function command(text: string, staff = false) {
+    const result = await app.inject({
+      method: "POST", url: "/telegram/webhook", headers: { "x-telegram-bot-api-secret-token": "s" },
+      payload: { update_id: ++updateId, message: {
+        ...(staff ? { chat: { id: -100700, type: "supergroup" }, message_thread_id: 9 } : { chat: { id: 501, type: "private" } }),
+        from: { id: staff ? 9 : 501, is_bot: false }, text,
+      } },
+    });
+    assert.equal(result.statusCode, 200);
+  }
+  await command("/start@OtherBot payload");
+  await command("/human@OtherBot help");
+  assert.deepEqual(sent, []);
+  await command("/human@dEsKbOt");
+  const db = chatContext(chat).db;
+  assert.equal(db.get("SELECT mode FROM chat_sessions")?.mode, "human");
+  sent.length = 0;
+  await command("/other@OtherBot help", true);
+  await command("/close@OtherBot", true);
+  assert.equal(db.get("SELECT mode FROM chat_sessions")?.mode, "human");
+  assert.deepEqual(sent, []);
+  assert.equal(db.get("SELECT 1 FROM chat_messages WHERE role = 'agent'"), undefined);
+  await command("/other@DeskBot", true);
+  assert.deepEqual(sent, [TELEGRAM_NOTICES.zh.unknownCommand]);
+  await command("/CLOSE@deskbot", true);
+  assert.equal(db.get("SELECT mode FROM chat_sessions")?.mode, "ai");
+  assert.equal(startupLookups, 1);
+  assert.equal(lookups, 1);
 });

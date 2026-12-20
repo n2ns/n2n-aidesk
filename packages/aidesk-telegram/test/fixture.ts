@@ -149,7 +149,12 @@ export function resetWebhookReminders() {}
 // The webhook of the shared chat with the settings registered when Fastify loads it.
 export const telegramWebhook = async (app: any) => {
   if (!registered) throw new Error("The Telegram chat settings are not registered");
-  lastWebhook = createTelegramWebhook(chat, registered);
+  const { bot } = registered;
+  lastWebhook = createTelegramWebhook(chat, {
+    ...registered,
+    bot: { ...bot, call: async <T>(method: string, params: Record<string, unknown>, signal?: AbortSignal) =>
+      method === "getMe" ? { username: "DeskBot" } as T : bot.call<T>(method, params, signal) },
+  });
   await app.register(lastWebhook);
 };
 

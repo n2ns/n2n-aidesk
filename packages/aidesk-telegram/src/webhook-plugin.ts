@@ -684,6 +684,18 @@ export function webhookFor(chat: object, telegramSettings: TelegramChatSettings)
   const handling = handlingByChat.get(chat) ?? new Set<number>();
   handlingByChat.set(chat, handling);
 
+  // Share the startup lookup with commands arriving before it finishes. A failed lookup is retryable.
+  let username: Promise<string> | undefined;
+  function botUsername() {
+    return username ??= settings.bot.call<{ username?: string }>("getMe", {}).then((me) => {
+      if (!me?.username) throw new Error("Telegram getMe returned no username");
+      return me.username.toLowerCase();
+    }).catch((error) => {
+      username = undefined;
+      throw error;
+    });
+  }
+
   async function dispatch(parsed: { updateId: number; message: TelegramMessage }, log: ChatLogger) {
     const { updateId, message: msg } = parsed;
     if (SERVICE_FIELDS.some((field) => (msg as Record<string, unknown>)[field] !== undefined)) return;
@@ -698,15 +710,17 @@ export function webhookFor(chat: object, telegramSettings: TelegramChatSettings)
     );
     if (msg.sender_chat && !isAnonymousSupportAdmin) return;
     if (msg.from?.is_bot && !isAnonymousSupportAdmin) return;
+    if (msg.chat.type === "private" ? !settings.botTexts : !isSupportGroup) return;
+
+    const text = msg.text?.trim();
+    const target = text?.match(/^\/\w+@(\w+)/)?.[1];
+    if (target && target.toLowerCase() !== await botUsername()) return;
 
     if (msg.chat.type === "private") {
-      // a site without the customer role acknowledges private updates and ignores them
-      if (settings.botTexts) await handlePrivateCustomer(msg, updateId, log);
+      await handlePrivateCustomer(msg, updateId, log);
       return;
     }
 
-    if (!isSupportGroup) return;
-    const text = msg.text?.trim();
     if (!msg.message_thread_id || msg.message_thread_id === 1) {
       if (text && !text.startsWith("/") && shouldRemindMainArea()) {
         await sendToChat(settings.supportChatId!, supportNotices().mainAreaReminder).catch((err) => log.error(err));
@@ -761,6 +775,7 @@ export function webhookFor(chat: object, telegramSettings: TelegramChatSettings)
 
   const plugin = async (app: FastifyInstance) => {
     app.addHook("onReady", async () => {
+      void botUsername().catch(() => ctx.logger.warn("Telegram getMe failed; will retry on addressed commands"));
       if (sweep) clearInterval(sweep);
       sweep = setInterval(() => {
         if (!sweeping) sweeping = retryDue().catch((err) => ctx.logger.error(err)).finally(() => { sweeping = undefined; });

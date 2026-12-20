@@ -77,6 +77,7 @@ async function setup(t: TestContext, options: SetupOptions = {}) {
   const sent: Sent[] = [];
   t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
     const method = String(url).split("/").at(-1)!;
+    if (method === "getMe") return Response.json({ ok: true, result: { username: "DeskBot" } });
     const body = JSON.parse(String(init?.body ?? "{}"));
     const custom = await options.respond?.(method, body, init?.signal);
     if (custom) return custom;
