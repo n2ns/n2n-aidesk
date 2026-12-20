@@ -883,7 +883,7 @@ test("a site with an OpenAPI document gives its settings through the named opera
 test("a tool's connecting hint waits for the handoff: it is taken out of the reply that asks for contact details and told once the handoff starts", async (t) => {
   const dir = tempDir();
   fakeTelegram(t);
-  const NOTED = "We have noted your details, and our staff will contact you to arrange installation.";
+  const NOTED = "We have noted your details. Our staff will contact you to arrange installation.";
   let round = 0;
   const llm: LlmClient = {
     model: "fake-connecting",

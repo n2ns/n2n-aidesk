@@ -111,6 +111,11 @@ function normalizeSentence(sentence: string): string {
   return sentence.replace(/[\s\p{P}\p{S}]+/gu, "").toLowerCase();
 }
 
+// The sentences of a text, line by line.
+function splitSentences(text: string): string[] {
+  return text.split("\n").flatMap((line) => line.split(/(?<=[。！？!?។])|(?<=\.)(?=\s|$)/)).map((s) => s.trim());
+}
+
 // Removes handoff announcement sentences while preserving substantive lead text before a contact prompt.
 export function stripHandoffAnnouncement(
   text: string,
@@ -120,12 +125,11 @@ export function stripHandoffAnnouncement(
 ): string {
   const lang = baseLocale(locale);
   const customPhrases = customPhrasesFor(locale, handoffPhrases);
-  const extras = new Set(extraAnnouncements.map(normalizeSentence).filter(Boolean));
+  // each announcement is matched sentence by sentence, as the text is split
+  const extras = new Set(extraAnnouncements.flatMap(splitSentences).map(normalizeSentence).filter(Boolean));
   const keptLines: string[] = [];
   for (const rawLine of text.split("\n")) {
-    const sentences = rawLine
-      .split(/(?<=[。！？!?។])|(?<=\.)(?=\s|$)/)
-      .map((s) => s.trim())
+    const sentences = splitSentences(rawLine)
       .filter((s) => {
         if (!s) return false;
         const normalized = normalizeSentence(s);
