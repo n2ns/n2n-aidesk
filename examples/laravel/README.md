@@ -44,7 +44,7 @@ Minimal example showing how a Laravel website (PHP + MySQL or any other database
 
 5. **Point `n2n-aidesk` at your Laravel MCP endpoint**:
 
-   In the standalone `n2n-aidesk` service configuration file (see [`service/README.md`](../../service/README.md)), allow your Laravel origin, configure the `confirm-delivery` action button returned by `GetOrderStatusTool`, and set `site.mcpUrl` and `site.secret` to the same shared secret:
+   In the standalone `n2n-aidesk` service configuration file (see [Deployment](../../docs/deployment.md#configuration)), allow your Laravel origin, configure the `confirm-delivery` action button returned by `GetOrderStatusTool`, and set `site.mcpUrl` and `site.secret` to the same shared secret:
 
    ```json
    {
