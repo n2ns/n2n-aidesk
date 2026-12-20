@@ -778,11 +778,13 @@ test("the settings tool is read once per message before the limits; its instruct
       assert.match(warnings[0], reason);
       assert.doesNotMatch(warnings[0], /secret-ish value|site-secret/);
     }
-    answer = () => { throw new Error("the site is down"); };
+    // a failed call: the log names the tool and the HTTP status, never what the site answered
+    answer = () => { throw new Error('OpenAPI tool "chat_settings" failed with HTTP 500: {"token":"leak-value"}'); };
     warnings.length = 0;
     assert.equal((await send(randomUUID(), "Hello")).statusCode, 200, "a failed read does not fail the turn");
     assert.equal(warnings.length, 1);
-    assert.match(warnings[0], /chat_settings.*the site is down/);
+    assert.match(warnings[0], /chat_settings.*failed.*HTTP 500/);
+    assert.doesNotMatch(warnings[0], /leak-value/);
     assert.equal((await turn.settings()).idleMinutes, 9, "results that could not be used leave the idle minutes read last");
   } finally {
     await service.close();

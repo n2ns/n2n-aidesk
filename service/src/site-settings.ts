@@ -97,9 +97,12 @@ export function siteSettings(options: {
     } catch (err) {
       // a turn the visitor gave up is no failure of the site
       if (!signal?.aborted) {
-        const reason = (err instanceof Error ? err.message : String(err)).replace(/\s+/g, " ").slice(0, 300);
-        const what = err instanceof UnusableSettings ? "gave a result that cannot be used" : "failed";
-        warn(`The site's settings tool "${tool}" ${what}: ${reason}. This turn uses the configured settings.`);
+        // a failed call's message may hold what the site answered: only its kind and HTTP status are logged
+        const status = err instanceof Error ? /\bHTTP (\d{3})\b/.exec(err.message)?.[1] : undefined;
+        const reason = err instanceof UnusableSettings
+          ? `gave a result that cannot be used: ${err.message}`
+          : `failed (${err instanceof Error ? err.name : typeof err}${status ? `, HTTP ${status}` : ""})`;
+        warn(`The site's settings tool "${tool}" ${reason}. This turn uses the configured settings.`);
       }
       return { ...limits };
     }

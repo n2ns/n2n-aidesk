@@ -136,7 +136,7 @@ With `site.settingsTool` in the configuration, settings the site changes take ef
   - `instructions`: a string added to the system prompt of this turn, after `assistant.instructions` and before the knowledge files;
   - `limits`: any of `ipDaily`, `sessionDaily`, `messageMinute`, `handoffMinute`, `idleMinutes` (positive integers), replacing the configured ones;
   - `texts`: `{ "<locale>": { … } }` for languages of `languages`, each with any of four texts only: `minuteLimit`, `dayLimit`, `toolError` and `failureNote` (non-empty strings). They replace the language's configured texts for this turn.
-- When the call fails, or the result is not a JSON object, has a key not listed above, or has a value that is not valid, the whole result is ignored: the turn uses the configuration's values, and the service logs one warning naming the tool and the reason (key names only, never values).
+- When the call fails, or the result is not a JSON object, has a key not listed above, or has a value that is not valid, the whole result is ignored: the turn uses the configuration's values, and the service logs one warning naming the tool and the reason: for a result, the key at fault (key names only, never values); for a failed call, the kind of error and the HTTP status (never what the site answered).
 - The idle handback runs outside any message: it uses the `idleMinutes` of the last result that could be used (the configured value until there is one).
 
 ## Events
