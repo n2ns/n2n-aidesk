@@ -18,7 +18,7 @@ export function telegramCustomerChannel({ bot }: { bot: Pick<TelegramBot, "sendT
         )?.chat_id;
         if (chatId === undefined) throw new DeliveryError("The session has no Telegram chat", { permanent: true });
         try {
-          await bot.sendToChat(chatId, message.content, { skipParts: progress.sentParts, onPartSent: progress.onPart });
+          await bot.sendToChat(chatId, message.content, { skipParts: progress.sentParts, onPartSent: progress.onPart, signal: progress.signal });
         } catch (err) {
           if (isPermanentTelegramError(err)) {
             throw new DeliveryError(`Telegram refused the message (${(err as TelegramApiError).errorCode})`, { permanent: true, cause: err });

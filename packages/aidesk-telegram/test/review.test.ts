@@ -64,7 +64,7 @@ type SetupOptions = {
   supportChatId?: string;
   llm?: LlmClient;
   // answers a Bot API call instead of the default success
-  respond?: (method: string, body: Record<string, any>) => Response | undefined | Promise<Response | undefined>;
+  respond?: (method: string, body: Record<string, any>, signal?: AbortSignal | null) => Response | undefined | Promise<Response | undefined>;
   chatOptions?: Partial<ChatOptions>;
 };
 
@@ -76,7 +76,7 @@ async function setup(t: TestContext, options: SetupOptions = {}) {
   t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
     const method = String(url).split("/").at(-1)!;
     const body = JSON.parse(String(init?.body ?? "{}"));
-    const custom = await options.respond?.(method, body);
+    const custom = await options.respond?.(method, body, init?.signal);
     if (custom) return custom;
     sent.push({ method, chatId: body.chat_id, threadId: body.message_thread_id, text: body.text });
     return new Response(JSON.stringify({ ok: true, result: { message_id: 1, message_thread_id: 700 + sent.length } }), { status: 200 });
@@ -281,6 +281,45 @@ test("item 4: a private reply refused with 429 is retried after Telegram's retry
   assert.equal(row.status, "pending");
   assert.ok(row.wait_s > 35 && row.wait_s <= 40, `waits retry_after (40 s), got ${row.wait_s}`);
   limited = false;
+  const update = s.privateMessage(4001, 641, { text: "/start" });
+  assert.equal((await s.post(update)).statusCode, 200);
+  assert.equal(s.sent.length, 0, "a redelivery cannot bypass retry_after");
+  s.db.run("UPDATE chat_telegram_inbound SET next_attempt_at = ? WHERE telegram_update_id = 4001", Date.now());
+  await s.post(update);
+  assert.equal(s.sent.length, 1);
+});
+
+test("two Fastify instances on one chat share in-flight updates", { timeout: 5000 }, async (t) => {
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let calls = 0;
+  const s = await setup(t, {
+    respond: async () => {
+      if (++calls === 1) {
+        started.resolve();
+        await release.promise;
+      }
+      return undefined;
+    },
+  });
+  await s.humanSession(57);
+  const other = Fastify();
+  s.apps.push(other);
+  await other.register(s.chat.fastify);
+  await other.ready();
+  const payload = s.topicMessage(4002, 57, { photo: [{}] });
+  const first = s.post(payload);
+  await started.promise;
+  try {
+    const duplicate = await other.inject({
+      method: "POST", url: "/telegram/webhook", headers: { "x-telegram-bot-api-secret-token": SECRET }, payload,
+    });
+    assert.equal(duplicate.statusCode, 200);
+  } finally {
+    release.resolve();
+    await first;
+  }
+  assert.equal(s.sent.length, 1, "only one non-text notice");
 });
 
 test("item 5a: region locales use the built-in en and zh texts and match Telegram language codes", async (t) => {
@@ -498,4 +537,52 @@ test("after a restart, the retry sweep of the new chat handles the stored update
   assert.equal(status(9702), "done");
   assert.deepEqual(s.sent.filter((m) => m.chatId === 971).map((m) => m.text), [TELEGRAM_BOT_TEXTS.welcome.en]);
   assert.deepEqual(s.sent.filter((m) => m.chatId === 972).map((m) => m.text), [TELEGRAM_BOT_TEXTS.welcome.en]);
+});
+
+test("outbox cancellation aborts the active Telegram request and stops further parts", async (t) => {
+  const cancel = new AbortController();
+  const s = await setup(t, {
+    respond: (_method, _body, signal) => {
+      cancel.abort();
+      signal?.throwIfAborted();
+      return undefined;
+    },
+  });
+  const sessionId = await s.humanSession(56);
+  const channel = chatContext(s.chat).customers.get("telegram")!;
+  await assert.rejects(channel.deliver({ sessionId }, { id: 1, content: "x".repeat(5000) }, {
+    sentParts: 0, signal: cancel.signal, onPart: async () => {},
+  }), { name: "AbortError" });
+  assert.equal(s.sent.length, 0);
+});
+
+test("a full batch of in-flight updates does not block a due retry", { timeout: 5000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let pending = 0;
+  const s = await setup(t, {
+    respond: async (_method, body) => {
+      if (body.chat_id !== 999) {
+        if (++pending === 20) started.resolve();
+        await release.promise;
+      }
+      return undefined;
+    },
+  });
+  const requests = Array.from({ length: 20 }, (_, i) => s.post(s.privateMessage(100 + i, 500 + i, { text: "/start" })));
+  try {
+    await started.promise;
+    const update = s.privateMessage(200, 999, { text: "/start" });
+    s.db.run(
+      "INSERT INTO chat_telegram_inbound (telegram_update_id, payload, attempts, next_attempt_at) VALUES (?, ?, 1, ?)",
+      200, JSON.stringify(update), Date.now(),
+    );
+    t.mock.timers.tick(5000);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(s.db.get("SELECT status FROM chat_telegram_inbound WHERE telegram_update_id = 200")!.status, "done");
+  } finally {
+    release.resolve();
+    await Promise.all(requests);
+  }
 });

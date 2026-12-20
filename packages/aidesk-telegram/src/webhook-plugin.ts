@@ -600,6 +600,7 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
         stored,
         place,
         settings: limits,
+        lockSignal,
         signal: lockSignal ? AbortSignal.any([AbortSignal.timeout(45_000), lockSignal]) : AbortSignal.timeout(45_000),
         log,
       });
@@ -629,6 +630,9 @@ const MAX_DELAY_MS = 5 * 60_000;
 const GIVE_UP_MS = 24 * 60 * 60_000;
 const SWEEP_MS = 5_000;
 
+// A chat can serve the same webhook on multiple Fastify instances, each with its own sweep.
+const handlingByChat = new WeakMap<object, Set<number>>();
+
 // POST /telegram/webhook - handles both:
 // 1) private customer messages to the bot (same AI rules as website chat, plus location sharing and /human), and
 // 2) support staff replies and /close in forum topics of the support supergroup.
@@ -641,7 +645,8 @@ export function webhookFor(chat: object, telegramSettings: TelegramChatSettings)
   let sweep: NodeJS.Timeout | undefined;
   let sweeping: Promise<void> | undefined;
   // the stored updates being handled now: a second delivery of one of them is left alone
-  const handling = new Set<number>();
+  const handling = handlingByChat.get(chat) ?? new Set<number>();
+  handlingByChat.set(chat, handling);
 
   async function dispatch(parsed: { updateId: number; message: TelegramMessage }, log: ChatLogger) {
     const { updateId, message: msg } = parsed;
@@ -677,11 +682,11 @@ export function webhookFor(chat: object, telegramSettings: TelegramChatSettings)
 
   // Handles a stored update once: a second delivery while it is being handled, or after it is done, does nothing.
   // received: the update as parsed from the request, used instead of the stored copy (which has NUL replaced)
-  async function handleStored(updateId: number, log: ChatLogger, due: boolean, received?: ParsedUpdate) {
+  async function handleStored(updateId: number, log: ChatLogger, received?: ParsedUpdate) {
     if (handling.has(updateId)) return;
     handling.add(updateId);
     try {
-      const claimed = await telegramStore.claimInbound(updateId, due);
+      const claimed = await telegramStore.claimInbound(updateId);
       if (!claimed) return;
       const parsed = received ?? parseWebhookUpdate(claimed.payload);
       try {
@@ -710,8 +715,11 @@ export function webhookFor(chat: object, telegramSettings: TelegramChatSettings)
 
   // Retries the stored updates whose handling failed, when their backoff is over.
   async function retryDue() {
-    for (const updateId of await telegramStore.dueInbound(20)) {
-      await handleStored(updateId, ctx.logger, true).catch((err) => ctx.logger.error(err));
+    // In-flight rows stay pending until their handlers finish. Leave room for a full batch behind them.
+    const batchSize = 20;
+    const due = await telegramStore.dueInbound(batchSize + handling.size);
+    for (const updateId of due.filter(id => !handling.has(id)).slice(0, batchSize)) {
+      await handleStored(updateId, ctx.logger).catch((err) => ctx.logger.error(err));
     }
   }
 
@@ -744,7 +752,7 @@ export function webhookFor(chat: object, telegramSettings: TelegramChatSettings)
         request.log.error(err);
         return reply.code(500).send();
       }
-      await handleStored(parsed.updateId, request.log, false, parsed).catch((err) => request.log.error(err));
+      await handleStored(parsed.updateId, request.log, parsed).catch((err) => request.log.error(err));
       return reply.send();
     });
   };

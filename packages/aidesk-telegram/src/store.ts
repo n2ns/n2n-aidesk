@@ -248,14 +248,14 @@ export function createTelegramStore(db: ChatDatabase, hooks: { bumpSessionEpoch(
   }
 
   // Takes a pending update for handling (the webhook keeps the updates being handled in memory, so one is not taken
-  // twice at the same time). due: only when its retry is due (the sweeper); otherwise at once (a webhook delivery).
-  async function claimInbound(updateId: number, due: boolean) {
+  // twice at the same time). Redeliveries and the sweep both respect the scheduled retry time.
+  async function claimInbound(updateId: number) {
     const now = Date.now();
     const row = db.get<{ payload: string; attempts: number; age_ms: number }>(
       `UPDATE chat_telegram_inbound SET attempts = attempts + 1
-       WHERE telegram_update_id = ?1 AND status = 'pending' AND (NOT ?2 OR next_attempt_at <= ?3)
-       RETURNING payload, attempts, ?3 - created_at AS age_ms`,
-      updateId, due, now,
+       WHERE telegram_update_id = ?1 AND status = 'pending' AND next_attempt_at <= ?2
+       RETURNING payload, attempts, ?2 - created_at AS age_ms`,
+      updateId, now,
     );
     return row && { payload: JSON.parse(row.payload) as unknown, attempts: row.attempts, age_ms: row.age_ms };
   }

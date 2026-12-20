@@ -14,6 +14,7 @@ export type TelegramBotOptions = {
 
 export type SendPartsOptions = {
   skipParts?: number;
+  signal?: AbortSignal;
   onPartSent?: (sentParts: number) => Promise<void> | void;
 };
 
@@ -73,6 +74,7 @@ export function createTelegramBot({ token, chatId, timeoutMs = DEFAULT_TELEGRAM_
 
   // Calls a Bot API method with a per-request timeout; throws on any error reported by Telegram.
   async function call<T>(method: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
+    signal?.throwIfAborted();
     const timeoutSignal = AbortSignal.timeout(timeoutMs);
     const requestSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
     const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
@@ -109,7 +111,7 @@ export function createTelegramBot({ token, chatId, timeoutMs = DEFAULT_TELEGRAM_
       const parts = split(text);
       const start = resolveStartPart(options?.skipParts, parts.length);
       for (let i = start; i < parts.length; i++) {
-        await call("sendMessage", { chat_id: groupId(), message_thread_id: threadId, text: parts[i] });
+        await call("sendMessage", { chat_id: groupId(), message_thread_id: threadId, text: parts[i] }, options?.signal);
         await options?.onPartSent?.(i + 1);
       }
     },
@@ -118,7 +120,7 @@ export function createTelegramBot({ token, chatId, timeoutMs = DEFAULT_TELEGRAM_
       const parts = split(text);
       const start = resolveStartPart(options?.skipParts, parts.length);
       for (let i = start; i < parts.length; i++) {
-        await call("sendMessage", { chat_id: privateChatId, text: parts[i] });
+        await call("sendMessage", { chat_id: privateChatId, text: parts[i] }, options?.signal);
         await options?.onPartSent?.(i + 1);
       }
     },
@@ -154,5 +156,5 @@ function split(text: string): string[] {
     rest = rest.slice(at).replace(/^\n/, "");
   }
   if (rest.length > 0) parts.push(rest);
-  return parts;
+  return parts.filter(part => part.trim().length > 0);
 }

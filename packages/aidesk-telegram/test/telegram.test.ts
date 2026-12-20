@@ -494,6 +494,14 @@ test("the Telegram purge deletes the chat's own Telegram records older than the 
   assert.deepEqual(sql.all("SELECT telegram_update_id AS id FROM chat_telegram_inbound"), [{ id: 2 }]);
 });
 
+function makeInboundDue(updateId: number) {
+  const result = sql.run(
+    "UPDATE chat_telegram_inbound SET next_attempt_at = ? WHERE telegram_update_id = ? AND status = 'pending'",
+    Date.now(), updateId,
+  );
+  assert.equal(result.changes, 1);
+}
+
 test("private delivery retries, mid-processing recovery, concurrent duplicates, and agent idempotency against the SQLite schema", async (t) => {
   const coreSettings: CoreChatSettings = {
     ipDaily: 20,
@@ -656,7 +664,7 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
       payload,
     });
 
-    // 1. /start fails on first send -> 500 -> redelivery resends saved welcome -> 200 -> 3rd delivery is done no-op.
+    // 1. /start fails on first send -> 200 -> redelivery resends saved welcome -> 200 -> 3rd delivery is done no-op.
     failNextChatSend = true;
     const startFail = await postUpdate({
       update_id: 3001,
@@ -670,6 +678,7 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
     )!;
     assert.deepEqual(startPending, { status: "processing", reply: "Welcome!" });
 
+    makeInboundDue(3001);
     const startRetry = await postUpdate({
       update_id: 3001,
       message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false, language_code: "en" }, text: "/start" },
@@ -684,7 +693,7 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
     assert.equal(startDone.statusCode, 200);
     assert.equal(sentToChat.length, 1);
 
-    // 2. AI turn fails on first send -> 500 -> retry resends saved reply without re-running LLM or duplicating messages -> 200 -> done retry is no-op.
+    // 2. AI turn fails on first send -> 200 -> retry resends saved reply without re-running LLM or duplicating messages -> 200 -> done retry is no-op.
     failNextChatSend = true;
     const aiFail = await postUpdate({
       update_id: 3002,
@@ -694,6 +703,7 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
     assert.equal(llmCalls, 1);
     assert.equal(sentToChat.length, 1);
 
+    makeInboundDue(3002);
     const aiRetry = await postUpdate({
       update_id: 3002,
       message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "Hello AI" },
@@ -757,6 +767,7 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
     const llmAfterB = llmCalls;
     assert.equal(llmAfterB, llmAfterA + 1);
 
+    makeInboundDue(3010);
     const turnARetry = await postUpdate({
       update_id: 3010,
       message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "Question A" },
@@ -816,6 +827,7 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
     // Now session is in human mode; redeliver 3015 (kind='ai', reply=null): must NOT forward to staff or re-run LLM; sends unavailable and marks done.
     const topicCountBefore3015 = sentToTopic.length;
     const llmBefore3015Retry = llmCalls;
+    makeInboundDue(3015);
     const aiAfterHumanRetry = await postUpdate({
       update_id: 3015,
       message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "AI then human" },
@@ -830,6 +842,7 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
     assert.equal(row3015Done.status, "done");
 
     // Now session is in human mode; redeliver 3012 and confirm its saved AI reply is still delivered and marked done.
+    makeInboundDue(3012);
     const preHandoffRetry = await postUpdate({
       update_id: 3012,
       message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "Before handoff" },
@@ -857,6 +870,7 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
 
     rateLimited = true;
     const checksBeforeRetry = rateLimitChecks;
+    makeInboundDue(3013);
     const forwardRetry = await postUpdate({
       update_id: 3013,
       message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "Human msg 1" },
@@ -888,6 +902,7 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
     )!;
     assert.deepEqual(row3014Pending, { status: "processing", kind: "forward" });
 
+    makeInboundDue(3014);
     const dbRetryAfterForward = await postUpdate({
       update_id: 3014,
       message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "Human msg 2" },
@@ -915,6 +930,7 @@ test("private delivery retries, mid-processing recovery, concurrent duplicates, 
 
     sql.run("UPDATE chat_sessions SET mode = 'ai' WHERE id = ?", sessionRow.session_id);
     const llmBefore3016Retry = llmCalls;
+    makeInboundDue(3016);
     const forwardAfterAiRetry = await postUpdate({
       update_id: 3016,
       message: { chat: { id: 1001, type: "private" }, from: { id: 1001, is_bot: false }, text: "Human then AI" },
@@ -1135,6 +1151,7 @@ test("multi-part long replies and forwards persist sent_parts so retries deliver
     )!;
     assert.deepEqual(row6001Mid, { status: "processing", sent_parts: 1 });
 
+    makeInboundDue(6001);
     const r1Retry = await post({
       update_id: 6001,
       message: { chat: { id: 3001, type: "private" }, from: { id: 3001, is_bot: false }, text: "Give long answer" },
@@ -1166,6 +1183,7 @@ test("multi-part long replies and forwards persist sent_parts so retries deliver
     )!;
     assert.deepEqual(row6003Mid, { status: "processing", sent_parts: 1 });
 
+    makeInboundDue(6003);
     const f1Retry = await post({
       update_id: 6003,
       message: { chat: { id: 3001, type: "private" }, from: { id: 3001, is_bot: false }, text: longUserText },
@@ -1209,6 +1227,14 @@ test("defect 4: createTelegramBot split never emits empty parts and preserves su
     assert.equal(part.isWellFormed(), true, "every split part must be well-formed UTF-16 without broken surrogate pairs");
   }
   assert.equal(sentTexts.join(""), boundaryEmoji);
+
+  sentTexts.length = 0;
+  const progress: number[] = [];
+  await bot.sendToChat(88, "a".repeat(4096) + " ".repeat(4096) + "last", {
+    onPartSent: count => { progress.push(count); },
+  });
+  assert.deepEqual(sentTexts.map(part => part.trim().length), [4096, 4]);
+  assert.deepEqual(progress, [1, 2]);
 });
 
 test("defect 3: webhook rejects out-of-range coordinates and NUL characters in text before dispatch", async (t) => {
@@ -1401,6 +1427,7 @@ test("defects 1, 2, and 5: atomic user message binding, /human handoff stage rec
       assert.equal(sentToTopic.length, 1, "handoff summary should have been posted once");
       assert.match(sentToTopic[0].text, /user: help/);
 
+      makeInboundDue(7101);
       const retry = await post({
         update_id: 7101,
         message: { chat: { id: 4001, type: "private" }, from: { id: 4001, is_bot: false }, text: "/human help" },
@@ -1433,6 +1460,7 @@ test("defects 1, 2, and 5: atomic user message binding, /human handoff stage rec
       );
       assert.equal(midRows.length, 0, "failed binding must not leave an unbound user message row in chat_messages");
 
+      makeInboundDue(7102);
       const retryRes = await post({
         update_id: 7102,
         message: { chat: { id: 4001, type: "private" }, from: { id: 4001, is_bot: false }, text: "Atomic human msg" },
@@ -1713,6 +1741,7 @@ test("re-review defects 1-4: handoff completion, lost note delivery, web recover
       assert.equal(closedSess.mode, "ai");
 
       // Redeliver old "/human again" command: must NOT post a second summary and must NOT reopen to human.
+      makeInboundDue(8101);
       const retry = await post({
         update_id: 8101,
         message: { chat: { id: 5001, type: "private" }, from: { id: 5001, is_bot: false }, text: "/human again" },
@@ -1815,6 +1844,7 @@ test("re-review defects 1-4: handoff completion, lost note delivery, web recover
         });
         assert.equal(closeRes.statusCode, 200);
 
+        makeInboundDue(8201);
         const redeliver = await post({
           update_id: 8201,
           message: {
@@ -2128,6 +2158,7 @@ test("re-review round 2 defects 1-3: permanent vs transient errors, handoff dedu
       assert.equal(sentToTopic.length, 1);
       assert.match(sentToTopic[0].text, /user: coveredNote/);
 
+      makeInboundDue(9201);
       const retry = await post({
         update_id: 9201,
         message: { chat: { id: 6002, type: "private" }, from: { id: 6002, is_bot: false }, text: "/human coveredNote" },
@@ -2226,6 +2257,7 @@ test("re-review round 2 defects 1-3: permanent vs transient errors, handoff dedu
         assert.ok(epochAfterReopen > epochAfterClose, "addAgentMessage must bump sessionEpoch when reopening");
 
         // Redelivering the pending staff update must NOT bump sessionEpoch again.
+        makeInboundDue(9402);
         const reopenRetry = await post({
           update_id: 9402,
           message: {
