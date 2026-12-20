@@ -44,7 +44,27 @@ Minimal example showing how a Laravel website (PHP + MySQL or any other database
 
 5. **Point `n2n-chat` at your Laravel MCP endpoint**:
 
-   Configure `n2n-chat` with the same shared secret and `https://<your-laravel-site>/mcp/chat` (in code via `@n2ns/chat-tools`):
+   In the standalone `n2n-chat` service configuration file (see [`service/README.md`](../../service/README.md)), allow your Laravel origin, configure the `confirm-delivery` action button returned by `GetOrderStatusTool`, and set `site.mcpUrl` and `site.secret` to the same shared secret:
+
+   ```json
+   {
+     "origins": ["https://shop.example.com"],
+     "languages": [{ "locale": "en" }, { "locale": "zh" }],
+     "actions": [
+       {
+         "name": "confirm-delivery",
+         "label": { "en": "Confirm delivery", "zh": "确认收货" },
+         "message": { "en": "Confirmed delivery", "zh": "已确认收货" }
+       }
+     ],
+     "site": {
+       "mcpUrl": "https://shop.example.com/mcp/chat",
+       "secret": "replace-with-a-long-random-secret"
+     }
+   }
+   ```
+
+   Or, if assembling a server in code with `@n2ns/chat-tools`:
 
    ```ts
    import { createMcpToolProvider } from "@n2ns/chat-tools";
@@ -64,4 +84,4 @@ Minimal example showing how a Laravel website (PHP + MySQL or any other database
 
 ## Fallback for Older Laravel Versions (OpenAPI + Standard Routes)
 
-If your Laravel app is on an older version before Laravel 12.41.1 (where `laravel/mcp` cannot be installed), expose ordinary JSON routes protected by the same `VerifyN2nChatSecret` middleware (for example `GET /api/chat-tools/orders/{order_id}`), describe them in an OpenAPI 3.x JSON document, and configure `n2n-chat` with `createOpenApiToolProvider({ document, baseUrl, secret })`.
+If your Laravel app is on an older version before Laravel 12.41.1 (where `laravel/mcp` cannot be installed), expose ordinary JSON routes protected by the same `VerifyN2nChatSecret` middleware (for example `GET /api/chat-tools/orders/{order_id}`), describe them in an OpenAPI 3.x JSON document, and configure its URL as `site.openApiUrl` in the standalone `n2n-chat` service config (or pass it to `createOpenApiToolProvider({ document, baseUrl, secret })` when assembling a server in code).
