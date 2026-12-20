@@ -1,4 +1,4 @@
-import { clearToolResults } from "./tool-results.js";
+import { clearToolResults, purgeExpiredToolResults } from "./tool-results.js";
 import type { ChatDatabase } from "./db.js";
 import type { ChatEventSink, Place } from "./types.js";
 
@@ -479,7 +479,7 @@ export function createStore(db: ChatDatabase, hooks: { bumpSessionEpoch(sessionI
     for (const channelPurge of channelPurges) await channelPurge(db, retentionDays);
     db.run("DELETE FROM chat_messages WHERE created_at < ?", horizon);
     db.run("DELETE FROM chat_site_events WHERE created_at < ?", horizon);
-    db.run("DELETE FROM chat_tool_results WHERE created_at < ?", horizon);
+    purgeExpiredToolResults(db);
     db.run(
       `DELETE FROM chat_sessions WHERE last_message_at < ?
          AND NOT EXISTS (SELECT 1 FROM chat_messages WHERE session_id = chat_sessions.id)`,

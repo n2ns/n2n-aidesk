@@ -883,7 +883,9 @@ test("a late handoff summary cannot reopen a thread after a staff reply and clos
   }
 });
 
-test("a retry after afterTurn fails reuses successful site tool results across restarts until success or expiry", async () => {
+test("a retry after afterTurn fails reuses successful site tool results across restarts until success or ten minutes after storage", async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
   await withSchema(async (db) => {
     const input = { ...message("Save it"), clientMessageId: "save-1" };
     let writes = 0;
@@ -947,9 +949,12 @@ test("a retry after afterTurn fails reuses successful site tool results across r
       args = '{"order":{"items":[3,2],"id":1}}';
       await chat.customerMessage(input);
       assert.equal(writes, 6, "session, message, name and argument changes must call the tool");
-      db.run("UPDATE chat_tool_results SET created_at = 1");
+      now += 10 * 60_000 - 1;
       await chat.customerMessage(input);
-      assert.equal(writes, 7, "expired entries cannot be reused before the next purge");
+      assert.equal(writes, 6, "an entry remains reusable just before ten minutes");
+      now += 1;
+      await chat.customerMessage(input);
+      assert.equal(writes, 7, "a retry does not extend the ten minutes from storage");
       await chat.store.purge(1);
       assert.equal(db.get("SELECT count(*) AS n FROM chat_tool_results")!.n, 1);
 

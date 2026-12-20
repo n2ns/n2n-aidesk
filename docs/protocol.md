@@ -45,7 +45,7 @@ No other properties are allowed. The server uses only the last message (and its 
 
 A site without an agent channel (AI only) never hands over: when the model asks for a person the reply is answered as usual (`200`, nothing stored for a handoff), and a turn that fails answers `502` `The assistant is unavailable`.
 
-Without a `clientMessageId`, every resend is a new message. In AI mode, resending starts a new turn. For the same session and `clientMessageId`, the standard turn plugin reuses successful [site tool results](./integration.md#site-business-logic) when the model calls the same tool with the same arguments. For example, if an order was saved and the after-turn hook failed, a matching retry reuses the saved result. The server clears these results on a successful reply or forwarding, and expired results cannot be reused. A write whose result never reached the server may still be repeated.
+Without a `clientMessageId`, every resend is a new message. In AI mode, resending starts a new turn. For the same session and `clientMessageId`, the standard turn plugin reuses successful [site tool results](./integration.md#site-business-logic) when the model calls the same tool with the same arguments. For example, if an order was saved and the after-turn hook failed, a matching retry reuses the saved result. The server clears these results on a successful reply or forwarding. Each result expires 10 minutes after storage. Retries do not extend this period. A write whose result never reached the server may still be repeated.
 
 ## `POST /chat/handoff`
 
