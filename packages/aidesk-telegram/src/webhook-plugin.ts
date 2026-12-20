@@ -43,8 +43,11 @@ const MAX_CHARS = 1000;
 
 // True when text contains Latin letters and no letters from any other script (for example a Latin place name).
 function telegramError(err: unknown): TelegramApiError | undefined {
-  return err instanceof TelegramApiError ? err
-    : err instanceof Error && err.cause instanceof TelegramApiError ? err.cause : undefined;
+  while (err instanceof Error) {
+    if (err instanceof TelegramApiError) return err;
+    err = err.cause;
+  }
+  return undefined;
 }
 
 function isLatinOnly(text: string): boolean {

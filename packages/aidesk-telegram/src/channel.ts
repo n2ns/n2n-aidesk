@@ -39,10 +39,13 @@ export function telegramChannel({ bot, supportChatId }: { bot: TelegramBot; supp
       maxTitleLength: 128,
       openThread: async (title) => telegramThread(supportChatId, await bot.createTopic(title)),
       renameThread: async (thread, title) => bot.editTopic(topic(thread), title),
-      post: async (thread, text) => {
-        let sent = 0;
+      post: async (thread, text, progress) => {
+        let sent = progress?.skipParts ?? 0;
         try {
-          await bot.sendToTopic(topic(thread), text, { onPartSent: (parts) => { sent = parts; } });
+          await bot.sendToTopic(topic(thread), text, {
+            skipParts: sent,
+            onPartSent: (parts) => { sent = parts; progress?.onPartSent(parts); },
+          });
         } catch (err) {
           // once a part is posted, a later error leaves the message partly delivered
           if (sent > 0) throw new Error("Telegram posted only part of the message", { cause: err });

@@ -379,7 +379,8 @@ export interface AgentChannel {
   readonly maxTitleLength: number;
   openThread(title: string): Promise<string>;
   renameThread(thread: string, title: string): Promise<void>;
-  post(thread: string, text: string): Promise<void>;
+  // Channels that split a replacement summary can resume after the last confirmed part.
+  post(thread: string, text: string, progress?: { skipParts: number; onPartSent(parts: number): void }): Promise<void>;
   postLocation(thread: string, place: Place): Promise<void>;
   // registered by chat.fastify
   readonly routes?: ChatRoutes;

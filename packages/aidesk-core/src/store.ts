@@ -296,12 +296,13 @@ export function createStore(db: ChatDatabase, hooks: { bumpSessionEpoch(sessionI
 
   async function setThread(id: string, thread: string, expected?: string) {
     if (expected === undefined) {
-      db.run("UPDATE chat_sessions SET handoff_thread = ?, handoff_summary_pending = 0 WHERE id = ?", thread, id);
+      db.run("UPDATE chat_sessions SET handoff_thread = ?, handoff_summary_pending = 0, handoff_summary_hash = NULL, handoff_summary_parts = 0 WHERE id = ?", thread, id);
       return;
     }
     db.transaction(() => {
       const row = db.get<{ channel: Channel }>(
-        `UPDATE chat_sessions SET handoff_thread = ?, handoff_summary_pending = 1
+        `UPDATE chat_sessions SET handoff_thread = ?, handoff_summary_pending = 1,
+           handoff_summary_hash = NULL, handoff_summary_parts = 0
          WHERE id = ? AND handoff_thread = ? RETURNING channel`, thread, id, expected,
       );
       if (!row) throw new Error("The handoff thread changed during replacement");

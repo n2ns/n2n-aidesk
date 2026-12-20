@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { extractCustomerContact, stripContactFromLabel } from "./contact.js";
 import { agentOf, capabilitiesOf, presenceOf, type ChatContext } from "./context.js";
 import type { Channel, Place, Session, StoredMessage } from "./store.js";
@@ -19,6 +20,13 @@ export function createHandoffs(ctx: ChatContext) {
   // A summary may still be posting after its session lock timed out.
   const replacing = new Set<string>();
 
+  function pendingSummary(id: string, thread: string | null) {
+    return ctx.db.get<{ hash: string | null; parts: number }>(
+      `SELECT handoff_summary_hash AS hash, handoff_summary_parts AS parts FROM chat_sessions
+       WHERE id = ? AND handoff_thread = ? AND handoff_summary_pending = 1`, id, thread,
+    );
+  }
+
   async function forwardToAgent(
     thread: string | null,
     message: { text: string } | { place: Place },
@@ -32,9 +40,7 @@ export function createHandoffs(ctx: ChatContext) {
       throw Object.assign(new Error("The replacement handoff summary is still pending"), { notDelivered: true });
     }
     if (!sessionId) return send(thread);
-    const resume = !!ctx.db.get(
-      "SELECT 1 FROM chat_sessions WHERE id = ? AND handoff_thread = ? AND handoff_summary_pending = 1", sessionId, thread,
-    );
+    const resume = pendingSummary(sessionId, thread);
     if (!resume) {
       try {
         await send(thread);
@@ -129,7 +135,9 @@ export function createHandoffs(ctx: ChatContext) {
     if (!session) throw new Error("Unknown chat session");
     if (session.mode === "human") return false;
 
-    const { thread, source } = await postSummary(session, { note, pendingReply, labelHint, sourceOverride, pendingUserMessage });
+    const { thread, source } = await postSummary(session, {
+      note, pendingReply, labelHint, sourceOverride, pendingUserMessage, resume: pendingSummary(sessionId, session.handoff_thread),
+    });
     // The summary may have outlived the session lock and a later staff action.
     if (ctx.queue.sessionEpoch(sessionId) !== epoch) return false;
     await setMode(sessionId, "human", { channel: session.channel ?? "web", thread, source });
@@ -145,7 +153,7 @@ export function createHandoffs(ctx: ChatContext) {
     sourceOverride?: string;
     pendingUserMessage?: string;
     replace?: boolean;
-    resume?: boolean;
+    resume?: ReturnType<typeof pendingSummary>;
     exclude?: number;
   }) {
     const { note, pendingReply, labelHint, sourceOverride, pendingUserMessage } = options;
@@ -205,7 +213,19 @@ export function createHandoffs(ctx: ChatContext) {
           const postHistory = async (target: string) => {
             const pending = channel.prepareThreadReplacement?.(sessionId);
             if (pending?.size) history = history.filter(m => !pending.has(m.id));
-            await channel.post(target, body());
+            const text = body();
+            const hash = createHash("sha256").update(text).digest("hex");
+            const resume = target === session.handoff_thread ? options.resume : undefined;
+            await channel.post(target, text, {
+              skipParts: resume?.hash === hash ? resume.parts : 0,
+              onPartSent: (parts) => {
+                ctx.db.run(
+                  `UPDATE chat_sessions SET handoff_summary_hash = ?, handoff_summary_parts = ?
+                   WHERE id = ? AND handoff_thread = ? AND handoff_summary_pending = 1`,
+                  hash, parts, sessionId, target,
+                );
+              },
+            });
           };
           if (options.resume) {
             try {
@@ -232,7 +252,8 @@ export function createHandoffs(ctx: ChatContext) {
       await ctx.store.confirmSummary(sessionId, history[0].id, last);
     }
     ctx.db.run(
-      "UPDATE chat_sessions SET handoff_summary_pending = 0 WHERE id = ? AND handoff_thread = ? AND handoff_summary_pending = 1",
+      `UPDATE chat_sessions SET handoff_summary_pending = 0, handoff_summary_hash = NULL, handoff_summary_parts = 0
+       WHERE id = ? AND handoff_thread = ? AND handoff_summary_pending = 1`,
       sessionId, thread,
     );
     return { thread, source };

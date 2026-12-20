@@ -990,3 +990,45 @@ test("binding a replacement records one handoff_thread_changed event before the 
   await s.post(update);
   assert.equal(events().length, 1);
 });
+
+test("a multipart replacement summary respects nested retry_after and resumes after the posted part", async (t) => {
+  let part = 0;
+  const s = await setup(t, { respond: (method, body) => {
+    if (method !== "sendMessage") return;
+    if (body.message_thread_id === 44) return missingTopic();
+    if (++part === 2) return Response.json({ ok: false, error_code: 429, parameters: { retry_after: 60 } }, { status: 429 });
+  } });
+  const id = await s.humanSession(44, 101);
+  for (let i = 0; i < 8; i++) s.db.run(
+    "INSERT INTO chat_messages(session_id, role, content, created_at) VALUES (?, 'user', ?, ?)", id, String(i).repeat(800), Date.now(),
+  );
+  const update = s.privateMessage(9107, 101, { text: "Help" });
+  const before = Date.now();
+  await s.post(update);
+  const next = s.db.get("SELECT next_attempt_at FROM chat_telegram_inbound WHERE telegram_update_id = 9107")!;
+  assert.equal(part, 2);
+  await s.app.close();
+  const restarted = await s.start();
+  s.db.run("UPDATE chat_telegram_inbound SET next_attempt_at = 0 WHERE telegram_update_id = 9107");
+  await restarted.post(update);
+  assert.deepEqual([next.next_attempt_at >= before + 60_000, s.sent.filter(m => m.text?.includes("History")).length], [true, 1]);
+  assert.equal(s.sent.at(-1)?.text, "Customer: Help");
+});
+
+test("reopening a pending replacement excludes private forwards still scheduled for retry", async (t) => {
+  let fail = true;
+  const s = await setup(t, { respond: (method, body) => {
+    if (method !== "sendMessage") return;
+    if (body.message_thread_id === 44) return missingTopic();
+    if (fail) return temporaryFailure();
+  } });
+  await s.humanSession(44, 101);
+  const update = s.privateMessage(9108, 101, { text: "FirstHi" });
+  await s.post(update);
+  fail = false;
+  await s.post(s.topicMessage(9109, 701, { text: "/close" }));
+  await s.post(s.privateMessage(9110, 101, { text: "/human" }));
+  s.db.run("UPDATE chat_telegram_inbound SET next_attempt_at = 0 WHERE telegram_update_id = 9108");
+  await s.post(update);
+  assert.deepEqual(s.sent.filter(m => m.text?.includes("FirstHi")).map(m => m.text), ["Customer: FirstHi"]);
+});
