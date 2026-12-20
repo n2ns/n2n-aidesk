@@ -1179,3 +1179,80 @@ test("OpenAPI list returns stable parameter schemas so 1000 turns do not grow Aj
   }
   assert.ok(ajv._cache.size <= 2, `expected bounded Ajv cache, got ${ajv._cache.size}`);
 });
+
+test("MCP readResources aborts in-flight reads and starts no further reads after the first failure", async () => {
+  const resources = Array.from({ length: 20 }, (_, i) => ({ uri: `kb://${i}`, name: `entry-${i}` }));
+  const readUris: string[] = [];
+  let abortedInFlight = 0;
+  let releaseSlowReads!: () => void;
+  const slowGate = new Promise<void>((resolve) => { releaseSlowReads = resolve; });
+
+  const provider = createMcpToolProvider({
+    url: "https://example.org/mcp",
+    secret: "s",
+    fetch: async (_input, init) => {
+      if (init?.method === "GET") return new Response(null, { status: 405 });
+      const { method, id, params } = JSON.parse(String(init?.body)) as {
+        method: string;
+        id?: number;
+        params?: { protocolVersion?: string; uri?: string };
+      };
+      if (method === "notifications/initialized") return new Response(null, { status: 202 });
+      if (method === "initialize") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { protocolVersion: params?.protocolVersion, serverInfo: { name: "site", version: "1" }, capabilities: { resources: {} } },
+        });
+      }
+      if (method === "resources/list") {
+        return Response.json({ jsonrpc: "2.0", id, result: { resources } });
+      }
+      if (method === "resources/read") {
+        const uri = params?.uri ?? "";
+        readUris.push(uri);
+        if (uri === "kb://0") {
+          // Let the other initial workers start in parallel, then fail the first resource with an MCP error
+          // (non-transport failure so the shared connection stays open).
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32002, message: "Resource not found" },
+          });
+        }
+        return await new Promise<Response>((resolve, reject) => {
+          const onAbort = () => {
+            abortedInFlight++;
+            reject(init?.signal?.reason ?? new Error("aborted"));
+          };
+          if (init?.signal?.aborted) {
+            onAbort();
+            return;
+          }
+          init?.signal?.addEventListener("abort", onAbort, { once: true });
+          void slowGate.then(() => {
+            init?.signal?.removeEventListener("abort", onAbort);
+            resolve(Response.json({ jsonrpc: "2.0", id, result: { contents: [{ uri, text: `text ${uri}` }] } }));
+          });
+        });
+      }
+      return new Response(null, { status: 404 });
+    },
+  });
+
+  try {
+    await assert.rejects(
+      () => provider.readResources(AbortSignal.timeout(5000)),
+      /Resource not found/,
+    );
+    // Allow any leaked background workers a chance to issue additional reads if they were not stopped.
+    releaseSlowReads();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(abortedInFlight, 7, `expected all 7 other in-flight resource reads to be aborted, got ${abortedInFlight}`);
+    assert.equal(readUris.length, 8, `expected no new reads after first failure (8 initial workers), got ${readUris.length}`);
+  } finally {
+    releaseSlowReads();
+    await provider.close();
+  }
+});

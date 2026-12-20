@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
@@ -141,6 +142,14 @@ export function createMcpToolProvider(options: McpToolProviderOptions): McpToolP
     maxRedirects,
     fetchImpl: options.fetch,
   });
+  // StreamableHTTPClientTransport only forwards its own close signal to fetch; scope per-batch read signals here.
+  const requestSignals = new AsyncLocalStorage<AbortSignal>();
+  const scopedFetch = (input: string | URL, init?: RequestInit): Promise<Response> => {
+    const scoped = requestSignals.getStore();
+    if (!scoped) return safeFetch(input, init);
+    const combined = init?.signal ? AbortSignal.any([init.signal, scoped]) : scoped;
+    return safeFetch(input, { ...init, signal: combined });
+  };
 
   type Connection = {
     client: Client;
@@ -212,7 +221,7 @@ export function createMcpToolProvider(options: McpToolProviderOptions): McpToolP
       let pending: Promise<Connection> | null = null;
       pending = (async () => {
         const transport = new StreamableHTTPClientTransport(endpoint, {
-          fetch: safeFetch,
+          fetch: scopedFetch,
           requestInit: {
             headers: { Authorization: `Bearer ${secret}` },
           },
@@ -320,19 +329,35 @@ export function createMcpToolProvider(options: McpToolProviderOptions): McpToolP
       }
       const out: McpResource[] = new Array(listed.length);
       let next = 0;
+      const batchAbort = new AbortController();
+      const readSignal = AbortSignal.any([signal, batchAbort.signal]);
+      let firstError: unknown;
+      let failed = false;
       const worker = async () => {
-        while (next < listed.length) {
+        while (!readSignal.aborted && next < listed.length) {
           const index = next++;
           const entry = listed[index]!;
-          const read = await client.readResource({ uri: entry.uri }, { signal, timeout: timeoutMs });
-          const text = read.contents
-            .map((content) => ("text" in content && typeof content.text === "string" ? content.text : undefined))
-            .filter((t): t is string => t !== undefined)
-            .join("\n");
-          out[index] = { ...entry, text };
+          try {
+            const read = await requestSignals.run(readSignal, () =>
+              client.readResource({ uri: entry.uri }, { signal: readSignal, timeout: timeoutMs }),
+            );
+            const text = read.contents
+              .map((content) => ("text" in content && typeof content.text === "string" ? content.text : undefined))
+              .filter((t): t is string => t !== undefined)
+              .join("\n");
+            out[index] = { ...entry, text };
+          } catch (err) {
+            if (!failed) {
+              failed = true;
+              firstError = err;
+              batchAbort.abort();
+            }
+            return;
+          }
         }
       };
       await Promise.all(Array.from({ length: Math.min(READ_CONCURRENCY, listed.length) }, worker));
+      if (failed) throw firstError;
       return out;
     });
   }
