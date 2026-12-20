@@ -124,7 +124,7 @@ With `site.beforeTurnTool` and `site.afterTurnTool` in the configuration, the si
 
 ## Events
 
-With `site.eventsUrl` in the configuration, the service sends the site `session_started`, `handoff_started` and `handoff_closed` events, signed with `site.secret` (header `X-N2n-Signature`), retried with backoff. Events are ordered within each session. A failed event delays only later events of that session. See "Site Events" in the `@n2ns/aidesk-core` README for the bodies and the signature.
+With `site.eventsUrl` in the configuration, the service sends the site `session_started`, `handoff_started`, `handoff_thread_changed` (with `sessionId`, `channel` and the new `thread` when a replacement is bound) and `handoff_closed` events, signed with `site.secret` (header `X-N2n-Signature`), retried with backoff. Events are ordered within each session. A failed event delays only later events of that session. See "Site Events" in the `@n2ns/aidesk-core` README for the bodies and the signature.
 
 ## Records API
 

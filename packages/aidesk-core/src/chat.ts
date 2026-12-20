@@ -48,7 +48,7 @@ export type ChatOptions = {
   sessionLockTimeoutMs?: number;
   // defaults to console
   logger?: ChatLogger;
-  // sends the site session_started, handoff_started and handoff_closed events, signed with secret (see site-events.ts)
+  // sends the site session_started, handoff_started, handoff_thread_changed and handoff_closed events, signed with secret (see site-events.ts)
   siteEvents?: SiteEventsOptions;
   // called after each reported change is committed; a throwing handler is logged and never affects the conversation
   onEvent?: (event: ChatEvent) => void | Promise<void>;

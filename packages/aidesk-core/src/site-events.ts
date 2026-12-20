@@ -21,7 +21,7 @@ export function signSiteEvent(secret: string, body: string, t = Math.floor(Date.
 
 export type SiteEvents = ReturnType<typeof createSiteEvents>;
 
-// Sends the site the events it can link its own records to: session_started, handoff_started and handoff_closed
+// Sends the site the events it can link its own records to: session_started, handoff_started, handoff_thread_changed and handoff_closed
 // (closed by staff or handed back when idle). Each event is stored first (chat_site_events) and then POSTed as JSON,
 // in order within each session, with the X-N2n-Signature header. A failure is retried from 2 s doubling
 // to 5 min, and an event still failing after 24 h is given up.
@@ -50,6 +50,8 @@ export function createSiteEvents(db: OpenedDatabase, options: SiteEventsOptions,
         return { type: "session_started", sessionId: event.sessionId, channel: event.channel, fields: { locale: event.locale } };
       case "handoff_started":
         return { type: "handoff_started", sessionId: event.sessionId, channel: event.channel, fields: { thread: event.thread, source: event.source } };
+      case "handoff_thread_changed":
+        return { type: event.type, sessionId: event.sessionId, channel: event.channel, fields: { thread: event.thread } };
       case "handoff_closed":
         return { type: "handoff_closed", sessionId: event.sessionId, fields: { reason: event.reason ?? "staff" } };
       case "handback_idle":

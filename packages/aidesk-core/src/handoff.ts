@@ -16,7 +16,7 @@ export function createHandoffs(ctx: ChatContext) {
     addAgentReply, closeHumanSession, getSession, listHandoffMessages, setCustomerContact, setMode, setThread,
   } = ctx.store;
   const publish = ctx.live.publish;
-  // A summary may still be posting after its session lock timed out. Its thread can still roll back.
+  // A summary may still be posting after its session lock timed out.
   const replacing = new Set<string>();
 
   async function forwardToAgent(
@@ -31,22 +31,29 @@ export function createHandoffs(ctx: ChatContext) {
     if (sessionId && replacing.has(sessionId)) {
       throw Object.assign(new Error("The replacement handoff summary is still pending"), { notDelivered: true });
     }
-    try {
-      await send(thread);
-    } catch (err) {
-      if (!sessionId || !channel.isThreadMissing?.(err)) throw err;
-      let replacement: string;
+    if (!sessionId) return send(thread);
+    const resume = !!ctx.db.get(
+      "SELECT 1 FROM chat_sessions WHERE id = ? AND handoff_thread = ? AND handoff_summary_pending = 1", sessionId, thread,
+    );
+    if (!resume) {
       try {
-        const session = await getSession(sessionId);
-        if (session?.handoff_thread !== thread) throw err;
-        const summary = await postSummary(session, { replace: true, exclude: messageId });
-        replacement = summary.thread;
-      } catch (cause) {
-        // Only history was attempted. The new customer message is still safe to retry.
-        throw Object.assign(new Error("Could not restore the missing handoff thread", { cause }), { notDelivered: true });
+        await send(thread);
+        return;
+      } catch (err) {
+        if (!channel.isThreadMissing?.(err)) throw err;
       }
-      await send(replacement);
     }
+    let replacement: string;
+    try {
+      const session = await getSession(sessionId);
+      if (session?.handoff_thread !== thread) throw new Error("The handoff thread changed during replacement");
+      const summary = await postSummary(session, { replace: !resume, resume, exclude: messageId });
+      replacement = summary.thread;
+    } catch (cause) {
+      // Only history was attempted. The new customer message is still safe to retry.
+      throw Object.assign(new Error("Could not restore the missing handoff thread", { cause }), { notDelivered: true });
+    }
+    await send(replacement);
   }
 
   async function postCustomerMessage(thread: string, message: { text: string } | { place: Place }) {
@@ -138,6 +145,7 @@ export function createHandoffs(ctx: ChatContext) {
     sourceOverride?: string;
     pendingUserMessage?: string;
     replace?: boolean;
+    resume?: boolean;
     exclude?: number;
   }) {
     const { note, pendingReply, labelHint, sourceOverride, pendingUserMessage } = options;
@@ -163,7 +171,7 @@ export function createHandoffs(ctx: ChatContext) {
     const label = await plugin.handoffLabel(labelHistory, note, labelHint, { sessionId, store: ctx.store });
     const title = formatTopicTitle(session.locale, sessionId, label, session.channel);
 
-    const source = sourceOverride ?? (pendingReply || options.replace ? staff.source.system : staff.source.button);
+    const source = sourceOverride ?? (pendingReply || options.replace || options.resume ? staff.source.system : staff.source.button);
     const body = () => {
       const lines = history.flatMap((m) => [
         staff.historyLine(m.role, m.content),
@@ -181,7 +189,7 @@ export function createHandoffs(ctx: ChatContext) {
       await channel.post(thread, body());
     } else {
       let replace = options.replace;
-      if (!replace) {
+      if (!replace && !options.resume) {
         if (label) await channel.renameThread(thread, title).catch(() => {});
         try {
           await channel.post(thread, body());
@@ -190,21 +198,28 @@ export function createHandoffs(ctx: ChatContext) {
           replace = true;
         }
       }
-      if (replace) {
-        const deleted = thread;
+      if (replace || options.resume) {
         if (replacing.has(sessionId)) throw new Error("The replacement handoff summary is still pending");
         replacing.add(sessionId);
         try {
-          thread = await channel.openThread(title);
-          await setThread(sessionId, thread, deleted);
-          try {
+          const postHistory = async (target: string) => {
             const pending = channel.prepareThreadReplacement?.(sessionId);
             if (pending?.size) history = history.filter(m => !pending.has(m.id));
-            await channel.post(thread, body());
-          } catch (err) {
-            // A subsequent retry must send history before any customer message.
-            await setThread(sessionId, deleted, thread);
-            throw err;
+            await channel.post(target, body());
+          };
+          if (options.resume) {
+            try {
+              await postHistory(thread);
+            } catch (err) {
+              if (!channel.isThreadMissing?.(err)) throw err;
+              replace = true;
+            }
+          }
+          if (replace) {
+            const deleted = thread;
+            thread = await channel.openThread(title);
+            await setThread(sessionId, thread, deleted);
+            await postHistory(thread);
           }
         } finally {
           replacing.delete(sessionId);
@@ -216,6 +231,10 @@ export function createHandoffs(ctx: ChatContext) {
       recordHandoffSummaryUpTo(sessionId, last);
       await ctx.store.confirmSummary(sessionId, history[0].id, last);
     }
+    ctx.db.run(
+      "UPDATE chat_sessions SET handoff_summary_pending = 0 WHERE id = ? AND handoff_thread = ? AND handoff_summary_pending = 1",
+      sessionId, thread,
+    );
     return { thread, source };
   }
 

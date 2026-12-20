@@ -64,7 +64,7 @@ test("a core-only database can add Telegram later without replaying existing mig
   try {
     db.migrate([core]);
     assert.deepEqual(db.migrate([core, telegram]), ["0004_telegram.sql", "0005_telegram_inbound.sql"]);
-    assert.equal(db.get("PRAGMA user_version")!.user_version, 9);
+    assert.equal(db.get("PRAGMA user_version")!.user_version, 10);
     assert.deepEqual(db.migrate([core, telegram]), []);
   } finally {
     db.close();
@@ -91,11 +91,11 @@ test("upgrading legacy sessions and events installs the new schema once even wit
         db.run("INSERT INTO chat_site_events (type, payload, attempts) VALUES ('session_started', ?, 2)", JSON.stringify({ sessionId: "a" }));
         db.run("DROP TABLE aidesk_migrations");
         if (!installed) db.run("PRAGMA user_version = 10");
-        assert.deepEqual(db.migrate(installed ? [core] : [core, custom]), ["0007_tool_results.sql", "0008_site_events_session.sql", "0009_session_idle.sql"]);
+        assert.deepEqual(db.migrate(installed ? [core] : [core, custom]), ["0007_tool_results.sql", "0008_site_events_session.sql", "0009_session_idle.sql", "0010_pending_summary.sql"]);
         assert.equal(db.get("SELECT idle_minutes FROM chat_sessions WHERE id = 'a'")?.idle_minutes, null);
         assert.equal(db.get("SELECT attempts FROM chat_site_events WHERE status = 'pending'")?.attempts, 2);
         assert.deepEqual(db.migrate([core, telegram]), installed ? [] : ["0004_telegram.sql", "0005_telegram_inbound.sql"]);
-        assert.equal(db.get("PRAGMA user_version")!.user_version, installed ? 9 : 10);
+        assert.equal(db.get("PRAGMA user_version")!.user_version, 10);
         assert.deepEqual(db.migrate([core, telegram]), []);
       } finally {
         db.close();

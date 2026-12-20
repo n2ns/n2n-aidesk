@@ -72,7 +72,8 @@
     "./migrations/0006_site_events.sql": "./migrations/0006_site_events.sql",
     "./migrations/0007_tool_results.sql": "./migrations/0007_tool_results.sql",
     "./migrations/0008_site_events_session.sql": "./migrations/0008_site_events_session.sql",
-    "./migrations/0009_session_idle.sql": "./migrations/0009_session_idle.sql"
+    "./migrations/0009_session_idle.sql": "./migrations/0009_session_idle.sql",
+    "./migrations/0010_pending_summary.sql": "./migrations/0010_pending_summary.sql"
   },
   "scripts": {
     "build": "tsc",

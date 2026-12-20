@@ -42,6 +42,11 @@ const GROUP_ANONYMOUS_BOT_ID = 1087968824;
 const MAX_CHARS = 1000;
 
 // True when text contains Latin letters and no letters from any other script (for example a Latin place name).
+function telegramError(err: unknown): TelegramApiError | undefined {
+  return err instanceof TelegramApiError ? err
+    : err instanceof Error && err.cause instanceof TelegramApiError ? err.cause : undefined;
+}
+
 function isLatinOnly(text: string): boolean {
   return /\p{Script=Latin}/u.test(text) && !/(?!\p{Script=Latin})\p{L}/u.test(text);
 }
@@ -423,11 +428,24 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
         }
       };
 
-      const forwardPayloadToStaff = (payload: { text: string } | { place: Place }, thread: string) =>
-        forwardToAgent(thread, payload, session.id, userMessageId ?? undefined, async (target) => {
-          if (target !== thread) sentParts = 0;
-          await sendPayloadToStaff(payload, target);
-        });
+      const forwardPayloadToStaff = async (payload: { text: string } | { place: Place }, thread: string) => {
+        try {
+          await forwardToAgent(thread, payload, session.id, userMessageId ?? undefined, async (target) => {
+            if (target !== thread) sentParts = 0;
+            await sendPayloadToStaff(payload, target);
+          });
+          return true;
+        } catch (err) {
+          const api = telegramError(err);
+          if (api?.method !== "createForumTopic" || !api.notDelivered || api.httpStatus === 429 || api.errorCode === 429) throw err;
+          const result = await ctx.store.closeHumanSession(session.id, "unreachable", thread);
+          if (!result) throw err;
+          if (result.closed) publish(session.id, { type: "mode", mode: "ai" });
+          sentParts = 0;
+          await sendReplyAndComplete(botTexts.unavailable[language]);
+          return false;
+        }
+      };
 
       const forwardAndComplete = async (payload: { text: string } | { place: Place }, storedText: string) => {
         const thread = await resolveHandoffThread();
@@ -441,7 +459,7 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
         if (userMessageId === null) {
           userMessageId = await addCustomerTelegramUserMessage(session.id, updateId, storedText);
         }
-        await forwardPayloadToStaff(payload, thread);
+        if (!await forwardPayloadToStaff(payload, thread)) return;
         await completeCustomerTelegramUpdate(updateId);
       };
 
@@ -472,7 +490,7 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
         if (!transitioned && humanNote && !coveredBySummary) {
           const thread = await resolveHandoffThread();
           if (!thread) throw new Error("Cannot forward message: session has no handoff thread");
-          await forwardPayloadToStaff({ text: humanNote }, thread);
+          if (!await forwardPayloadToStaff({ text: humanNote }, thread)) return;
         }
         await markCustomerTelegramHandoffDone(updateId);
         sentParts = 0;
@@ -720,7 +738,7 @@ export function webhookFor(chat: object, telegramSettings: TelegramChatSettings)
           return;
         }
         // Telegram's retry_after of a 429 replaces the backoff, as in the core outbox
-        const retryAfter = err instanceof TelegramApiError ? err.retryAfter : undefined;
+        const retryAfter = telegramError(err)?.retryAfter;
         const delay = typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter > 0
           ? retryAfter * 1000
           : Math.min(BASE_DELAY_MS * 2 ** Math.max(0, claimed.attempts - 1), MAX_DELAY_MS);

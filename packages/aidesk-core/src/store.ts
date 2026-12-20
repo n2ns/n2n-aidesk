@@ -142,13 +142,13 @@ export function createStore(db: ChatDatabase, hooks: { bumpSessionEpoch(sessionI
   }
 
   // Staff closes require a thread. Startup also recovers sessions with a missing thread.
-  // Returns null if the session does not exist, or { closed, hasThread } otherwise.
-  async function closeHumanSession(id: string, reason?: "disabled" | "unreachable"): Promise<{ closed: boolean; hasThread: boolean; channel: Channel } | null> {
+  // Returns null if the session is missing or the expected thread changed, or { closed, hasThread } otherwise.
+  async function closeHumanSession(id: string, reason?: "disabled" | "unreachable", expectedThread?: string): Promise<{ closed: boolean; hasThread: boolean; channel: Channel } | null> {
     const row = db.transaction(() => {
       const target = db.get<{ mode: Mode; handoff_thread: string | null; channel: Channel }>(
         "SELECT mode, handoff_thread, channel FROM chat_sessions WHERE id = ?", id,
       );
-      if (!target) return null;
+      if (!target || (expectedThread !== undefined && target.handoff_thread !== expectedThread)) return null;
       const closed = target.mode === "human" && (target.handoff_thread !== null || reason !== undefined);
       if (closed) {
         db.run(
@@ -296,10 +296,17 @@ export function createStore(db: ChatDatabase, hooks: { bumpSessionEpoch(sessionI
 
   async function setThread(id: string, thread: string, expected?: string) {
     if (expected === undefined) {
-      db.run("UPDATE chat_sessions SET handoff_thread = ? WHERE id = ?", thread, id);
-    } else if (!db.run("UPDATE chat_sessions SET handoff_thread = ? WHERE id = ? AND handoff_thread = ?", thread, id, expected).changes) {
-      throw new Error("The handoff thread changed during replacement");
+      db.run("UPDATE chat_sessions SET handoff_thread = ?, handoff_summary_pending = 0 WHERE id = ?", thread, id);
+      return;
     }
+    db.transaction(() => {
+      const row = db.get<{ channel: Channel }>(
+        `UPDATE chat_sessions SET handoff_thread = ?, handoff_summary_pending = 1
+         WHERE id = ? AND handoff_thread = ? RETURNING channel`, thread, id, expected,
+      );
+      if (!row) throw new Error("The handoff thread changed during replacement");
+      hooks.emit({ type: "handoff_thread_changed", sessionId: id, channel: row.channel, thread });
+    });
   }
 
   async function addMessage(

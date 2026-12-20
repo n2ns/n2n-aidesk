@@ -280,10 +280,17 @@ export function createTelegramStore(db: ChatDatabase, hooks: { bumpSessionEpoch(
 
   // Returns true when this call marked the update failed.
   async function failInbound(updateId: number, error: string) {
-    return db.run(
-      "UPDATE chat_telegram_inbound SET status = 'failed', last_error = ? WHERE telegram_update_id = ? AND status = 'pending'",
-      error, updateId,
-    ).changes === 1;
+    return db.transaction(() => {
+      const failed = db.run(
+        "UPDATE chat_telegram_inbound SET status = 'failed', last_error = ? WHERE telegram_update_id = ? AND status = 'pending'",
+        error, updateId,
+      ).changes === 1;
+      if (failed) db.run(
+        "UPDATE chat_telegram_customer_updates SET status = 'failed' WHERE telegram_update_id = ? AND status = 'processing'",
+        updateId,
+      );
+      return failed;
+    });
   }
 
   return {

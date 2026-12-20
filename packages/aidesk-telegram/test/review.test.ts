@@ -825,6 +825,7 @@ const missingTopic = () => Response.json(
 const temporaryFailure = () => Response.json({ ok: false, error_code: 503 }, { status: 503 });
 
 test("a late failed summary cannot strand a second web message on an unmapped topic", async (t) => {
+  let failFirst = true;
   const blocked = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const s = await setup(t, {
@@ -832,7 +833,8 @@ test("a late failed summary cannot strand a second web message on an unmapped to
     respond: async (method, body) => {
       if (method !== "sendMessage") return;
       if (body.message_thread_id === 44) return missingTopic();
-      if (body.message_thread_id === 701 && body.text.includes("History")) {
+      if (failFirst && body.message_thread_id === 701 && body.text.includes("History")) {
+        failFirst = false;
         blocked.resolve();
         await release.promise;
         return temporaryFailure();
@@ -857,7 +859,7 @@ test("a late failed summary cannot strand a second web message on an unmapped to
   }
   assert.equal((await send("Second")).statusCode, 200);
   const thread = (await s.chat.store.getSession(id))!.handoff_thread!;
-  assert.equal(thread, `${SUPPORT}:702`);
+  assert.equal(thread, `${SUPPORT}:701`);
   assert.equal((await s.chat.agentReply(thread, "Reply")).kind, "stored");
 });
 
@@ -896,4 +898,94 @@ test("a pending Telegram forward reaches a replacement topic just once", async (
   s.db.run("UPDATE chat_telegram_inbound SET next_attempt_at = ? WHERE telegram_update_id = 8507", Date.now());
   await s.post(first);
   assert.equal(s.sent.filter(m => m.text?.includes("First")).length, 1);
+});
+
+test("replacement retries keep one bound topic and resume the summary across restarts", async (t) => {
+  let failures = 3;
+  const s = await setup(t, {
+    respond: (method, body) => {
+      if (method !== "sendMessage") return;
+      if (body.message_thread_id === 44) return missingTopic();
+      if (body.text.includes("History") && failures-- > 0) return temporaryFailure();
+    },
+  });
+  const id = await s.humanSession(44, 101);
+  const update = s.privateMessage(9101, 101, { text: "Help" });
+  await s.post(update);
+  const thread = `${SUPPORT}:701`;
+  assert.equal(await s.chat.store.sessionIdByThread(thread), id);
+  await s.app.close();
+  const next = await s.start();
+  for (let i = 0; i < 3; i++) {
+    s.db.run("UPDATE chat_telegram_inbound SET next_attempt_at = 0 WHERE telegram_update_id = 9101");
+    await next.post(update);
+  }
+  assert.deepEqual(s.sent.map(m => m.method), ["createForumTopic", "sendMessage", "sendMessage"]);
+  assert.match(s.sent[1].text!, /History/);
+  assert.equal(s.sent[2].text, "Customer: Help");
+  assert.equal(await next.chat.store.sessionIdByThread(thread), id);
+});
+
+test("a wrapped topic creation rate limit respects Telegram retry_after", async (t) => {
+  const s = await setup(t, { respond: (method, body) => {
+    if (method === "sendMessage" && body.message_thread_id === 44) return missingTopic();
+    if (method === "createForumTopic") return Response.json({ ok: false, error_code: 429, parameters: { retry_after: 60 } }, { status: 429 });
+  } });
+  const id = await s.humanSession(44, 101);
+  const before = Date.now();
+  await s.post(s.privateMessage(9102, 101, { text: "Help" }));
+  assert.equal(await s.modeOf(id), "human");
+  assert.ok(s.db.get("SELECT next_attempt_at FROM chat_telegram_inbound WHERE telegram_update_id = 9102")!.next_attempt_at >= before + 60_000);
+});
+
+test("a refused replacement topic returns the private customer to AI with an unavailable notice", async (t) => {
+  const s = await setup(t, { respond: (method, body) => {
+    if (method === "sendMessage" && body.message_thread_id === 44) return missingTopic();
+    if (method === "createForumTopic") return Response.json({ ok: false, error_code: 403 }, { status: 403 });
+  } });
+  const id = await s.humanSession(44, 101);
+  await s.post(s.privateMessage(9103, 101, { text: "Help" }));
+  assert.equal(await s.modeOf(id), "ai");
+  assert.deepEqual(s.sent.map(m => [m.chatId, m.text]), [[101, TELEGRAM_BOT_TEXTS.unavailable.en]]);
+  assert.equal(s.db.get("SELECT status FROM chat_telegram_inbound WHERE telegram_update_id = 9103")?.status, "done");
+});
+
+test("an abandoned private forward is included in the next replacement summary", async (t) => {
+  let deleted = false;
+  const s = await setup(t, { respond: (method, body) => {
+    if (method === "sendMessage" && body.message_thread_id === 44) return deleted ? missingTopic() : temporaryFailure();
+  } });
+  await s.humanSession(44, 101);
+  const update = s.privateMessage(9104, 101, { text: "Earlier question" });
+  await s.post(update);
+  s.db.run("UPDATE chat_telegram_inbound SET created_at = 1, next_attempt_at = 0 WHERE telegram_update_id = 9104");
+  await s.post(update);
+  assert.equal(s.db.get("SELECT status FROM chat_telegram_customer_updates WHERE telegram_update_id = 9104")?.status, "failed");
+  deleted = true;
+  await s.post(s.privateMessage(9105, 101, { text: "New question" }));
+  assert.match(s.sent.at(-2)!.text!, /Earlier question/);
+});
+
+test("binding a replacement records one handoff_thread_changed event before the summary succeeds", async (t) => {
+  let fail = true;
+  const s = await setup(t, {
+    chatOptions: { siteEvents: { url: "https://site.invalid/events", secret: "test" } },
+    respond: (method, body) => {
+      if (method === "events") return new Response(null, { status: 204 });
+      if (method !== "sendMessage") return;
+      if (body.message_thread_id === 44) return missingTopic();
+      if (fail) return temporaryFailure();
+    },
+  });
+  const id = await s.humanSession(44, 101);
+  const update = s.privateMessage(9106, 101, { text: "Hello" });
+  await s.post(update);
+  const events = () => s.db.all("SELECT payload FROM chat_site_events WHERE type = 'handoff_thread_changed'");
+  assert.equal(events().length, 1);
+  const event = JSON.parse(events()[0].payload);
+  assert.deepEqual([event.sessionId, event.channel, event.thread], [id, "telegram", `${SUPPORT}:701`]);
+  fail = false;
+  s.db.run("UPDATE chat_telegram_inbound SET next_attempt_at = 0 WHERE telegram_update_id = 9106");
+  await s.post(update);
+  assert.equal(events().length, 1);
 });

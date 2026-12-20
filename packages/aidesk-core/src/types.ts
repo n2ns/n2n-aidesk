@@ -102,6 +102,7 @@ export type ChatEvent =
     latencyMs: number;
   }
   | { type: "handoff_started"; sessionId: string; channel: string; thread: string; source: string }
+  | { type: "handoff_thread_changed"; sessionId: string; channel: string; thread: string }
   | { type: "handoff_closed"; sessionId: string; reason?: "disabled" | "unreachable" }
   | { type: "handback_idle"; sessionId: string; idleMinutes: number }
   | { type: "agent_reply_delivered"; sessionId: string; channel: string; messageId: number }
