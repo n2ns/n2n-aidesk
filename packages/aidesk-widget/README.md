@@ -30,7 +30,7 @@ export function SupportChat() {
 | Prop | Required | Description |
 | --- | --- | --- |
 | `apiUrl` | Yes | Base URL of the chat API (the widget calls `/chat`, `/chat/handoff`, `/chat/:id/messages`, `/chat/:id/events`) |
-| `locale` | Yes | Active UI locale code sent with each request; also selects the built-in string preset (`zh` for `zh` / `zh-*`, `en` otherwise) |
+| `locale` | No | Preferred language for the UI, chat and handoff. The widget matches it against `GET /chat/config` locales by full tag, base language, then another variant of the same language. It defaults to the first configured locale. The first send waits up to five seconds for configuration before using the supplied locale or `en`. A later response still updates the controls and the language for subsequent requests |
 | `strings` | No | Partial or full `ChatStrings` override (`Partial<ChatStrings>`) merged over the built-in preset for `locale`: `open`, `openUnread(count)`, `close`, `title`, `sub`, `subHuman`, `greeting`, `placeholder`, `send`, `typing`, `error`, `note`, `human`, `humanJoined`, `humanEnded`, `agent`, `humanError`, `humanUnavailable`, and location strings (`sendLocation`, `myLocation`, `locating`, `locationDenied`, `locationTimeout`, `locationUnavailable`, `locationUnsupported`) |
 | `assistantName` | No | Assistant display name interpolated into the built-in preset strings (`title`, `greeting`, `error`, `note`, `humanEnded`); defaults to `"Online Support"` (`en`) or `"在线客服"` (`zh`) |
 | `storageKey` | No | Browser storage key (also used for cross-tab locking), defaults to `"chat-widget"`. Each widget instance on the same origin must pass its own distinct `storageKey` so separate widgets do not share or overwrite each other's session state |
@@ -43,6 +43,8 @@ export function SupportChat() {
 | `icons` | No | Custom icon overrides `{ chat?, pin?, send?, close? }` |
 | `children` | No | React nodes or render prop `(headerLauncher) => ReactNode` to mount the unread-badge launcher inside a site header |
 
+Changing `storageKey` or `apiUrl` remounts the chat and clears the draft. The widget only restores conversations for the current API. Older records without an API URL are associated with the first API that reads them. Use distinct keys to preserve separate histories when switching services.
+
 ### Analytics Events (`onEvent`)
 
 `onEvent(event, data?)` is called for the following events:
@@ -54,10 +56,12 @@ export function SupportChat() {
 
 ### Storage and Expiration
 
-- Transcript state (`sessionId`, `msgs`, `mode`, `started`, `seen`, `everHuman`, `rev`, `syncedMaxId`) is persisted in `localStorage` under `storageKey` (default `"chat-widget"`).
+- Transcript state (`apiUrl`, `sessionId`, `msgs`, `mode`, `started`, `seen`, `everHuman`, `rev`, `syncedMaxId`) is persisted in `localStorage` under `storageKey` (default `"chat-widget"`).
 - **365-day expiration**: on read, messages whose timestamp (`at`) is older than **365 days** are dropped. If all saved messages have expired, the `storageKey` entry is removed and a fresh session starts next time the visitor writes.
 - Legacy `sessionStorage` transcripts stored under `storageKey` are migrated into `localStorage` when the visitor opens the chat and `localStorage` is empty.
 - Cross-tab updates are serialized with `navigator.locks` (when supported) and synchronized through browser `storage` events. If browser storage is unavailable or full, the active chat stays usable in memory.
+- Session and message IDs use `crypto.randomUUID()` or UUIDv4 generated with `crypto.getRandomValues()` when the former is unavailable.
+- The browser handles ordinary SSE reconnects. If the stream closes permanently (for example, after a 429 or 503), the widget opens a replacement from the latest saved cursor. Retries start after 3 seconds and double up to a minute. Hiding or unmounting the widget cancels pending retries.
 
 ### Responsive Layout and Breakpoints
 

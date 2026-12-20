@@ -38,7 +38,7 @@ function resolveStorageKey(storageKey?: string): string {
 
 // Mounts ChatWidget inside an isolated Shadow DOM container so styles never leak to or from the host page.
 export function mount(options: ChatEmbedOptions): MountedChat {
-  if (!options.apiUrl) {
+  if (!options.apiUrl?.trim()) {
     throw new Error("N2nAidesk.mount requires apiUrl");
   }
   const container = options.target ?? document.body;
@@ -53,7 +53,6 @@ export function mount(options: ChatEmbedOptions): MountedChat {
       `N2nAidesk: storageKey "${activeKey}" is already mounted; pass a distinct storageKey to mount another instance`,
     );
   }
-  state.activeStorageKeys.add(activeKey);
 
   let currentOptions: ChatEmbedOptions = {
     ...options,
@@ -70,30 +69,39 @@ export function mount(options: ChatEmbedOptions): MountedChat {
   const mountNode = document.createElement("div");
   mountNode.className = "n2n-aidesk-root";
   shadowRoot.append(styleEl, mountNode);
-  container.append(host);
-
-  let root: Root | null = createRoot(mountNode);
-  root.render(createElement(ChatWidget, toWidgetProps(currentOptions)));
+  let root: Root | null = null;
+  state.activeStorageKeys.add(activeKey);
+  try {
+    container.append(host);
+    root = createRoot(mountNode);
+    root.render(createElement(ChatWidget, toWidgetProps(currentOptions)));
+  } catch (error) {
+    state.activeStorageKeys.delete(activeKey);
+    host.remove();
+    root?.unmount();
+    throw error;
+  }
 
   const handle: MountedChat = {
     host,
     shadowRoot,
     update(next: Partial<ChatEmbedOptions>) {
       if (!root) return;
-      if (next.storageKey !== undefined) {
-        const nextKey = resolveStorageKey(next.storageKey);
-        if (nextKey !== activeKey) {
-          if (state.activeStorageKeys.has(nextKey)) {
-            throw new Error(
-              `N2nAidesk: storageKey "${nextKey}" is already mounted; pass a distinct storageKey`,
-            );
-          }
-          state.activeStorageKeys.delete(activeKey);
-          state.activeStorageKeys.add(nextKey);
-          activeKey = nextKey;
-        }
+      const nextKey = next.storageKey === undefined ? activeKey : resolveStorageKey(next.storageKey);
+      const updated = { ...currentOptions, ...next, storageKey: nextKey };
+      if (!updated.apiUrl?.trim()) throw new Error("N2nAidesk.update requires apiUrl");
+      if (nextKey !== activeKey && state.activeStorageKeys.has(nextKey)) {
+        throw new Error(
+          `N2nAidesk: storageKey "${nextKey}" is already mounted; pass a distinct storageKey`,
+        );
       }
-      currentOptions = { ...currentOptions, ...next, storageKey: activeKey };
+      if (next.target && next.target !== host.parentElement) next.target.append(host);
+      if (nextKey !== activeKey) {
+        state.activeStorageKeys.delete(activeKey);
+        state.activeStorageKeys.add(nextKey);
+        activeKey = nextKey;
+      }
+      currentOptions = updated;
       styleEl.textContent = composeShadowCss(currentOptions.theme, currentOptions.css);
       root.render(createElement(ChatWidget, toWidgetProps(currentOptions)));
     },

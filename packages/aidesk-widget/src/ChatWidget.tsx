@@ -85,21 +85,34 @@ export type ChatWidgetProps = {
   children?: ReactNode | ((headerLauncher: ReactNode) => ReactNode);
 };
 
+function newId(): string {
+  if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
+}
+
+function isJson(response: Response) {
+  return response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase() === "application/json";
+}
+
 async function chatLimitMessage(response: Response) {
-  if (response.status !== 429 || !response.headers.get("content-type")?.startsWith("application/json")) return null;
+  if (response.status !== 429 || !isJson(response)) return null;
   const { code, message } = await response.json();
   return code === "chat_rate_limit" && typeof message === "string" ? message : null;
 }
 
 // aidesk-core could not tell whether staff received the message: a resend must not reuse its clientMessageId
 async function deliveryUnknown(response: Response) {
-  if (!response.headers.get("content-type")?.startsWith("application/json")) return false;
+  if (!isJson(response)) return false;
   const body = await response.json().catch(() => null);
   return body?.code === "chat_delivery_unknown";
 }
 
 async function isHandoffUnavailable(response: Response) {
-  if (response.status !== 409 || !response.headers.get("content-type")?.startsWith("application/json")) return false;
+  if (response.status !== 409 || !isJson(response)) return false;
   const body = await response.json().catch(() => null);
   return body?.code === "chat_handoff_unavailable";
 }
@@ -140,7 +153,7 @@ type Msg = {
 // everHuman: true once the conversation has ever been handed to a human, so page loads can check for late replies
 // rev: persisted cross-tab revision incremented on message/mode mutations so stale GET /messages never overwrites another tab's write
 // syncedMaxId: highest DB message id seen from GET /chat/:id/messages, used to ignore older truncated agent replies and bound SSE ?after=
-type Saved = { sessionId: string; msgs: Msg[]; mode: Mode; started: boolean; seen?: number; everHuman?: boolean; rev?: number; syncedMaxId?: number };
+type Saved = { apiUrl?: string; sessionId: string; msgs: Msg[]; mode: Mode; started: boolean; seen?: number; everHuman?: boolean; rev?: number; syncedMaxId?: number };
 
 const newestReply = (msgs: Msg[]) => msgs.reduce((max, m) => (m.role === "agent" ? Math.max(max, m.id ?? 0) : max), 0);
 const wasEverHuman = (saved: Saved) => Boolean(saved.everHuman || saved.mode === "human" || saved.msgs.some((m) => m.role === "agent" || m.role === "notice"));
@@ -250,7 +263,7 @@ function onVisibility(change: () => void) {
 }
 const pageVisible = () => document.visibilityState === "visible";
 
-function readSaved(storage: "localStorage" | "sessionStorage", storageKey: string) {
+function readSaved(storage: "localStorage" | "sessionStorage", storageKey: string, apiUrl: string) {
   let raw: string | null;
   try {
     raw = window[storage].getItem(storageKey);
@@ -260,14 +273,16 @@ function readSaved(storage: "localStorage" | "sessionStorage", storageKey: strin
   try {
     const saved = JSON.parse(raw ?? "null") as Saved | null;
     if (!saved?.sessionId || !Array.isArray(saved.msgs)) return null;
+    if (saved.apiUrl !== undefined && saved.apiUrl !== apiUrl) return null;
     const now = Date.now();
     const fresh = saved.msgs.filter((m) => (m.at ?? now) >= now - 365 * 86400_000);
     if (saved.msgs.length && !fresh.length) {
       window[storage].removeItem(storageKey);
       return null;
     }
-    // Older clients did not timestamp messages. Date these once on first read.
-    if (fresh.length !== saved.msgs.length || fresh.some((m) => !m.at)) {
+    // Bind legacy conversations to the first API that reads them and date untimed messages.
+    if (saved.apiUrl === undefined || fresh.length !== saved.msgs.length || fresh.some((m) => !m.at)) {
+      saved.apiUrl = apiUrl;
       saved.msgs = fresh.map((m) => ({ ...m, at: m.at ?? now }));
       try { window[storage].setItem(storageKey, JSON.stringify(saved)); } catch {}
     }
@@ -318,7 +333,23 @@ function DefaultCloseIcon() {
   );
 }
 
-export function ChatWidget({
+function supportedLocale(locale?: string, locales?: string[]) {
+  const preferred = locale?.trim();
+  if (!locales?.length) return preferred || "en";
+  if (!preferred) return locales[0];
+  const requested = preferred.toLowerCase().replaceAll("_", "-");
+  const base = requested.split("-")[0];
+  const normalized = locales.map(l => l.toLowerCase().replaceAll("_", "-"));
+  return locales[normalized.indexOf(requested)] ?? locales[normalized.indexOf(base)] ??
+    locales[normalized.findIndex(l => l.split("-")[0] === base)] ?? locales[0];
+}
+
+export function ChatWidget(props: ChatWidgetProps) {
+  const key = JSON.stringify([props.apiUrl.replace(/\/+$/, ""), props.storageKey ?? DEFAULT_STORAGE_KEY]);
+  return <ChatSession key={key} {...props} />;
+}
+
+function ChatSession({
   apiUrl,
   locale,
   strings: stringOverrides,
@@ -336,28 +367,45 @@ export function ChatWidget({
   const baseApiUrl = apiUrl.replace(/\/+$/, "");
   const [serverConfig, setServerConfig] = useState<ChatServerConfig | null>(null);
 
+  const configRequest = useRef<Promise<ChatServerConfig | null> | null>(null);
+
   useEffect(() => {
-    if (hidden || !baseApiUrl) return;
+    if (hidden) return;
     const controller = new AbortController();
+    // Bound the first send's wait, but still apply settings that arrive later.
+    let timeout: ReturnType<typeof setTimeout>;
+    const deadline = new Promise<null>((resolve) => {
+      timeout = setTimeout(() => resolve(null), 5000);
+    });
     let active = true;
-    void fetch(`${baseApiUrl}/chat/config`, { signal: controller.signal })
+    const request = fetch(`${baseApiUrl}/chat/config`, { signal: controller.signal })
       .then(async (res) => {
-        if (!res.ok || !res.headers.get("content-type")?.includes("application/json")) return null;
+        if (!res.ok || !isJson(res)) return null;
         return parseServerConfig(await res.json());
       })
       .then((parsed) => {
-        if (active && parsed) setServerConfig(parsed);
+        if (active && parsed) {
+          // Pending location callbacks can still hold the pre-config render.
+          configRequest.current = Promise.resolve(parsed);
+          setServerConfig(parsed);
+        }
+        return parsed;
       })
       .catch(() => {
         // Older backends without GET /chat/config keep working with explicit props and defaults.
-      });
+        return null;
+      })
+      .finally(() => clearTimeout(timeout));
+    configRequest.current = Promise.race([request, deadline]);
     return () => {
+      clearTimeout(timeout);
       active = false;
       controller.abort();
     };
   }, [baseApiUrl, hidden]);
 
-  const effectiveLocale = locale?.trim() || serverConfig?.locales?.[0] || "en";
+  const effectiveLocale = supportedLocale(locale, serverConfig?.locales);
+  const requestLocale = async () => supportedLocale(locale, (await configRequest.current)?.locales ?? serverConfig?.locales);
   const effectiveEnableHandoff = enableHandoff !== undefined ? enableHandoff : (serverConfig?.enableHandoff ?? true);
   const serverActions = resolveServerActions(serverConfig?.actions, effectiveLocale, serverConfig?.locales);
   const resolvedActions: Record<string, ChatActionConfig> | undefined =
@@ -409,12 +457,12 @@ export function ChatWidget({
   }, []);
 
   const latestConversation = useCallback(() => {
-    const stored = readSaved("localStorage", storageKey);
+    const stored = readSaved("localStorage", storageKey, baseApiUrl);
     return memoryOnly.current || stored === undefined ? conversationRef.current : stored;
-  }, [storageKey]);
+  }, [storageKey, baseApiUrl]);
 
   const saveConversation = useCallback((saved: Saved) => {
-    saved = { ...saved, msgs: saved.msgs.map((m) => m.at ? m : { ...m, at: Date.now() }) };
+    saved = { ...saved, apiUrl: baseApiUrl, msgs: saved.msgs.map((m) => m.at ? m : { ...m, at: Date.now() }) };
     try {
       localStorage.setItem(storageKey, JSON.stringify(saved));
       memoryOnly.current = false;
@@ -423,7 +471,7 @@ export function ChatWidget({
       memoryOnly.current = true;
     }
     showConversation(saved);
-  }, [showConversation, storageKey]);
+  }, [showConversation, storageKey, baseApiUrl]);
 
   const syncFromServer = useCallback(async (id: string, onlyIfHumanOrUnread = false) => {
     const startedSeq = mutationSeq.current;
@@ -530,7 +578,7 @@ export function ChatWidget({
     onEvent?.("chat_open");
     void withChatLock(storageKey, () => {
       const saved = latestConversation();
-      const legacy = readSaved("sessionStorage", storageKey);
+      const legacy = readSaved("sessionStorage", storageKey, baseApiUrl);
       let active = saved;
       if (!saved && legacy && (legacy.started || legacy.msgs.some((message) => !message.pending))) {
         active = { ...legacy, msgs: legacy.msgs.filter((message) => !message.pending) };
@@ -551,7 +599,7 @@ export function ChatWidget({
     }
 
     // Merely opening the chat should not replace a conversation a legacy tab can still restore.
-    const created: Saved = { sessionId: crypto.randomUUID(), msgs: [], mode: "ai", started: false };
+    const created: Saved = { sessionId: newId(), msgs: [], mode: "ai", started: false };
     saveConversation(created);
     return created;
   });
@@ -616,25 +664,44 @@ export function ChatWidget({
   // replies from the support team and mode changes arrive as server-sent events
   useEffect(() => {
     if (hidden || !started || !sessionId) return;
-    const afterId = Math.max(
-      conversationRef.current?.msgs.reduce((max, m) => m.role === "agent" ? Math.max(max, m.id ?? 0) : max, 0) ?? 0,
-      conversationRef.current?.seen ?? 0,
-      conversationRef.current?.syncedMaxId ?? 0,
-    );
-    const events = new EventSource(`${baseApiUrl}/chat/${sessionId}/events?after=${afterId}`);
-    events.addEventListener("mode", (e) => {
-      const { mode: targetMode } = JSON.parse(e.data);
-      void remember(sessionId, (saved) => withMode(saved, targetMode));
-    });
-    events.addEventListener("message", (e) => {
-      const id = Number(e.lastEventId);
-      const { content } = JSON.parse(e.data);
-      void remember(sessionId, (saved) =>
-        id <= (saved.syncedMaxId ?? 0) || saved.msgs.some((message) => message.role === "agent" && message.id === id)
-          ? saved
-          : { ...saved, msgs: [...saved.msgs, { role: "agent", content, id }] });
-    });
-    return () => events.close();
+    let events: EventSource;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let delay = 3000;
+    let disposed = false;
+    const connect = () => {
+      retryTimer = undefined;
+      const afterId = Math.max(
+        conversationRef.current?.msgs.reduce((max, m) => m.role === "agent" ? Math.max(max, m.id ?? 0) : max, 0) ?? 0,
+        conversationRef.current?.seen ?? 0,
+        conversationRef.current?.syncedMaxId ?? 0,
+      );
+      events = new EventSource(`${baseApiUrl}/chat/${sessionId}/events?after=${afterId}`);
+      events.addEventListener("mode", (e) => {
+        const { mode: targetMode } = JSON.parse(e.data);
+        void remember(sessionId, (saved) => withMode(saved, targetMode));
+      });
+      events.addEventListener("message", (e) => {
+        const id = Number(e.lastEventId);
+        const { content } = JSON.parse(e.data);
+        void remember(sessionId, (saved) =>
+          id <= (saved.syncedMaxId ?? 0) || saved.msgs.some((message) => message.role === "agent" && message.id === id)
+            ? saved
+            : { ...saved, msgs: [...saved.msgs, { role: "agent", content, id }] });
+      });
+      events.addEventListener("open", () => { delay = 3000; });
+      events.addEventListener("error", () => {
+        // CONNECTING already retries natively. An HTTP rejection can leave the source CLOSED.
+        if (disposed || events.readyState !== EventSource.CLOSED || retryTimer !== undefined) return;
+        retryTimer = setTimeout(connect, delay);
+        delay = Math.min(delay * 2, 60_000);
+      });
+    };
+    connect();
+    return () => {
+      disposed = true;
+      clearTimeout(retryTimer);
+      events.close();
+    };
   }, [baseApiUrl, hidden, started, sessionId, remember, withMode]);
 
   useEffect(() => {
@@ -741,7 +808,7 @@ export function ChatWidget({
     }
     const typed = !location && !review;
     const retried = typed && retry.current?.sessionId === activeSessionId && retry.current.text === text ? retry.current.id : null;
-    const clientMessageId = retried ?? crypto.randomUUID();
+    const clientMessageId = retried ?? newId();
     // a location share or action button in between leaves the typed message's retry in place
     if (typed) retry.current = null;
     const keepForRetry = () => {
@@ -770,7 +837,7 @@ export function ChatWidget({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           sessionId: activeSessionId,
-          locale: effectiveLocale,
+          locale: await requestLocale(),
           clientMessageId,
           // the support team's replies count as the service side, so the AI knows what they said;
           // the API caps every message at MAX_CHARS, so long replies are cut and the chat can go on
@@ -803,7 +870,7 @@ export function ChatWidget({
         return { ...saved, started: true, msgs: updatedMsgs };
       });
       accepted = true;
-      if (res.headers.get("content-type")?.startsWith("application/json")) {
+      if (isJson(res)) {
         const { mode: targetMode } = await res.json();
         await remember(activeSessionId, (saved) => withMode(saved, targetMode));
         return;
@@ -874,7 +941,7 @@ export function ChatWidget({
       const res = await fetch(`${baseApiUrl}/chat/handoff`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sessionId: activeSessionId, locale: effectiveLocale }),
+        body: JSON.stringify({ sessionId: activeSessionId, locale: await requestLocale() }),
       });
       const limit = await chatLimitMessage(res);
       if (limit) {
@@ -892,7 +959,7 @@ export function ChatWidget({
         await remember(activeSessionId, (saved) => ({
           ...saved,
           started: true,
-          msgs: [...saved.msgs, { role: "assistant", content: data.prompt!, turnId: crypto.randomUUID() }],
+          msgs: [...saved.msgs, { role: "assistant", content: data.prompt!, turnId: newId() }],
         }));
         inputRef.current?.focus();
         return;

@@ -26,6 +26,10 @@ When served directly from an `n2n-aidesk` service as `widget.js`, the script der
 <script src="https://chat.example.com/widget.js" defer></script>
 ```
 
+The widget matches `data-locale` (or the page’s `lang` attribute) to the service’s supported locales. For example, `en-US` selects `en` when the service supports `en` and `zh`. If no language matches, the first service locale is used.
+
+Changing `storageKey` or `apiUrl` via `update` starts a fresh widget and clears the draft. Use a different storage key for each account and service to keep their histories separate.
+
 When loading `dist/aidesk-embed.js` from a CDN or another host, include `data-api-url` (and optional `data-locale`, `data-assistant-name`, `data-storage-key`, `data-enable-location`, `data-enable-handoff`, `data-phone`, `data-hidden`) to auto-mount:
 
 ```html
@@ -42,7 +46,7 @@ The auto-mounted instance handle is exposed on `window.N2nAidesk.auto` so the ho
 
 ### Manual mount via `window.N2nAidesk.mount(options)`
 
-Load `dist/aidesk-embed.js` without `data-api-url` (only `widget.js` auto-derives `apiUrl` from `src`), then call `window.N2nAidesk.mount(options)` with the full `@n2ns/aidesk-widget` prop set plus optional `target`, `theme` (CSS custom properties), and `css`. Each active mounted instance must use a distinct `storageKey` (default `"chat-widget"`); calling `mount()` with a `storageKey` already in use throws an error.
+Load `dist/aidesk-embed.js` without `data-api-url` (only `widget.js` auto-derives `apiUrl` from `src`), then call `window.N2nAidesk.mount(options)` with the full `@n2ns/aidesk-widget` prop set plus optional `target`, `theme` (CSS custom properties), and `css`. `update({ target })` moves the existing host into that element. Both `mount` and `update` require a nonblank API URL for the resulting widget. If mounting throws, the storage key is available for another attempt. Each active mounted instance must use a distinct `storageKey` (default `"chat-widget"`); calling `mount()` with a `storageKey` already in use throws an error.
 
 ```html
 <script src="https://cdn.jsdelivr.net/npm/@n2ns/aidesk-embed@0.1.0/dist/aidesk-embed.js"></script>

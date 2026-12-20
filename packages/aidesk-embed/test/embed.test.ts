@@ -459,3 +459,37 @@ test("review #2: when document.currentScript is null, unrelated third-party widg
     else delete (document as unknown as Record<string, unknown>).currentScript;
   }
 });
+
+test("a failed mount releases the storage key", () => {
+  executeBundle();
+  const target = document.createElement("div");
+  target.append = () => { throw new Error("append failed"); };
+  const options = { apiUrl: "https://chat.example" };
+  assert.throws(() => window.N2nAidesk!.mount({ ...options, target }), /append failed/);
+  window.N2nAidesk!.mount(options).unmount();
+});
+
+test("update rejects an empty API before releasing the current key", () => {
+  executeBundle();
+  const options = { apiUrl: "https://chat.example" };
+  const handle = window.N2nAidesk!.mount(options);
+  try {
+    assert.throws(() => handle.update({ apiUrl: "", storageKey: "other" }), /apiUrl/);
+    assert.throws(() => window.N2nAidesk!.mount(options), /already mounted/);
+  } finally {
+    handle.unmount();
+  }
+});
+
+test("update moves the existing host to the new target", () => {
+  executeBundle();
+  const target = document.createElement("section");
+  document.body.append(target);
+  const handle = window.N2nAidesk!.mount({ apiUrl: "https://chat.example" });
+  try {
+    handle.update({ target });
+    assert.ok(handle.host.parentElement === target);
+  } finally {
+    handle.unmount();
+  }
+});

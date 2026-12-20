@@ -37,6 +37,8 @@ const strings: ChatStrings = {
 type EventListenerFn = (event: { data: string; lastEventId: string }) => void;
 
 class FakeEventSource {
+  static CLOSED = 2;
+  readyState = 1;
   static instances: FakeEventSource[] = [];
   url: string;
   listeners: Record<string, EventListenerFn[]> = {};
@@ -83,7 +85,7 @@ beforeEach(() => {
   (globalThis as Record<string, unknown>).EventSource = FakeEventSource;
   globalThis.fetch = async (url, init = {}) => {
     const method = init.method ?? "GET";
-    const path = String(url).slice(API.length).replace(/\?.*$/, "");
+    const path = new URL(String(url), API).pathname;
     const body = typeof init.body === "string" ? (JSON.parse(init.body) as Record<string, any>) : undefined;
     requests.push({ method, path, body });
     const key = `${method} ${path.replace(/^\/chat\/[^/]+\//, "/chat/:id/")}`;
@@ -537,4 +539,130 @@ test("ChatWidget loads GET /chat/config for actions and enableHandoff while keep
   await act(async () => reactBtn.click());
   await settle();
   assert.equal(chatPosts().at(-1)?.body?.messages.at(-1)?.content, "Confirm Order");
+});
+
+test("changing the storage key or API keeps the previous conversation out of the new widget", async () => {
+  reply("POST", "/chat", () => text("Private reply"));
+  await mount();
+  await openChat();
+  await submit("Private question");
+  const old = saved();
+  const stream = FakeEventSource.instances.at(-1)!;
+  await mount({ apiUrl: "https://other.example", storageKey: "other" });
+  assert.equal(stream.closed, true);
+  assert.equal(FakeEventSource.instances.length, 1);
+  assert.ok(!container.textContent?.includes("Private reply"));
+  await mount({ apiUrl: "https://other.example" });
+  await openChat();
+  assert.ok(!container.textContent?.includes("Private reply"));
+  assert.equal(FakeEventSource.instances.length, 1);
+  assert.equal(saved().sessionId, old.sessionId);
+});
+
+test("chat and handoff match a regional language to a supported locale", async () => {
+  reply("GET", "/chat/config", () => json({ locales: ["zh", "en"] }));
+  reply("POST", "/chat", () => text("OK"));
+  reply("POST", "/chat/handoff", () => json({ mode: "human" }));
+  await mount({ apiUrl: "/", locale: "en-US" });
+  await openChat();
+  await submit("Help");
+  await act(async () => container.querySelector<HTMLButtonElement>(".chat-human")!.click());
+  await settle();
+  assert.deepEqual(requests.filter(r => r.method === "POST").map(r => r.body?.locale), ["en", "en"]);
+});
+
+test("reopens a terminally closed stream at the last staff reply and cancels retries on hide", async (t) => {
+  reply("POST", "/chat", () => json({ mode: "human" }));
+  await mount();
+  await openChat();
+  await submit("Help");
+  const first = FakeEventSource.instances.at(-1)!;
+  await act(async () => first.emit("message", { content: "Hello" }, "17"));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  first.readyState = 0;
+  first.emit("error", null);
+  t.mock.timers.tick(60_000);
+  assert.equal(FakeEventSource.instances.length, 1);
+  first.readyState = FakeEventSource.CLOSED;
+  first.emit("error", null);
+  t.mock.timers.tick(60_000);
+  assert.equal(FakeEventSource.instances.length, 2);
+  const second = FakeEventSource.instances.at(-1)!;
+  assert.match(second.url, /events\?after=17$/);
+  second.readyState = FakeEventSource.CLOSED;
+  second.emit("error", null);
+  await act(async () => root.render(createElement(ChatWidget, { apiUrl: API, storageKey: KEY, hidden: true })));
+  t.mock.timers.tick(60_000);
+  assert.equal(FakeEventSource.instances.length, 2);
+});
+
+test("recognizes JSON responses regardless of media type casing", async () => {
+  reply("POST", "/chat", () => new NativeResponse('{"mode":"human"}', { headers: { "Content-Type": "Application/JSON; charset=utf-8" } }));
+  await mount();
+  await openChat();
+  await submit("Help");
+  assert.equal(saved().mode, "human");
+});
+
+test("creates secure UUIDv4 identifiers without crypto.randomUUID", async () => {
+  const original = Object.getOwnPropertyDescriptor(crypto, "randomUUID");
+  Object.defineProperty(crypto, "randomUUID", { configurable: true, value: undefined });
+  try {
+    reply("POST", "/chat", () => text("Hello"));
+    await mount();
+    await openChat();
+    await submit("Help");
+    const body = chatPosts()[0]?.body;
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+    assert.match(body?.sessionId, uuid);
+    assert.match(body?.clientMessageId, uuid);
+    assert.notEqual(body?.sessionId, body?.clientMessageId);
+  } finally {
+    if (original) Object.defineProperty(crypto, "randomUUID", original);
+    else Reflect.deleteProperty(crypto, "randomUUID");
+  }
+});
+
+test("a slow config stops delaying the first message but still updates later requests and controls", async (t) => {
+  let respond!: (response: Response) => void;
+  const send = globalThis.fetch;
+  globalThis.fetch = (url, init) => {
+    if (!String(url).endsWith("/chat/config")) return send(url, init);
+    return new Promise<Response>((resolve, reject) => {
+      respond = resolve;
+      init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+    });
+  };
+  reply("POST", "/chat", () => text("First"));
+  reply("POST", "/chat", () => text("Second"));
+  let locate!: () => void;
+  Object.defineProperty(navigator, "geolocation", {
+    configurable: true,
+    value: {
+      getCurrentPosition(success: PositionCallback) {
+        locate = () => success({ coords: { latitude: 11.55, longitude: 104.92, accuracy: 20 }, timestamp: Date.now() } as GeolocationPosition);
+      },
+    },
+  });
+  t.after(() => { Reflect.deleteProperty(navigator, "geolocation"); });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await act(async () => root.render(createElement(ChatWidget, { apiUrl: API, locale: "en-US", enableLocation: true, storageKey: KEY })));
+  await act(async () => container.querySelector<HTMLButtonElement>(".chat-fab-floating")!.click());
+  await type("One");
+  await act(async () => {
+    container.querySelector(".chat-form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  });
+  assert.equal(chatPosts().length, 0);
+  await act(async () => t.mock.timers.tick(5000));
+  t.mock.timers.reset();
+  await settle();
+  assert.equal(chatPosts()[0]?.body?.locale, "en-US");
+  assert.ok(container.querySelector(".chat-human"));
+  await act(async () => container.querySelector<HTMLButtonElement>(".chat-location")!.click());
+  await act(async () => respond(json({ locales: ["en"], enableHandoff: false })));
+  await settle();
+  assert.ok(!container.querySelector(".chat-human"));
+  await act(async () => locate());
+  await settle();
+  assert.equal(chatPosts()[1]?.body?.locale, "en");
 });

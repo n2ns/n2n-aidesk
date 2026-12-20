@@ -216,9 +216,10 @@ test("ChatWidget accepts only tel/https/http/mailto telHref schemes and falls ba
 
   try {
     const modPath = "../dist/ChatWidget.js?test-hooks";
-    const { ChatWidget: InteractiveChatWidget } = (await import(modPath)) as {
+    const { ChatWidget: Widget } = (await import(modPath)) as {
       ChatWidget: (props: ChatWidgetProps) => ReactElement;
     };
+    const InteractiveChatWidget = Widget({ apiUrl: "https://example.invalid/api" }).type as (props: ChatWidgetProps) => ReactElement;
     const phone = "+1 (555) 010-9999";
     const expectedFallback = "tel:+15550109999";
     const errorStrings = { ...strings, humanError: `Please call ${phone} for help.` };
