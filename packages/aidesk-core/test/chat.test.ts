@@ -750,3 +750,135 @@ test("an expired beforeTurn cannot change the next turn's language", async () =>
     await chat.stop();
   }
 });
+
+test("an AI-only restart returns existing human sessions to AI", async (t) => {
+  t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 204 }));
+  await withSchema(async (db) => {
+    const input = message("Hi");
+    const first = createChat({ databasePath: db.path, llm, turn: turnPlugin(), handoff: handoffPlugin, agent: () => memoryAgent([]) });
+    try {
+      assert.equal((await first.requestHandoff(input)).kind, "human");
+    } finally {
+      await first.stop();
+    }
+    const chat = createChat({ databasePath: db.path, llm, turn: turnPlugin(), siteEvents });
+    try {
+      await chat.start();
+      const result = await chat.customerMessage(input);
+      assert.equal(result.kind, "reply");
+      assert.equal(db.get("SELECT payload ->> 'reason' AS reason FROM chat_site_events WHERE type = 'handoff_closed'")?.reason, "disabled");
+      assert.equal((await chat.store.getSession(input.sessionId))?.mode, "ai");
+    } finally {
+      await chat.stop();
+    }
+  });
+});
+
+const siteEvents = { url: "https://site.invalid/events", secret: "test" };
+
+test("a staff reply reopening a closed thread records handoff_started exactly once", async () => {
+  const chat = createChat({ databasePath: ":memory:", llm, turn: turnPlugin(), handoff: handoffPlugin, agent: () => memoryAgent([]), siteEvents });
+  try {
+    const input = message("Hi");
+    await chat.requestHandoff(input);
+    const thread = (await chat.store.getSession(input.sessionId))!.handoff_thread!;
+    await chat.closeHuman(thread);
+    await chat.agentReply(thread, "Back", "reply");
+    await chat.agentReply(thread, "Back", "reply");
+    const rows = chatContext(chat).db.all("SELECT type, payload FROM chat_site_events ORDER BY id");
+    assert.deepEqual(rows.map((r) => r.type), ["session_started", "handoff_started", "handoff_closed", "handoff_started"]);
+    const last = JSON.parse(rows.at(-1)!.payload);
+    assert.equal(last.thread, thread);
+    assert.equal(last.source, "staff");
+  } finally {
+    await chat.stop();
+  }
+});
+
+test("idle notifications cannot overwrite a concurrent staff reopen", async () => {
+  const posts: string[] = [];
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const chat = createChat({
+    databasePath: ":memory:", llm, turn: turnPlugin(), handoff: handoffPlugin,
+    agent: () => ({ ...memoryAgent([]), async post(thread, text) {
+      if (!text.startsWith("Idle ")) return;
+      posts.push(thread);
+      started.resolve();
+      await release.promise;
+    } }),
+  });
+  const ctx = chatContext(chat);
+  try {
+    const ids = [randomUUID(), randomUUID(), randomUUID()];
+    const modes = new Map<string, string>();
+    for (const id of ids) {
+      ctx.db.run("INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since, last_message_at) VALUES (?, 'web', 'en', 'human', ?, 1, 1)", id, id);
+      ctx.live.subscribe(id, (event) => { if (event.type === "mode") modes.set(id, event.mode); });
+    }
+    const sweep = ctx.idle.returnIdle();
+    await started.promise;
+    const [other, closed] = ids.filter((id) => id !== posts[0]);
+    await chat.agentReply(other, "Back");
+    await chat.agentReply(closed, "Back");
+    await chat.closeHuman(closed);
+    release.resolve();
+    await sweep;
+    assert.equal((await chat.store.getSession(other))?.mode, "human");
+    assert.equal(modes.get(other), "human");
+    assert.deepEqual(posts, [posts[0]]);
+  } finally {
+    release.resolve();
+    await chat.stop();
+  }
+});
+
+test("a failed site event insert rolls back the session change and its notification", async () => {
+  const events: ChatEvent[] = [];
+  const chat = createChat({
+    databasePath: ":memory:", llm, turn: turnPlugin(), handoff: handoffPlugin, agent: () => memoryAgent([]), siteEvents,
+    onEvent: (event) => { events.push(event); },
+  });
+  const { db } = chatContext(chat);
+  const input = message("Hi");
+  try {
+    db.run("CREATE TRIGGER reject_event BEFORE INSERT ON chat_site_events BEGIN SELECT RAISE(ABORT, 'event rejected'); END");
+    await assert.rejects(chat.store.ensureSession(input.sessionId, "en", null), /event rejected/);
+    assert.equal(await chat.store.getSession(input.sessionId), undefined);
+    assert.equal(events.length, 0);
+    db.run("DROP TRIGGER reject_event");
+    await chat.requestHandoff(input);
+    const thread = (await chat.store.getSession(input.sessionId))!.handoff_thread!;
+    db.run("CREATE TRIGGER reject_event BEFORE INSERT ON chat_site_events BEGIN SELECT RAISE(ABORT, 'event rejected'); END");
+    await assert.rejects(chat.closeHuman(thread), /event rejected/);
+    assert.equal((await chat.store.getSession(input.sessionId))?.mode, "human");
+    assert.deepEqual(events.map((event) => event.type), ["session_created", "handoff_started"]);
+  } finally {
+    await chat.stop();
+  }
+});
+
+test("a late handoff summary cannot reopen a thread after a staff reply and close", async () => {
+  const release = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  const chat = createChat({
+    databasePath: ":memory:", llm, turn: turnPlugin(), handoff: handoffPlugin, siteEvents,
+    agent: () => ({ ...memoryAgent([]), async post() { started.resolve(); await release.promise; } }),
+  });
+  const ctx = chatContext(chat);
+  const id = randomUUID();
+  try {
+    await chat.store.ensureSession(id, "en", null);
+    const delayed = ctx.handoffs.handoff(id);
+    await started.promise;
+    await chat.agentReply("thread-1", "Back");
+    await chat.closeHuman("thread-1");
+    release.resolve();
+    await delayed;
+    assert.equal((await chat.store.getSession(id))?.mode, "ai");
+    assert.equal(ctx.db.get("SELECT count(*) AS n FROM chat_site_events WHERE type = 'handoff_started'")?.n, 1);
+  } finally {
+    release.resolve();
+    await chat.stop();
+  }
+});

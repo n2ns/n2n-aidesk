@@ -99,6 +99,9 @@ function checkBotTextsCoverage(texts: TelegramBotTexts, locales: readonly string
 // Validates the settings against the site's locales and fills in the default notices.
 export function resolveTelegramSettings(settings: TelegramChatSettings, locales: readonly string[]): ResolvedTelegramChatSettings {
   validateBot(settings.bot);
+  if (settings.supportChatId !== undefined && settings.bot.supportChatId !== undefined && settings.supportChatId !== settings.bot.supportChatId) {
+    throw new Error("Telegram webhook supportChatId must match the bot's chatId");
+  }
   if (typeof settings.webhookSecret !== "string" || settings.webhookSecret.trim().length === 0) {
     throw new Error("Telegram webhookSecret must be a non-empty string");
   }

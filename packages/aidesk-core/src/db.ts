@@ -19,6 +19,8 @@ export interface ChatDatabase {
 export type OpenedDatabase = ChatDatabase & {
   // applies missing numbered SQL files (see migrate below); returns the files it applied
   migrate(dirs: readonly URL[]): string[];
+  // Defer observers until the outer transaction commits. Rollback discards them.
+  afterCommit(fn: () => void): void;
   close(): void;
 };
 
@@ -36,7 +38,7 @@ export function openDatabase(path: string): OpenedDatabase {
   sqlite.exec("PRAGMA journal_mode = WAL");
   sqlite.exec("PRAGMA foreign_keys = ON");
   const statements = new Map<string, StatementSync>();
-  let depth = 0;
+  let observers: (() => void)[] | undefined;
 
   const prepare = (sql: string) => {
     let statement = statements.get(sql);
@@ -54,21 +56,26 @@ export function openDatabase(path: string): OpenedDatabase {
       const result = prepare(sql).run(...bind(params));
       return { changes: Number(result.changes), lastInsertRowid: Number(result.lastInsertRowid) };
     },
+    afterCommit(fn) {
+      if (observers) observers.push(fn);
+      else queueMicrotask(fn);
+    },
     transaction<T>(fn: () => T): T {
       // a transaction inside another one is part of it
-      if (depth > 0) return fn();
+      if (observers) return fn();
       sqlite.exec("BEGIN IMMEDIATE");
-      depth++;
+      observers = [];
       try {
         const result = fn();
         if (result instanceof Promise) throw new Error("A database transaction must not be async");
         sqlite.exec("COMMIT");
+        for (const notify of observers) queueMicrotask(notify);
         return result;
       } catch (err) {
         if (sqlite.isTransaction) sqlite.exec("ROLLBACK");
         throw err;
       } finally {
-        depth--;
+        observers = undefined;
       }
     },
     migrate: (dirs) => migrate(sqlite, dirs),

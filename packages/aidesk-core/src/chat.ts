@@ -87,15 +87,17 @@ export function createChat(options: ChatOptions): Chat {
   const emit: ChatEventSink = (event) => {
     siteEvents?.record(event);
     if (!onEvent) return;
-    void Promise.resolve()
-      .then(() => onEvent(event))
-      .catch((err) => {
+    db.afterCommit(async () => {
+      try {
+        await onEvent(event);
+      } catch (err) {
         try {
           logger.error(err);
         } catch {
           // a throwing logger must not reach the conversation either
         }
-      });
+      }
+    });
   };
   const lockTimeout = options.sessionLockTimeoutMs ?? 120_000;
   const db = openDatabase(options.databasePath);
@@ -167,6 +169,12 @@ export function createChat(options: ChatOptions): Chat {
     }, { [Symbol.for("skip-override")]: true }),
     async start() {
       if (started) return;
+      if (!ctx.agent) {
+        // A previous run may have had a staff desk. Keep its threads for a later restart.
+        for (const { id } of db.all<{ id: string }>("SELECT id FROM chat_sessions WHERE mode = 'human'")) {
+          await ctx.store.closeHumanSession(id, "disabled");
+        }
+      }
       started = true;
       await ctx.idle.start();
       ctx.outbox.start();

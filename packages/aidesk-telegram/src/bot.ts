@@ -98,6 +98,7 @@ export function createTelegramBot({ token, chatId, timeoutMs = DEFAULT_TELEGRAM_
   }
 
   return {
+    ...(chatId === undefined ? {} : { supportChatId: String(chatId) }),
     call,
     async createTopic(name: string) {
       const topic = await call<{ message_thread_id: number }>("createForumTopic", { chat_id: groupId(), name: name.slice(0, 128) });

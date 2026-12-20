@@ -37,28 +37,33 @@ export function createIdleHandback(ctx: ChatContext) {
   }
 
   async function sweepOnce() {
-    {
-      {
-        const { idleMinutes } = await ctx.turn.settings();
-        const rows = ctx.db.all<{ id: string; thread: string | null; channel: string }>(
-          `UPDATE chat_sessions SET mode = 'ai', human_since = NULL, away_notice = NULL, pending_handoff = NULL
-           WHERE mode = 'human' AND max(last_message_at, COALESCE(human_since, last_message_at)) <= ?
-             AND id NOT IN (SELECT value FROM json_each(?))
-           RETURNING id, handoff_thread AS thread, channel`,
-          Date.now() - idleMinutes * 60_000, JSON.stringify(ctx.queue.busySessions()),
-        );
-        for (const s of rows) {
-          ctx.queue.bumpSessionEpoch(s.id);
-          ctx.live.publish(s.id, { type: "mode", mode: "ai" });
-          ctx.emit({ type: "handback_idle", sessionId: s.id, idleMinutes });
-          await presenceOf(ctx, s.channel)?.handedBack(s.id).catch(logError);
-          if (s.thread && ctx.agent) {
-            try {
-              await agentOf(ctx).post(s.thread, ctx.handoff.staff.presence.idle(idleMinutes));
-            } catch (err) {
-              logError(err);
-            }
-          }
+    const { idleMinutes } = await ctx.turn.settings();
+    const rows = ctx.db.transaction(() => {
+      const changed = ctx.db.all<{ id: string; thread: string | null; channel: string }>(
+        `UPDATE chat_sessions SET mode = 'ai', human_since = NULL, away_notice = NULL, pending_handoff = NULL
+         WHERE mode = 'human' AND max(last_message_at, COALESCE(human_since, last_message_at)) <= ?
+           AND id NOT IN (SELECT value FROM json_each(?))
+         RETURNING id, handoff_thread AS thread, channel`,
+        Date.now() - idleMinutes * 60_000, JSON.stringify(ctx.queue.busySessions()),
+      );
+      for (const s of changed) ctx.emit({ type: "handback_idle", sessionId: s.id, idleMinutes });
+      return changed;
+    });
+    // Publish every committed transition before awaiting any channel I/O.
+    const notifications = rows.map((s) => {
+      const epoch = ctx.queue.bumpSessionEpoch(s.id);
+      ctx.live.publish(s.id, { type: "mode", mode: "ai" });
+      return { ...s, epoch };
+    });
+    for (const s of notifications) {
+      const stillIdle = () => ctx.queue.sessionEpoch(s.id) === s.epoch;
+      if (!stillIdle()) continue;
+      await presenceOf(ctx, s.channel)?.handedBack(s.id).catch(logError);
+      if (s.thread && ctx.agent && stillIdle()) {
+        try {
+          await agentOf(ctx).post(s.thread, ctx.handoff.staff.presence.idle(idleMinutes));
+        } catch (err) {
+          logError(err);
         }
       }
     }

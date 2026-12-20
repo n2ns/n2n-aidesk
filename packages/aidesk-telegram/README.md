@@ -21,7 +21,7 @@ The SQLite files of this package share one numbering with those of `@n2ns/aidesk
 
 ## Topic identity and upgrades
 
-A Telegram thread is stored as `<supportChatId>:<message_thread_id>`. Treat this value as an opaque string in `chat.agentReply`, `chat.closeHuman`, the records API and site events. Topic numbers are local to their group. Switching support groups keeps existing threads in the database. Only threads of the configured group can receive messages, send replies or process `/close`.
+The agent and webhook reject a configured bot `chatId` that differs from the agent’s `supportChatId`. A Telegram thread is stored as `<supportChatId>:<message_thread_id>`. Treat this value as an opaque string in `chat.agentReply`, `chat.closeHuman`, the records API and site events. Topic numbers are local to their group. Switching support groups keeps existing threads in the database. Only threads of the configured group can receive messages, send replies or process `/close`.
 
 Older records that store only a topic number remain unbound, even on the original site. Startup and new conversations still work. Existing unbound conversations cannot exchange messages with staff or reuse their old topics until the original group is independently verified and the mapping migrated. Webhook history can be incomplete or expired, so the package does not automatically assign a group to those records.
 

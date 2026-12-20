@@ -50,11 +50,11 @@ export function createTelegramStore(db: ChatDatabase, hooks: { bumpSessionEpoch(
 
   // Creates or reuses the customer's Telegram private chat session.
   async function ensureTelegramSession(telegramChatId: number, locale: string): Promise<TelegramSession> {
-    const result = db.transaction(() => {
+    return db.transaction(() => {
       const existing = selectByChat(telegramChatId);
       if (existing) {
         db.run("UPDATE chat_sessions SET locale = ? WHERE id = ?", locale, existing.id);
-        return { session: parseTelegramSession(selectByChat(telegramChatId))!, created: false };
+        return parseTelegramSession(selectByChat(telegramChatId))!;
       }
       const id = randomUUID();
       const now = Date.now();
@@ -63,10 +63,9 @@ export function createTelegramStore(db: ChatDatabase, hooks: { bumpSessionEpoch(
         id, locale, now, now,
       );
       db.run("INSERT INTO chat_telegram_customers (session_id, telegram_chat_id) VALUES (?, ?)", id, telegramChatId);
-      return { session: parseTelegramSession(selectByChat(telegramChatId))!, created: true };
+      hooks.emit({ type: "session_created", sessionId: id, channel: "telegram", locale });
+      return parseTelegramSession(selectByChat(telegramChatId))!;
     });
-    if (result.created) hooks.emit({ type: "session_created", sessionId: result.session.id, channel: "telegram", locale });
-    return result.session;
   }
 
   async function getSessionByTelegramChat(telegramChatId: number): Promise<TelegramSession | undefined> {
@@ -210,12 +209,10 @@ export function createTelegramStore(db: ChatDatabase, hooks: { bumpSessionEpoch(
       );
       if (!changes) return false;
       db.run("INSERT INTO chat_telegram_closes (session_id, telegram_update_id) VALUES (?, ?)", session.id, updateId);
+      hooks.emit({ type: "handoff_closed", sessionId: session.id });
       return true;
     });
-    if (closed) {
-      bumpSessionEpoch(session.id);
-      hooks.emit({ type: "handoff_closed", sessionId: session.id });
-    }
+    if (closed) bumpSessionEpoch(session.id);
     return closed;
   }
 

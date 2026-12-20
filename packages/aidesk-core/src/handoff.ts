@@ -71,8 +71,9 @@ export function createHandoffs(ctx: ChatContext) {
     const id = sessionId.toLowerCase();
     const existing = running.get(id);
     if (existing) return existing.then(() => false);
+    const release = ctx.queue.pinSessionEpoch(id);
     const job = run(id, note, pendingReply, labelHint, sourceOverride, pendingUserMessage)
-      .finally(() => running.delete(id));
+      .finally(() => { release(); running.delete(id); });
     running.set(id, job);
     return job;
   }
@@ -85,6 +86,7 @@ export function createHandoffs(ctx: ChatContext) {
     sourceOverride?: string,
     pendingUserMessage?: string,
   ): Promise<boolean> {
+    const epoch = ctx.queue.sessionEpoch(sessionId);
     const session = await getSession(sessionId);
     if (!session) throw new Error("Unknown chat session");
     if (session.mode === "human") return false;
@@ -132,10 +134,11 @@ export function createHandoffs(ctx: ChatContext) {
       recordHandoffSummaryUpTo(sessionId, last);
       await ctx.store.confirmSummary(sessionId, history[0].id, last);
     }
-    await setMode(sessionId, "human");
+    // The summary may have outlived the session lock and a later staff action.
+    if (ctx.queue.sessionEpoch(sessionId) !== epoch) return false;
+    await setMode(sessionId, "human", { channel: session.channel ?? "web", thread, source });
     publish(sessionId, { type: "mode", mode: "human" });
     presenceOf(ctx, session.channel)?.handedOver(sessionId);
-    ctx.emit({ type: "handoff_started", sessionId, channel: session.channel ?? "web", thread, source });
     return true;
   }
 
@@ -225,7 +228,6 @@ export function createHandoffs(ctx: ChatContext) {
       // the channel's pending notices end; nothing here waits for notices already being posted
       void presenceOf(ctx, result.channel)?.handedBack(id).catch((err) => ctx.logger.error(err));
       publish(id, { type: "mode", mode: "ai" });
-      ctx.emit({ type: "handoff_closed", sessionId: id });
     }
     return result.closed;
   }

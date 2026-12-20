@@ -1,5 +1,5 @@
 import { createHmac, randomUUID } from "node:crypto";
-import type { ChatDatabase } from "./db.js";
+import type { OpenedDatabase } from "./db.js";
 import type { ChatEvent, ChatLogger } from "./types.js";
 
 const POLL_MS = 2_000;
@@ -22,7 +22,7 @@ export type SiteEvents = ReturnType<typeof createSiteEvents>;
 // (closed by staff or handed back when idle). Each event is stored first (chat_site_events) and then POSTed as JSON,
 // one after another in the order they happened, with the X-N2n-Signature header; a failure is retried from 2 s doubling
 // to 5 min, and an event still failing after 24 h is given up.
-export function createSiteEvents(db: ChatDatabase, options: SiteEventsOptions, logger: ChatLogger) {
+export function createSiteEvents(db: OpenedDatabase, options: SiteEventsOptions, logger: ChatLogger) {
   const endpoint = new URL(options.url);
   const local = endpoint.hostname === "localhost" || endpoint.hostname === "[::1]" || /^127\.\d+\.\d+\.\d+$/.test(endpoint.hostname);
   if (endpoint.username || endpoint.password || (endpoint.protocol !== "https:" && !(local && endpoint.protocol === "http:"))) {
@@ -49,7 +49,7 @@ export function createSiteEvents(db: ChatDatabase, options: SiteEventsOptions, l
       case "handoff_started":
         return { type: "handoff_started", sessionId: event.sessionId, channel: event.channel, fields: { thread: event.thread, source: event.source } };
       case "handoff_closed":
-        return { type: "handoff_closed", sessionId: event.sessionId, fields: { reason: "staff" } };
+        return { type: "handoff_closed", sessionId: event.sessionId, fields: { reason: event.reason ?? "staff" } };
       case "handback_idle":
         return { type: "handoff_closed", sessionId: event.sessionId, fields: { reason: "idle", idleMinutes: event.idleMinutes } };
       default:
@@ -57,22 +57,18 @@ export function createSiteEvents(db: ChatDatabase, options: SiteEventsOptions, l
     }
   }
 
-  // Stores the site event of a chat event (after the change it reports was committed) and starts sending it.
+  // Called inside the transaction that changes the session. A failed insert must abort it.
   function record(event: ChatEvent) {
     const site = bodyOf(event);
     if (!site) return;
-    try {
-      const channel = site.channel
-        ?? db.get<{ channel: string }>("SELECT channel FROM chat_sessions WHERE id = ?", site.sessionId)?.channel
-        ?? null;
-      const payload = JSON.stringify({
-        id: randomUUID(), type: site.type, sessionId: site.sessionId, channel, at: new Date().toISOString(), ...site.fields,
-      });
-      db.run("INSERT INTO chat_site_events (type, payload) VALUES (?, ?)", site.type, payload);
-      kick();
-    } catch (err) {
-      logError(err);
-    }
+    const channel = site.channel
+      ?? db.get<{ channel: string }>("SELECT channel FROM chat_sessions WHERE id = ?", site.sessionId)?.channel
+      ?? null;
+    const payload = JSON.stringify({
+      id: randomUUID(), type: site.type, sessionId: site.sessionId, channel, at: new Date().toISOString(), ...site.fields,
+    });
+    db.run("INSERT INTO chat_site_events (type, payload) VALUES (?, ?)", site.type, payload);
+    db.afterCommit(kick);
   }
 
   async function sendDue() {

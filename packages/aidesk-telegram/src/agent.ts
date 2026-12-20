@@ -24,6 +24,9 @@ export function telegramAgent(options: TelegramAgentOptions) {
   if (typeof options.supportChatId !== "string" || options.supportChatId.trim().length === 0) {
     throw new Error("telegramAgent: supportChatId must be a non-empty string");
   }
+  if (options.bot.supportChatId !== undefined && options.bot.supportChatId !== options.supportChatId.trim()) {
+    throw new Error("telegramAgent: supportChatId must match the bot's chatId");
+  }
   const role: TelegramAgentRole = {
     supportChatId: options.supportChatId.trim(),
     notices: resolveNotices(options.language, options.notices),

@@ -13,6 +13,7 @@ import { telegramAgent } from "../dist/agent.js";
 import { createTelegramBot } from "../dist/bot.js";
 import { telegramCustomer, type TelegramCustomerOptions } from "../dist/customer.js";
 import { TELEGRAM_MIGRATIONS } from "../dist/migrations.js";
+import { createTelegramStore } from "../dist/store.js";
 import { TELEGRAM_BOT_TEXTS, TELEGRAM_NOTICES } from "../dist/texts.js";
 import { telegramWebhook } from "../dist/webhook.js";
 
@@ -626,4 +627,37 @@ test("a legacy topic number without a group cannot route a reply or customer mes
   await s.post(s.privateMessage(8002, 101, { text: "Customer message" }));
   assert.deepEqual(s.db.all("SELECT id FROM chat_messages WHERE session_id = ? AND role = 'agent'", id), []);
   assert.equal(s.sent.filter(m => m.chatId === String(SUPPORT)).length, 0);
+});
+
+test("Telegram session creation and closure roll back with a failed site event", async (t) => {
+  const { chat, db, humanSession, modeOf } = await setup(t, {
+    chatOptions: { siteEvents: { url: "https://site.invalid/events", secret: "test" } },
+  });
+  const ctx = chatContext(chat);
+  const store = createTelegramStore(ctx.db, { emit: ctx.emit, bumpSessionEpoch: ctx.queue.bumpSessionEpoch });
+  db.run("CREATE TRIGGER reject_event BEFORE INSERT ON chat_site_events BEGIN SELECT RAISE(ABORT, 'event rejected'); END");
+  await assert.rejects(store.ensureTelegramSession(900, "en"), /event rejected/);
+  assert.equal(await store.getSessionByTelegramChat(900), undefined);
+  const id = await humanSession(902);
+  const session = await store.sessionByThread(`${SUPPORT}:902`);
+  await assert.rejects(store.closeFromTelegram(session!, 903), /event rejected/);
+  assert.equal(await modeOf(id), "human");
+  assert.equal(db.get("SELECT 1 FROM chat_telegram_closes"), undefined);
+});
+
+test("a bot targeting a different support group cannot send through the agent or webhook", async () => {
+  const bot = createTelegramBot({ token: "t", chatId: SUPPORT + 1 });
+  const webhook = telegramWebhook({ bot, secret: SECRET });
+  assert.throws(() => telegramAgent({ bot, supportChatId: String(SUPPORT), webhook }), /supportChatId/);
+  const agentBot = createTelegramBot({ token: "t", chatId: SUPPORT });
+  const chat = createChat({
+    databasePath: ":memory:", migrations: [TELEGRAM_MIGRATIONS], llm: {} as LlmClient, turn: turnPlugin(["en"]), handoff: handoffPlugin,
+    agent: telegramAgent({ bot: agentBot, supportChatId: String(SUPPORT), webhook }),
+  });
+  const app = Fastify();
+  try {
+    await assert.rejects(async () => { await app.register(chat.fastify); await app.ready(); }, /supportChatId/);
+  } finally {
+    await app.close();
+  }
 });

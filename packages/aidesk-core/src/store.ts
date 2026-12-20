@@ -94,7 +94,7 @@ export function createStore(db: ChatDatabase, hooks: { bumpSessionEpoch(sessionI
   // Returns undefined without modifying the row if the id already belongs to a non-web channel.
   async function ensureSession(id: string, locale: string, ip: string | null, channel: Channel = "web"): Promise<Session | undefined> {
     const key = id.toLowerCase();
-    const result = db.transaction(() => {
+    return db.transaction(() => {
       const existing = db.get<{ channel: string }>("SELECT channel FROM chat_sessions WHERE id = ?", key);
       if (existing && existing.channel !== channel) return undefined;
       if (existing) {
@@ -107,11 +107,9 @@ export function createStore(db: ChatDatabase, hooks: { bumpSessionEpoch(sessionI
         );
       }
       const row = db.get<SessionRow>(`SELECT ${SESSION} FROM chat_sessions WHERE id = ?`, key)!;
-      return { session: sessionFromRow(row), created: !existing };
+      if (!existing) hooks.emit({ type: "session_created", sessionId: row.id, channel, locale });
+      return sessionFromRow(row);
     });
-    if (!result) return undefined;
-    if (result.created) hooks.emit({ type: "session_created", sessionId: result.session.id, channel, locale });
-    return result.session;
   }
 
   // The session a handoff thread belongs to.
@@ -130,18 +128,21 @@ export function createStore(db: ChatDatabase, hooks: { bumpSessionEpoch(sessionI
   }
 
   // human_since and away_notice (see presence.ts) only mean something while a person answers
-  async function setMode(id: string, mode: Mode) {
-    db.run(
-      `UPDATE chat_sessions SET mode = ?, shared_location = NULL, pending_action = NULL, pending_handoff = NULL,
-         human_since = CASE WHEN ? = 'human' THEN ? END, away_notice = NULL WHERE id = ?`,
-      mode, mode, Date.now(), id,
-    );
+  async function setMode(id: string, mode: Mode, handoff?: { channel: Channel; thread: string; source: string }) {
+    db.transaction(() => {
+      db.run(
+        `UPDATE chat_sessions SET mode = ?, shared_location = NULL, pending_action = NULL, pending_handoff = NULL,
+           human_since = CASE WHEN ? = 'human' THEN ? END, away_notice = NULL WHERE id = ?`,
+        mode, mode, Date.now(), id,
+      );
+      if (handoff) hooks.emit({ type: "handoff_started", sessionId: id, ...handoff });
+    });
     bumpSessionEpoch(id);
   }
 
   // Atomically ends human mode if the session is currently in human mode and has a handoff thread.
   // Returns null if the session does not exist, or { closed, hasThread } otherwise.
-  async function closeHumanSession(id: string): Promise<{ closed: boolean; hasThread: boolean; channel: Channel } | null> {
+  async function closeHumanSession(id: string, reason?: "disabled"): Promise<{ closed: boolean; hasThread: boolean; channel: Channel } | null> {
     const row = db.transaction(() => {
       const target = db.get<{ mode: Mode; handoff_thread: string | null; channel: Channel }>(
         "SELECT mode, handoff_thread, channel FROM chat_sessions WHERE id = ?", id,
@@ -154,6 +155,7 @@ export function createStore(db: ChatDatabase, hooks: { bumpSessionEpoch(sessionI
              human_since = NULL, away_notice = NULL WHERE id = ?`,
           id,
         );
+        hooks.emit({ type: "handoff_closed", sessionId: id, ...(reason ? { reason } : {}) });
       }
       return { closed, hasThread: target.handoff_thread !== null, channel: target.channel };
     });
@@ -199,6 +201,9 @@ export function createStore(db: ChatDatabase, hooks: { bumpSessionEpoch(sessionI
            WHERE id = ?3`,
           now, id, target.id,
         );
+        if (target.mode === "ai") {
+          hooks.emit({ type: "handoff_started", sessionId: target.id, channel: target.channel, thread: target.handoff_thread!, source: "staff" });
+        }
       }
       return {
         id, channel: target.channel, reopened: id !== null && target.mode === "ai", hasThread,
