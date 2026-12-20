@@ -1,5 +1,6 @@
 // Builds the ready-to-run release of the service: release/n2n-aidesk-service-<version>/ holds package.json, node_modules
-// with the production dependencies (the workspace packages included as packed tarballs) and service/dist, and
+// with the production dependencies (the workspace packages included as packed tarballs), service/dist, and README.md and docs/
+// (see release-docs.ts), and
 // release/n2n-aidesk-service-<version>.tar.gz is that directory packed. Run it from the repository (npm run package -w
 // service); it builds every workspace first and needs the npm registry for the third-party dependencies. On the
 // server, unpack and start: node service/dist/main.js --config <file>.
@@ -7,6 +8,7 @@ import { execFileSync } from "node:child_process";
 import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { releaseDocs } from "./release-docs.ts";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const service = JSON.parse(readFileSync(join(root, "service/package.json"), "utf8"));
@@ -46,7 +48,11 @@ run("npm", ["install", "--omit=dev", "--no-audit", "--no-fund"], out);
 rmSync(packs, { recursive: true, force: true });
 
 cpSync(join(root, "service/dist"), join(out, "service/dist"), { recursive: true });
-cpSync(join(root, "service/README.md"), join(out, "README.md"));
+// README.md and docs/: the deployment and integration documents, their links to the rest of the repository on GitHub
+for (const [path, text] of releaseDocs(root)) {
+  mkdirSync(dirname(join(out, path)), { recursive: true });
+  writeFileSync(join(out, path), text);
+}
 cpSync(join(root, "LICENSE"), join(out, "LICENSE"));
 
 run("tar", ["-czf", `${name}.tar.gz`, name], releaseDir);

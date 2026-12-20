@@ -48,7 +48,7 @@ For a runnable local demo of the chat window with a fake model (no API keys requ
    npm run package -w service   # release/n2n-aidesk-service-<version>.tar.gz
    ```
 
-   The package holds the compiled code and its production dependencies; the server needs Node.js 24 or later and nothing else (no `npm install`, no build).
+   The package holds the compiled code and its production dependencies, and this document and the [Site integration](./integration.md) one (their links to the rest of the repository go to GitHub); the server needs Node.js 24 or later and nothing else (no `npm install`, no build).
 
 2. **Install it on the server**, for example under `/opt/n2n-aidesk`, as a user of its own:
 
