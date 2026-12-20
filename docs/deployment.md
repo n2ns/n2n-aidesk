@@ -13,7 +13,7 @@ A website does not install or assemble the packages: it runs the n2n-aidesk serv
    ```json
    {
      "listen": { "host": "127.0.0.1", "port": 3000 },
-     "trustProxy": true,
+     "trustProxy": 1,
      "databasePath": "/var/lib/n2n-aidesk/chat.db",
      "origins": ["https://www.example.com"],
      "model": { "baseUrl": "https://api.openai.com/v1", "apiKey": "sk-…", "model": "gpt-4o-mini" },
@@ -26,7 +26,7 @@ A website does not install or assemble the packages: it runs the n2n-aidesk serv
 
    The file holds secrets: make it readable by the service user only.
 4. **Start it** with the system's process manager: `node /opt/n2n-aidesk/service/dist/main.js --config /etc/n2n-aidesk/config.json`. The database and its schema are created on the first start. Run one process per site.
-5. **Put it behind HTTPS** with a reverse proxy, for example as `chat.example.com` (response buffering off for the SSE path `GET /chat/:sessionId/events`).
+5. **Put it behind HTTPS** with a reverse proxy, for example as `chat.example.com` (response buffering off for the SSE path `GET /chat/:sessionId/events`). Keep session IDs out of proxy logs.
 6. **Add the chat window** to every page of the site, whatever its framework, with one tag before `</body>`:
 
    ```html
@@ -48,7 +48,7 @@ For a runnable local demo of the chat window with a fake model (no API keys requ
    npm run package -w service   # release/n2n-aidesk-service-<version>.tar.gz
    ```
 
-   The package holds the compiled code and its production dependencies, and this document and the [Site integration](./integration.md) one (their links to the rest of the repository go to GitHub); the server needs Node.js 24 or later and nothing else (no `npm install`, no build).
+   The package includes the compiled code, production dependencies installed with `npm ci` from the repository lock, the local archives in `.packs/` referenced by its own lock file, and this document and the [Site integration](./integration.md) one (their links to the rest of the repository go to GitHub); the server needs Node.js 24 or later and nothing else (no `npm install`, no build).
 
 2. **Install it on the server**, for example under `/opt/n2n-aidesk`, as a user of its own:
 
@@ -65,9 +65,9 @@ For a runnable local demo of the chat window with a fake model (no API keys requ
    node /opt/n2n-aidesk/service/dist/main.js --config /etc/n2n-aidesk/config.json
    ```
 
-   The schema of the SQLite file is created or upgraded at start. The service logs JSON lines to stdout. It stops on `SIGTERM` (or `SIGINT`): it stops taking requests, finishes the work in flight, closes the database and the connection to the site. Run one process per site and database file.
+   The schema of the SQLite file is created or upgraded at start. The service logs JSON lines to stdout. Request logs use route templates because the session ID grants access to the conversation. It stops on `SIGTERM` (or `SIGINT`): it stops taking requests, finishes the work in flight, closes the database and the connection to the site. Run one process per site and database file.
 
-5. **Put it behind HTTPS**: a reverse proxy (nginx, Caddy, …) forwards a host name such as `chat.example.com` to `listen`; set `trustProxy: true` so rate limits see the visitors' addresses. SSE (`GET /chat/:sessionId/events`) needs response buffering off for that path.
+5. **Put it behind HTTPS**: a reverse proxy (nginx, Caddy, …) forwards a host name such as `chat.example.com` to `listen`; with exactly one trusted proxy and no direct access, set `trustProxy: 1` so rate limits use the visitor address supplied by that proxy. SSE (`GET /chat/:sessionId/events`) needs response buffering off for that path. Omit raw request URLs from proxy logs for chat and admin routes to keep session IDs private.
 
 6. **Telegram** (optional): create the bot, add it as an admin of a supergroup with topics enabled, and point the bot's webhook at the service with the configured secret:
 
@@ -89,11 +89,11 @@ One JSON file, given with `--config`. Relative file paths in it are read relativ
 
 | Field | Meaning |
 | --- | --- |
-| `listen.host`, `listen.port` (required) | The address the service listens on, for example `127.0.0.1` and `3000` behind a reverse proxy. |
-| `trustProxy` | `true` behind a reverse proxy, so the visitor's address comes from `X-Forwarded-For` (default `false`). |
+| `listen.host`, `listen.port` (required) | The address the service listens on (port 1–65535), for example `127.0.0.1` and `3000` behind a reverse proxy. |
+| `trustProxy` | Default `false` uses the direct peer. A positive integer trusts that many proxy hops, starting at the service. Use it only with a fixed path that clients cannot shorten. `true` trusts the entire forwarded chain and requires a proxy that overwrites incoming forwarding headers. |
 | `databasePath` (required) | The SQLite file; it and its directory are created when missing. |
 | `origins` (required) | The site origins allowed to call the chat API from a browser, for example `["https://www.example.com"]` (scheme, host and port only). |
-| `model.baseUrl`, `model.apiKey`, `model.model` (required), `model.maxTokens`, `model.extraBody` | An OpenAI-compatible chat completions API, its key, the model, the longest reply in tokens (default 800), and fields merged into every request as they are (for example `{ "thinking": { "type": "disabled" } }` for DeepSeek). |
+| `model.baseUrl`, `model.apiKey`, `model.model` (required), `model.maxTokens`, `model.extraBody` | An OpenAI-compatible chat completions API (HTTP or HTTPS URL without embedded credentials), its key, the model, the longest reply in tokens (default 800), and fields merged into every request as they are (for example `{ "thinking": { "type": "disabled" } }` for DeepSeek). |
 | `maxConcurrentModelRequests` | The most model requests running at once; the others wait their turn (default 4). |
 | `limits` | `ipDaily` and `sessionDaily` (messages per day per visitor address and per conversation, default 100), `messageMinute` (default 10), `handoffMinute` (default 5), `idleMinutes` (a conversation with staff where nobody wrote for that long goes back to the AI, default 30), and `utcOffsetMinutes`: daily counts restart at midnight of that offset from UTC (for example `420` for UTC+7; default 0). Counters are kept in memory. |
 | `web.maxStreamsPerSession` | Open chat windows (event streams) allowed per conversation (default 3). |
@@ -103,8 +103,8 @@ One JSON file, given with `--config`. Relative file paths in it are read relativ
 | `phone` | Phone-number recognition for one country: `countryCode` (digits, for example `"855"`), `trunkPrefix` (for example `"0"`, so `012 345 678` is read as `+85512345678`) and `digitSets` (strings of ten digits from zero to nine read as 0-9, for example Khmer `"០១២៣៤៥៦៧៨៩"`). Without it, only international numbers and plain 8-15 digit numbers are recognized. |
 | `locationCountsTowardDailyLimit` | Whether a message that shares a location counts toward the daily message limit (default `true`). |
 | `actions` | Action buttons: `[{ "name": "book", "label": { "en": "Book now" }, "message": { "en": "I want to book" } }]`, with a label and a message for every language. A tool result that names an action shows its button under the reply. |
-| `site.mcpUrl` or `site.openApiUrl`, `site.secret` | The site's MCP server (Streamable HTTP), or the URL of its OpenAPI document (fetched at start; operations are called on its first `servers` URL, or on the document's origin), and the shared secret sent as `Authorization: Bearer <secret>`. Both URLs must use https (http only for `localhost` and `127.0.0.1`). Without `site`, the AI has no site tools. |
-| `site.eventsUrl` | Where the service sends its events (see [Events](./integration.md#events)), signed with `site.secret`. |
+| `site.mcpUrl` or `site.openApiUrl`, `site.secret` | The site's MCP server (Streamable HTTP), or the URL of its OpenAPI document (fetched at start; operations are called on its first same-origin `servers` URL (a different origin is rejected), or on the document's origin), and the shared secret sent as `Authorization: Bearer <secret>`. Both URLs must use https (http only for `localhost` and `127.0.0.1`). Without `site`, the AI has no site tools. |
+| `site.eventsUrl` | Where the service sends its events (see [Events](./integration.md#events)), signed with `site.secret`. HTTPS is required except on loopback. Embedded credentials prevent startup. Redirects count as failures. |
 | `site.settingsTool` | The name of a site tool the service reads once per turn for that turn's settings: added instructions, limits and rate-limit and tool texts (see [Site settings](./integration.md#site-settings)). It needs `site.mcpUrl` or `site.openApiUrl`, and is not offered to the AI. |
 | `site.beforeTurnTool`, `site.afterTurnTool` | The names of the site tools the service calls in each turn the AI answers: before the model, which may answer the turn instead, and with the final reply, which may replace it (see [Turn tools](./integration.md#turn-tools)). Each needs `site.mcpUrl` or `site.openApiUrl`, and is not offered to the AI. |
 | `site.knowledge` | `refreshMinutes` (how often the site's resources are read again, default 5) and `results` (how many found resources a turn gets, default 5), positive integers (see [Site knowledge](./integration.md#site-knowledge)). Site knowledge is on whenever the site's MCP server declares resources; the field needs `site.mcpUrl`. |
@@ -121,7 +121,7 @@ A complete example:
 ```json
 {
   "listen": { "host": "127.0.0.1", "port": 3000 },
-  "trustProxy": true,
+  "trustProxy": 1,
   "databasePath": "/var/lib/n2n-aidesk/chat.db",
   "origins": ["https://www.example.com"],
   "model": { "baseUrl": "https://api.openai.com/v1", "apiKey": "sk-…", "model": "gpt-4o-mini", "maxTokens": 800 },

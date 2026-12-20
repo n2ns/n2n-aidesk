@@ -8,9 +8,9 @@ Requires Node.js 24 or later. Run everything from the repository root:
 
 ```bash
 npm ci
-npm run build      # all 6 packages in dependency order
-npm run typecheck  # all 6 packages (including tests) and examples
-npm test           # every package's tests (they use temporary SQLite files)
+npm run build      # all 6 packages in dependency order and the service
+npm run typecheck  # all 6 packages, the service, tests and examples
+npm test           # all package and service tests (they use temporary SQLite files)
 ```
 
 A single package runs with `-w`, for example `npm test -w packages/aidesk-core`. Verify a package's tarball contents with `npm pack --dry-run -w packages/<name>`.

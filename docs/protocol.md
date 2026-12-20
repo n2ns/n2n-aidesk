@@ -6,6 +6,10 @@ All routes are under the host's prefix (the widget's `apiUrl`). A session is ide
 
 Errors are JSON objects with an `error` string. Requests that fail Fastify's schema validation get Fastify's standard `400` body (`statusCode`, `code`, `error`, `message`).
 
+## `GET /chat/config`
+
+The standalone service returns `{ enableHandoff, locales, actions }`. The first locale is the default. Each action has a `name` and per-locale `label` and `message` maps. The widget matches the requested locale by full tag, base language, then a variant of the same language before using the default.
+
 ## `POST /chat`
 
 The customer sends a message.
@@ -24,7 +28,7 @@ The customer sends a message.
 | `messages[].content` | string | 1-1000 characters |
 | `messages[].location` | object | optional, only on the last item: `latitude` (-90..90), `longitude` (-180..180), `accuracy` (metres, ≥ 0, optional), `timestamp` (ms, optional) |
 
-No other properties are allowed. The server uses only the last message (and its location); earlier items exist for compatibility, and the model's context comes from the history stored on the server (the last 19 messages, each cut to 1000 characters). The server rounds coordinates to 6 decimals and fills a missing `timestamp` with the time of the request.
+No other properties are allowed. The server uses only the last message (and its location); earlier items exist for compatibility, and the model's context comes from the history stored on the server (the last 19 messages, each cut to 1000 characters). When the customer shares a location, that turn receives only the current message with its location. The server rounds coordinates to 6 decimals and fills a missing `timestamp` with the time of the request.
 
 ### Responses
 
@@ -80,7 +84,7 @@ The stored conversation, for restoring a chat window. Rate limited to 30 request
 
 ## `GET /chat/:sessionId/events`
 
-A Server-Sent Events stream for an open chat window.
+A Server-Sent Events stream for an open chat window. With `@fastify/rate-limit`, each IP can make 30 connection attempts per minute across sessions, separately from the history limit. Excess attempts receive HTTP 429.
 
 Query: `after` (optional integer, 0 to 2^53 - 1): resume after this staff message id. A `Last-Event-ID` header (decimal digits) takes precedence over `after`.
 
@@ -109,4 +113,4 @@ data: {"content":"Hello, this is Anna from support."}
 - `message` (id = the staff message's id): every staff message (role `agent`) after `after` / `Last-Event-ID`, oldest first, read from the database in pages of 100; then, as the delivery worker of any process delivers them, the newer ones, always in id order (a message is never sent after a newer one); each id is sent once per stream.
 - `: ping` comment every 25 seconds; with it the stream reads the delivered staff messages again, so one whose notification was lost arrives within 25 seconds.
 
-The server closes the stream when it shuts down, when a write does not drain within one second, when a live event arrives while a write is still waiting to drain, or when more than 100 live events queue up unsent. The client reconnects with `Last-Event-ID` (or `after`) to resume.
+The server closes the stream when it shuts down, when a write does not drain within one second, when a live event arrives while a write is still waiting to drain, or when more than 100 live events queue up unsent. The client reconnects with `Last-Event-ID` (or `after`) to resume. When the browser stops retrying and reports a closed stream, the widget reconnects after 3 seconds and doubles the delay up to 60 seconds.
