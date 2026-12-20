@@ -1290,7 +1290,8 @@ test("a Telegram private chat calls the turn tools with the reply the customer s
         history: [{ role: "user", content: "Hello" }, { role: "assistant", content: "You said: Hello" }] }],
       ["after_turn", { message: "Again", reply: "好的。", handoff: false, toolCalls: [], siteLocale: "zh",
         history: [{ role: "user", content: "Hello" }, { role: "assistant", content: "You said: Hello" }] }],
-      ["before_turn", { message: "Third", previousReply: "好的。", lastReply: "好的。", siteLocale: "en",
+      // the language the before-turn tool gave is the conversation's from then on
+      ["before_turn", { message: "Third", previousReply: "好的。", lastReply: "好的。", siteLocale: "zh",
         history: [{ role: "user", content: "Hello" }, { role: "assistant", content: "You said: Hello" }, { role: "user", content: "Again" }, { role: "assistant", content: "好的。" }] }],
     ]);
     assert.equal(calls[0].context.channel, "telegram");
@@ -1395,8 +1396,10 @@ test("the before-turn tool may set the turn's language: the reply, the contact q
     await service.chat.start();
     // an English-looking message the site knows to be Chinese: the tools of the turn get zh, and the reply is not translated
     before = () => ({ text: JSON.stringify({ language: "zh" }) });
-    const first = await send(randomUUID(), "Harbor Tower");
+    const firstSession = randomUUID();
+    const first = await send(firstSession, "Harbor Tower");
     assert.equal(first.statusCode, 200, errors.join("\n"));
+    assert.equal((await service.chat.store.getSession(firstSession))?.locale, "zh", "the conversation's stored language follows");
     assert.equal(first.body, "订单状态：已发货");
     assert.equal(site.calls[0].meta["n2n-chat/locale"], "en", "the before-turn tool gets the language read from the message");
     assert.deepEqual(site.calls.slice(1).map((c) => [c.name, c.meta["n2n-chat/locale"]]), [["order_status", "zh"], ["after_turn", "zh"]]);

@@ -393,6 +393,11 @@ export function createStore(db: ChatDatabase, hooks: { bumpSessionEpoch(sessionI
     ).map((row) => ({ ...row, created_at: new Date(row.created_at) }));
   }
 
+  // Sets the conversation's language (a turn's language the site decided).
+  async function setSessionLocale(sessionId: string, locale: string): Promise<void> {
+    db.run("UPDATE chat_sessions SET locale = ? WHERE id = ?", locale, sessionId);
+  }
+
   // Forgets the conversation's shared location (a site tool's clearPlace hint).
   async function clearSharedLocation(sessionId: string): Promise<void> {
     db.run("UPDATE chat_sessions SET shared_location = NULL WHERE id = ?", sessionId);
@@ -518,5 +523,5 @@ export function createStore(db: ChatDatabase, hooks: { bumpSessionEpoch(sessionI
     };
   }
 
-  return { listConversations, conversationRecord, ensureSession, sessionIdByThread, getSession, invalidateDraft, setMode, closeHumanSession, addAgentReply, addAssistantMessageIfAi, hasSessionMovedPast, setPendingHandoff, clearExpiredPendingHandoff, claimPendingHandoff, setCustomerContact, setThread, addMessage, priorForward, rejectForward, releaseForwardKey, bindForward, confirmForward, listHandoffMessages, listMessages, listRecentMessages, listPublicMessages, lastCompletedReply, clearSharedLocation, agentMessagesAfter, deliveredAgentMessagesAfter, purge };
+  return { listConversations, conversationRecord, ensureSession, sessionIdByThread, getSession, invalidateDraft, setMode, closeHumanSession, addAgentReply, addAssistantMessageIfAi, hasSessionMovedPast, setPendingHandoff, clearExpiredPendingHandoff, claimPendingHandoff, setCustomerContact, setThread, addMessage, priorForward, rejectForward, releaseForwardKey, bindForward, confirmForward, listHandoffMessages, listMessages, listRecentMessages, listPublicMessages, lastCompletedReply, clearSharedLocation, setSessionLocale, agentMessagesAfter, deliveredAgentMessagesAfter, purge };
 }
