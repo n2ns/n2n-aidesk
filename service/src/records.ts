@@ -1,6 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 import type { FastifyInstance } from "fastify";
-import type { Chat } from "@n2ns/chat-core";
+import type { Chat } from "@n2ns/aidesk-core";
 
 // The read-only records API for the site's admin pages: GET /admin/sessions (filters locale, mode, q; limit up to
 // 200, default 50; offset; each item with its first visitor message and tokens) and GET /admin/sessions/:id (with

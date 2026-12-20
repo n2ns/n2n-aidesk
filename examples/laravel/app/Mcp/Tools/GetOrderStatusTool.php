@@ -35,10 +35,10 @@ class GetOrderStatusTool extends Tool
             'order_id' => ['required', 'string', 'max:64'],
         ]);
 
-        // Read conversation context forwarded by n2n-chat in tools/call params._meta.
+        // Read conversation context forwarded by n2n-aidesk in tools/call params._meta.
         $meta = $request->meta() ?? [];
-        $sessionId = is_string($meta['n2n-chat/session'] ?? null) ? $meta['n2n-chat/session'] : null;
-        $locale = is_string($meta['n2n-chat/locale'] ?? null) ? $meta['n2n-chat/locale'] : 'en';
+        $sessionId = is_string($meta['n2n-aidesk/session'] ?? null) ? $meta['n2n-aidesk/session'] : null;
+        $locale = is_string($meta['n2n-aidesk/locale'] ?? null) ? $meta['n2n-aidesk/locale'] : 'en';
 
         $orderId = strtoupper(trim($validated['order_id']));
         $order = self::SAMPLE_ORDERS[$orderId] ?? null;
@@ -56,9 +56,9 @@ class GetOrderStatusTool extends Tool
             'session_id' => $sessionId,
         ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
 
-        // Return an action hint in result._meta so n2n-chat displays the configured action button under the reply.
+        // Return an action hint in result._meta so n2n-aidesk displays the configured action button under the reply.
         return Response::make(Response::text($payload))->withMeta([
-            'n2n-chat/action' => 'confirm-delivery',
+            'n2n-aidesk/action' => 'confirm-delivery',
         ]);
     }
 

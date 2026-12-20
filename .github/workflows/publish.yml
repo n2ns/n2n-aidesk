@@ -29,28 +29,28 @@ jobs:
             echo "::error::$GITHUB_REF_TYPE $GITHUB_REF_NAME is not a tag"
             exit 1
           fi
-          for pkg in chat-core chat-tools chat-web chat-telegram chat-widget chat-embed; do
+          for pkg in aidesk-core aidesk-tools aidesk-web aidesk-telegram aidesk-widget aidesk-embed; do
             version=$(node -p "require('./packages/$pkg/package.json').version")
             if [ "$GITHUB_REF_NAME" != "v$version" ]; then
               echo "::error::tag $GITHUB_REF_NAME is not v$version of packages/$pkg"
               exit 1
             fi
           done
-          for pkg in chat-tools chat-web chat-telegram; do
-            range=$(node -p "require('./packages/$pkg/package.json').dependencies['@n2ns/chat-core']")
+          for pkg in aidesk-tools aidesk-web aidesk-telegram; do
+            range=$(node -p "require('./packages/$pkg/package.json').dependencies['@n2ns/aidesk-core']")
             if [ "$range" != "^${GITHUB_REF_NAME#v}" ]; then
-              echo "::error::@n2ns/$pkg depends on @n2ns/chat-core $range, not ^${GITHUB_REF_NAME#v}"
+              echo "::error::@n2ns/$pkg depends on @n2ns/aidesk-core $range, not ^${GITHUB_REF_NAME#v}"
               exit 1
             fi
           done
-          embed_range=$(node -p "require('./packages/chat-embed/package.json').devDependencies['@n2ns/chat-widget']")
+          embed_range=$(node -p "require('./packages/aidesk-embed/package.json').devDependencies['@n2ns/aidesk-widget']")
           if [ "$embed_range" != "^${GITHUB_REF_NAME#v}" ]; then
-            echo "::error::@n2ns/chat-embed depends on @n2ns/chat-widget $embed_range, not ^${GITHUB_REF_NAME#v}"
+            echo "::error::@n2ns/aidesk-embed depends on @n2ns/aidesk-widget $embed_range, not ^${GITHUB_REF_NAME#v}"
             exit 1
           fi
-          telegram_web_range=$(node -p "require('./packages/chat-telegram/package.json').devDependencies['@n2ns/chat-web']")
+          telegram_web_range=$(node -p "require('./packages/aidesk-telegram/package.json').devDependencies['@n2ns/aidesk-web']")
           if [ "$telegram_web_range" != "^${GITHUB_REF_NAME#v}" ]; then
-            echo "::error::@n2ns/chat-telegram devDependencies @n2ns/chat-web is $telegram_web_range, not ^${GITHUB_REF_NAME#v}"
+            echo "::error::@n2ns/aidesk-telegram devDependencies @n2ns/aidesk-web is $telegram_web_range, not ^${GITHUB_REF_NAME#v}"
             exit 1
           fi
 
@@ -67,7 +67,7 @@ jobs:
       # A rerun after a later package failed skips the versions already on npm.
       - name: Publish packages
         run: |
-          for pkg in chat-core chat-tools chat-web chat-telegram chat-widget chat-embed; do
+          for pkg in aidesk-core aidesk-tools aidesk-web aidesk-telegram aidesk-widget aidesk-embed; do
             spec=$(node -p "const p = require('./packages/$pkg/package.json'); p.name + '@' + p.version")
             if npm view "$spec" version > /dev/null 2>&1; then
               echo "$spec is already published"

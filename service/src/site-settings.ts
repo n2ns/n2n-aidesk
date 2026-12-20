@@ -1,4 +1,4 @@
-import type { CoreChatSettings, ToolCallContext, ToolProvider } from "@n2ns/chat-core";
+import type { CoreChatSettings, ToolCallContext, ToolProvider } from "@n2ns/aidesk-core";
 
 // The texts the settings tool may replace, per language: the ones used only within a turn.
 export const SITE_TEXT_KEYS = ["minuteLimit", "dayLimit", "toolError", "failureNote"] as const;

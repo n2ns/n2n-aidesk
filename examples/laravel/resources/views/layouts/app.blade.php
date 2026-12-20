@@ -10,7 +10,7 @@
         @yield('content')
     </main>
 
-    {{-- Load the standalone n2n-chat widget served by your n2n-chat instance --}}
-    <script src="{{ rtrim(config('services.n2n_chat.url'), '/') }}/widget.js" defer></script>
+    {{-- Load the standalone n2n-aidesk widget served by your n2n-aidesk instance --}}
+    <script src="{{ rtrim(config('services.n2n_aidesk.url'), '/') }}/widget.js" defer></script>
 </body>
 </html>

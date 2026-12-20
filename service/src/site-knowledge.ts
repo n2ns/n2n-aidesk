@@ -1,5 +1,5 @@
-import type { TurnInput } from "@n2ns/chat-core";
-import type { McpResource } from "@n2ns/chat-tools";
+import type { TurnInput } from "@n2ns/aidesk-core";
+import type { McpResource } from "@n2ns/aidesk-tools";
 import { failureReason } from "./site-settings.js";
 
 // The site's knowledge: the resources of its MCP server, read at start and every refreshMinutes, given to the model in
@@ -83,7 +83,7 @@ export function siteKnowledge(options: {
       const heading = r.title?.trim() || r.name;
       const text = r.text.slice(0, MAX_TEXT);
       const words = terms([r.name, r.title, r.description, text].filter(Boolean).join("\n"));
-      return { heading, text, pinned: r.meta?.["n2n-chat/pinned"] === true, terms: counts(words), length: words.length };
+      return { heading, text, pinned: r.meta?.["n2n-aidesk/pinned"] === true, terms: counts(words), length: words.length };
     });
     pinned = entries.filter((e) => e.pinned);
     searched = entries.filter((e) => !e.pinned);
@@ -99,7 +99,7 @@ export function siteKnowledge(options: {
       loaded = true;
       failure = undefined;
       // the index is rebuilt only when a resource was added, changed or removed
-      const snapshot = JSON.stringify(resources.map((r) => [r.uri, r.name, r.title, r.description, r.meta?.["n2n-chat/pinned"] === true, r.text.slice(0, MAX_TEXT)]));
+      const snapshot = JSON.stringify(resources.map((r) => [r.uri, r.name, r.title, r.description, r.meta?.["n2n-aidesk/pinned"] === true, r.text.slice(0, MAX_TEXT)]));
       if (snapshot === last) return;
       build(resources);
       last = snapshot;

@@ -1,5 +1,5 @@
-import type { ToolCallContext, ToolProvider, TurnInput } from "@n2ns/chat-core";
-import type { BasicTurnPluginOptions, TurnHints } from "@n2ns/chat-core/helpers";
+import type { ToolCallContext, ToolProvider, TurnInput } from "@n2ns/aidesk-core";
+import type { BasicTurnPluginOptions, TurnHints } from "@n2ns/aidesk-core/helpers";
 import { failureReason, UnusableResult } from "./site-settings.js";
 
 // The site tools called around the model in each turn: beforeTurnTool before it, afterTurnTool with its final reply.

@@ -1,0 +1,86 @@
+{
+  "name": "@n2ns/aidesk-core",
+  "version": "0.1.0",
+  "description": "Site-agnostic AI customer support chat core with human handoff, SQLite storage, rate limits, and channel interfaces.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/n2ns/n2n-aidesk.git",
+    "directory": "packages/aidesk-core"
+  },
+  "homepage": "https://github.com/n2ns/n2n-aidesk/tree/main/packages/aidesk-core#readme",
+  "bugs": {
+    "url": "https://github.com/n2ns/n2n-aidesk/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "type": "module",
+  "files": [
+    "dist",
+    "migrations",
+    "README.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./contact": {
+      "types": "./dist/contact.d.ts",
+      "import": "./dist/contact.js"
+    },
+    "./events": {
+      "types": "./dist/events.d.ts",
+      "import": "./dist/events.js"
+    },
+    "./helpers": {
+      "types": "./dist/helpers/index.d.ts",
+      "import": "./dist/helpers/index.js"
+    },
+    "./llm": {
+      "types": "./dist/llm.d.ts",
+      "import": "./dist/llm.js"
+    },
+    "./queue": {
+      "types": "./dist/queue.d.ts",
+      "import": "./dist/queue.js"
+    },
+    "./rate-limit": {
+      "types": "./dist/rate-limit.d.ts",
+      "import": "./dist/rate-limit.js"
+    },
+    "./store": {
+      "types": "./dist/store.d.ts",
+      "import": "./dist/store.js"
+    },
+    "./types": {
+      "types": "./dist/types.d.ts",
+      "import": "./dist/types.js"
+    },
+    "./migrations/0001_core.sql": "./migrations/0001_core.sql",
+    "./migrations/0002_forward_rejected.sql": "./migrations/0002_forward_rejected.sql",
+    "./internal": {
+      "types": "./dist/internal.d.ts",
+      "import": "./dist/internal.js"
+    },
+    "./migrations/0003_deliveries.sql": "./migrations/0003_deliveries.sql",
+    "./migrations/0006_site_events.sql": "./migrations/0006_site_events.sql"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.examples.json --noEmit && tsc -p tsconfig.test.json",
+    "test": "node --test --test-force-exit \"test/*.test.ts\""
+  },
+  "dependencies": {
+    "ajv": "^8.20.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2"
+  }
+}

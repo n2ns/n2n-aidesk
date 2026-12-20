@@ -1,6 +1,6 @@
 # Local End-to-End Example
 
-A runnable example combining `@n2ns/chat-core`, `@n2ns/chat-web`, and `@n2ns/chat-embed` with a fake `LlmClient` (no OpenAI or Telegram credentials required).
+A runnable example combining `@n2ns/aidesk-core`, `@n2ns/aidesk-web`, and `@n2ns/aidesk-embed` with a fake `LlmClient` (no OpenAI or Telegram credentials required).
 
 ## Prerequisites
 
@@ -10,7 +10,7 @@ A runnable example combining `@n2ns/chat-core`, `@n2ns/chat-web`, and `@n2ns/cha
 ## Run
 
 ```bash
-DATABASE_PATH=/tmp/n2n_chat_demo.db node examples/server.ts
+DATABASE_PATH=/tmp/n2n_aidesk_demo.db node examples/server.ts
 ```
 
 The service creates the SQLite file and its schema on start.
@@ -20,5 +20,5 @@ Open <http://127.0.0.1:3000> in your browser and click the chat button in the bo
 When finished:
 
 ```bash
-rm -f /tmp/n2n_chat_demo.db /tmp/n2n_chat_demo.db-wal /tmp/n2n_chat_demo.db-shm
+rm -f /tmp/n2n_aidesk_demo.db /tmp/n2n_aidesk_demo.db-wal /tmp/n2n_aidesk_demo.db-shm
 ```

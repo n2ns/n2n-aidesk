@@ -8,8 +8,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import type { LlmClient, ToolCallContext } from "@n2ns/chat-core";
-import { chatContext } from "@n2ns/chat-core/internal";
+import type { LlmClient, ToolCallContext } from "@n2ns/aidesk-core";
+import { chatContext } from "@n2ns/aidesk-core/internal";
 import { createService } from "../dist/app.js";
 import { loadConfig, parseConfig } from "../dist/config.js";
 
@@ -29,7 +29,7 @@ const fakeLlm: LlmClient = {
 };
 
 function tempDir() {
-  return mkdtempSync(join(tmpdir(), "n2n-chat-service-test-"));
+  return mkdtempSync(join(tmpdir(), "n2n-aidesk-service-test-"));
 }
 
 function writeConfig(dir: string, extra: Record<string, unknown> = {}) {
@@ -634,7 +634,7 @@ test("a model API refusal of the key or the balance is told to the alerts chat o
     await ask();
     await new Promise((r) => setTimeout(r, 50));
     const alerts = telegramCalls.filter((c) => c.method === "sendMessage" && c.body.chat_id === "-1009").map((c) => c.body.text);
-    assert.deepEqual(alerts, ["n2n-chat 调用模型接口：余额不足（HTTP 402）。", "n2n-chat 调用模型接口：鉴权失败（HTTP 401）。"]);
+    assert.deepEqual(alerts, ["n2n-aidesk 调用模型接口：余额不足（HTTP 402）。", "n2n-aidesk 调用模型接口：鉴权失败（HTTP 401）。"]);
   } finally {
     await service.close();
     rmSync(dir, { recursive: true, force: true });
@@ -1072,15 +1072,15 @@ test("an MCP site's before-turn and after-turn tools: called once per message ar
     assert.equal(first.body, "You said: Hello");
     assert.deepEqual(site.calls.map((c) => c.name), ["before_turn", "after_turn"]);
     assert.deepEqual(called("before_turn")[0].args, { message: "Hello", siteLocale: "en", history: [] });
-    assert.equal(called("before_turn")[0].meta["n2n-chat/session"], sessionId);
-    assert.equal(called("before_turn")[0].meta["n2n-chat/channel"], "web");
-    assert.equal(called("before_turn")[0].meta["n2n-chat/locale"], "en");
+    assert.equal(called("before_turn")[0].meta["n2n-aidesk/session"], sessionId);
+    assert.equal(called("before_turn")[0].meta["n2n-aidesk/channel"], "web");
+    assert.equal(called("before_turn")[0].meta["n2n-aidesk/locale"], "en");
     assert.deepEqual(called("after_turn")[0].args, { message: "Hello", reply: "You said: Hello", handoff: false, toolCalls: [], siteLocale: "en", history: [] });
-    assert.equal(called("after_turn")[0].meta["n2n-chat/session"], sessionId);
+    assert.equal(called("after_turn")[0].meta["n2n-aidesk/session"], sessionId);
     assert.deepEqual(requests[0].tools?.map((tool) => tool.name), ["order_status"], "the hook tools are not offered to the model");
 
     // the after-turn tool replaces the reply and gives an action; it sees the site tool calls in order
-    after = () => ({ text: JSON.stringify({ reply: "Your order ships today." }), meta: { "n2n-chat/action": "confirm-order" } });
+    after = () => ({ text: JSON.stringify({ reply: "Your order ships today." }), meta: { "n2n-aidesk/action": "confirm-order" } });
     site.calls.length = 0;
     const second = await send([{ role: "user", content: "Hello" }, { role: "assistant", content: "Shown reply" }, { role: "user", content: "lookup" }]);
     assert.equal(second.statusCode, 200);
@@ -1105,7 +1105,7 @@ test("an MCP site's before-turn and after-turn tools: called once per message ar
     assert.equal(stored.at(-1), "Your order ships today.", "the replaced reply is stored");
 
     // a reply from the before-turn tool answers without the model; its hints apply; the after-turn tool is not called
-    before = () => ({ text: JSON.stringify({ reply: "Answered by the site." }), meta: { "n2n-chat/action": "confirm-order" } });
+    before = () => ({ text: JSON.stringify({ reply: "Answered by the site." }), meta: { "n2n-aidesk/action": "confirm-order" } });
     site.calls.length = 0;
     requests.length = 0;
     const third = await send([{ role: "user", content: "My location", location: { latitude: 11.5, longitude: 104.9 } }]);
@@ -1115,7 +1115,7 @@ test("an MCP site's before-turn and after-turn tools: called once per message ar
     assert.equal(requests.length, 0, "the model is not asked");
     assert.deepEqual(site.calls.map((c) => c.name), ["before_turn"]);
     assert.deepEqual(called("before_turn")[0].args, { message: "", lastReply: "Your order ships today.", siteLocale: "en", history: [] }, "a shared location has no words");
-    assert.equal((called("before_turn")[0].meta["n2n-chat/place"] as { latitude: number }).latitude, 11.5);
+    assert.equal((called("before_turn")[0].meta["n2n-aidesk/place"] as { latitude: number }).latitude, 11.5);
     const records = await service.chat.store.listMessages(sessionId);
     assert.deepEqual(records.slice(-2).map((m) => [m.role, m.content.startsWith("My location") ? "My location" : m.content]),
       [["user", "My location"], ["assistant", "Answered by the site."]]);
@@ -1128,7 +1128,7 @@ test("an MCP site's before-turn and after-turn tools: called once per message ar
       method: "POST", url: "/chat", payload: { sessionId: randomUUID(), locale: "zh", messages: [{ role: "user", content: "Harbor Tower" }] },
     });
     assert.equal(page.statusCode, 200);
-    assert.deepEqual(site.calls.map((c) => [c.name, (c.args as { siteLocale?: string }).siteLocale, c.meta["n2n-chat/locale"]]),
+    assert.deepEqual(site.calls.map((c) => [c.name, (c.args as { siteLocale?: string }).siteLocale, c.meta["n2n-aidesk/locale"]]),
       [["before_turn", "zh", "en"], ["after_turn", "zh", "en"]]);
 
     // a before-turn tool that fails or gives an unusable result: the turn answers with toolError; the log has no values
@@ -1427,11 +1427,11 @@ test("the before-turn tool may set the turn's language: the reply, the contact q
     assert.equal(first.statusCode, 200, errors.join("\n"));
     assert.equal((await service.chat.store.getSession(firstSession))?.locale, "zh", "the conversation's stored language follows");
     assert.equal(first.body, "订单状态：已发货");
-    assert.equal(site.calls[0].meta["n2n-chat/locale"], "en", "the before-turn tool gets the language read from the message");
-    assert.deepEqual(site.calls.slice(1).map((c) => [c.name, c.meta["n2n-chat/locale"]]), [["order_status", "zh"], ["after_turn", "zh"]]);
+    assert.equal(site.calls[0].meta["n2n-aidesk/locale"], "en", "the before-turn tool gets the language read from the message");
+    assert.deepEqual(site.calls.slice(1).map((c) => [c.name, c.meta["n2n-aidesk/locale"]]), [["order_status", "zh"], ["after_turn", "zh"]]);
 
     // with a reply that hands over: the contact question is asked in the site's language
-    before = () => ({ text: JSON.stringify({ reply: "好的，马上为您转接。", language: "zh" }), meta: { "n2n-chat/handoff": true } });
+    before = () => ({ text: JSON.stringify({ reply: "好的，马上为您转接。", language: "zh" }), meta: { "n2n-aidesk/handoff": true } });
     const handedOver = randomUUID();
     const asked = await send(handedOver, "Harbor Tower");
     assert.equal(asked.statusCode, 200);
@@ -1461,7 +1461,7 @@ test("an after-turn reply decides the turn's hints and handoff; {} merges them",
   let after: () => SiteAnswer = () => ({ text: "{}" });
   const site = await mcpSite(["after_turn", "order_status"], (call) => call.name === "after_turn"
     ? after()
-    : { text: "covered", meta: { "n2n-chat/action": "confirm-order", "n2n-chat/handoff": true, "n2n-chat/staffNote": "From the tool" } });
+    : { text: "covered", meta: { "n2n-aidesk/action": "confirm-order", "n2n-aidesk/handoff": true, "n2n-aidesk/staffNote": "From the tool" } });
   const llm: LlmClient = {
     model: "fake-decide",
     async stream(request) {
@@ -1511,7 +1511,7 @@ test("an after-turn reply decides the turn's hints and handoff; {} merges them",
     assert.equal((await service.chat.store.getSession(own))?.pending_handoff, null);
 
     // a reply with its own hints: only those count
-    after = () => ({ text: JSON.stringify({ reply: "Please confirm." }), meta: { "n2n-chat/action": "confirm-order" } });
+    after = () => ({ text: JSON.stringify({ reply: "Please confirm." }), meta: { "n2n-aidesk/action": "confirm-order" } });
     const withHints = randomUUID();
     const confirm = await send(withHints, "person");
     assert.equal(confirm.body, "Please confirm.");
@@ -1532,7 +1532,7 @@ test("a clearPlace hint of a tool, the before-turn or the after-turn tool forget
   const site = await mcpSite(["before_turn", "after_turn", "order_status"], (call) => {
     if (call.name === "before_turn") return beforeAnswer;
     if (call.name === "after_turn") return afterAnswer;
-    return { text: "submitted", ...(toolClears ? { meta: { "n2n-chat/clearPlace": true } } : {}) };
+    return { text: "submitted", ...(toolClears ? { meta: { "n2n-aidesk/clearPlace": true } } : {}) };
   });
   const requests: ModelRequestSeen[] = [];
   const service = await createService(loadConfig(writeConfig(dir, {
@@ -1547,8 +1547,8 @@ test("a clearPlace hint of a tool, the before-turn or the after-turn tool forget
   try {
     for (const [name, arrange] of [
       ["a tool", () => { toolClears = true; }],
-      ["the before-turn tool", () => { beforeAnswer = { text: JSON.stringify({ reply: "Order placed." }), meta: { "n2n-chat/clearPlace": true } }; }],
-      ["the after-turn tool", () => { afterAnswer = { text: JSON.stringify({ reply: "Order placed." }), meta: { "n2n-chat/clearPlace": true } }; }],
+      ["the before-turn tool", () => { beforeAnswer = { text: JSON.stringify({ reply: "Order placed." }), meta: { "n2n-aidesk/clearPlace": true } }; }],
+      ["the after-turn tool", () => { afterAnswer = { text: JSON.stringify({ reply: "Order placed." }), meta: { "n2n-aidesk/clearPlace": true } }; }],
     ] as [string, () => void][]) {
       toolClears = false;
       beforeAnswer = { text: "{}" };
@@ -1564,7 +1564,7 @@ test("a clearPlace hint of a tool, the before-turn or the after-turn tool forget
       afterAnswer = { text: "{}" };
       site.calls.length = 0;
       await send(sessionId, "lookup");
-      assert.ok(site.calls.every((c) => c.meta["n2n-chat/place"] === undefined), `${name}: later turns carry no place`);
+      assert.ok(site.calls.every((c) => c.meta["n2n-aidesk/place"] === undefined), `${name}: later turns carry no place`);
     }
   } finally {
     await service.close();
@@ -1607,12 +1607,12 @@ test("site.knowledge has defaults with the site's MCP server, takes positive int
 test("the site's resources: the pinned ones in every turn, the others found by the visitor's words, before the knowledge files", async () => {
   const dir = tempDir();
   const knowledge = siteResources([
-    { uri: "kb://hours", name: "hours", title: "Opening hours", _meta: { "n2n-chat/pinned": true }, text: "Open daily 8-20." },
+    { uri: "kb://hours", name: "hours", title: "Opening hours", _meta: { "n2n-aidesk/pinned": true }, text: "Open daily 8-20." },
     { uri: "kb://refund", name: "refund", title: "Refunds", text: "Refunds take seven days. 退款需要七天。" },
     { uri: "kb://router", name: "wifi-router", description: "Router setup", text: "Restart the router. ការដំឡើងរ៉ោតទ័រ" },
     { uri: "kb://plans", name: "plans", text: "Fiber plans start at 20 dollars." },
     { uri: "kb://logo", name: "logo", blob: "aGVsbG8=" },
-    { uri: "kb://contact", name: "contact", title: " ", _meta: { "n2n-chat/pinned": true }, text: "Call us." },
+    { uri: "kb://contact", name: "contact", title: " ", _meta: { "n2n-aidesk/pinned": true }, text: "Call us." },
   ]);
   const site = await mcpSite([], () => ({ text: "" }), knowledge);
   const requests: ModelRequestSeen[] = [];
@@ -1724,7 +1724,7 @@ test("the knowledge section: a resource's text is cut at 20,000 characters, the 
     knowledge.stop();
     return knowledge;
   };
-  const pinned = { "n2n-chat/pinned": true };
+  const pinned = { "n2n-aidesk/pinned": true };
   const long = await read([{ uri: "a", name: "a", text: "y".repeat(30_000), meta: pinned }]);
   assert.equal(long.section(""), `${KNOWLEDGE_HEADING}\n\n### a\n${"y".repeat(20_000)}`);
 

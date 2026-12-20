@@ -1,5 +1,5 @@
 {
-  "name": "n2n-chat",
+  "name": "n2n-aidesk",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
@@ -11,8 +11,8 @@
     "node": ">=24"
   },
   "scripts": {
-    "build": "npm run build -w packages/chat-core -w packages/chat-tools -w packages/chat-web -w packages/chat-telegram -w packages/chat-widget -w packages/chat-embed -w service",
-    "typecheck": "npm run typecheck -w packages/chat-core -w packages/chat-tools -w packages/chat-web -w packages/chat-telegram -w packages/chat-widget -w packages/chat-embed -w service && tsc -p tsconfig.examples.json --noEmit",
-    "test": "npm test -w packages/chat-core -w packages/chat-tools -w packages/chat-web -w packages/chat-telegram -w packages/chat-widget -w packages/chat-embed -w service"
+    "build": "npm run build -w packages/aidesk-core -w packages/aidesk-tools -w packages/aidesk-web -w packages/aidesk-telegram -w packages/aidesk-widget -w packages/aidesk-embed -w service",
+    "typecheck": "npm run typecheck -w packages/aidesk-core -w packages/aidesk-tools -w packages/aidesk-web -w packages/aidesk-telegram -w packages/aidesk-widget -w packages/aidesk-embed -w service && tsc -p tsconfig.examples.json --noEmit",
+    "test": "npm test -w packages/aidesk-core -w packages/aidesk-tools -w packages/aidesk-web -w packages/aidesk-telegram -w packages/aidesk-widget -w packages/aidesk-embed -w service"
   }
 }

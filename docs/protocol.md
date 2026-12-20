@@ -1,6 +1,6 @@
-# n2n-chat web protocol
+# n2n-aidesk web protocol
 
-The HTTP and Server-Sent Events protocol between the browser (`@n2ns/chat-widget`) and the server routes of the web customer channel. It describes the current implementation; the widget and the server change only together with this document.
+The HTTP and Server-Sent Events protocol between the browser (`@n2ns/aidesk-widget`) and the server routes of the web customer channel. It describes the current implementation; the widget and the server change only together with this document.
 
 All routes are under the host's prefix (the widget's `apiUrl`). A session is identified by a random UUIDv4 `sessionId` the browser creates; possession of it is the only authorization, so hosts should keep it out of access logs. IDs are matched case-insensitively. Every route answers `404 {"error": "Unknown chat session"}` for a session that exists on another channel (for example Telegram).
 

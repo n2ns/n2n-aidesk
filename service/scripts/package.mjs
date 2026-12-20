@@ -1,6 +1,6 @@
-// Builds the ready-to-run release of the service: release/n2n-chat-service-<version>/ holds package.json, node_modules
+// Builds the ready-to-run release of the service: release/n2n-aidesk-service-<version>/ holds package.json, node_modules
 // with the production dependencies (the workspace packages included as packed tarballs) and service/dist, and
-// release/n2n-chat-service-<version>.tar.gz is that directory packed. Run it from the repository (npm run package -w
+// release/n2n-aidesk-service-<version>.tar.gz is that directory packed. Run it from the repository (npm run package -w
 // service); it builds every workspace first and needs the npm registry for the third-party dependencies. On the
 // server, unpack and start: node service/dist/main.js --config <file>.
 import { execFileSync } from "node:child_process";
@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const service = JSON.parse(readFileSync(join(root, "service/package.json"), "utf8"));
-const name = `n2n-chat-service-${service.version}`;
+const name = `n2n-aidesk-service-${service.version}`;
 const releaseDir = join(root, "release");
 const out = join(releaseDir, name);
 const packs = join(out, ".packs");
@@ -32,7 +32,7 @@ for (const dep of Object.keys(service.dependencies).filter((d) => d.startsWith("
 }
 
 writeFileSync(join(out, "package.json"), JSON.stringify({
-  name: "n2n-chat-service",
+  name: "n2n-aidesk-service",
   version: service.version,
   private: true,
   license: service.license,

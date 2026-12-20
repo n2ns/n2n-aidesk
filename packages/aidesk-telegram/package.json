@@ -1,0 +1,73 @@
+{
+  "name": "@n2ns/aidesk-telegram",
+  "version": "0.1.0",
+  "description": "Telegram staff-desk (forum topics), customer bot, shared webhook, and alert channels for n2n-aidesk.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/n2ns/n2n-aidesk.git",
+    "directory": "packages/aidesk-telegram"
+  },
+  "homepage": "https://github.com/n2ns/n2n-aidesk/tree/main/packages/aidesk-telegram#readme",
+  "bugs": {
+    "url": "https://github.com/n2ns/n2n-aidesk/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "type": "module",
+  "files": [
+    "dist",
+    "migrations",
+    "README.md",
+    "LICENSE"
+  ],
+  "exports": {
+    "./bot": {
+      "types": "./dist/bot.d.ts",
+      "import": "./dist/bot.js"
+    },
+    "./agent": {
+      "types": "./dist/agent.d.ts",
+      "import": "./dist/agent.js"
+    },
+    "./customer": {
+      "types": "./dist/customer.d.ts",
+      "import": "./dist/customer.js"
+    },
+    "./webhook": {
+      "types": "./dist/webhook.d.ts",
+      "import": "./dist/webhook.js"
+    },
+    "./alert": {
+      "types": "./dist/alert.d.ts",
+      "import": "./dist/alert.js"
+    },
+    "./migrations": {
+      "types": "./dist/migrations.d.ts",
+      "import": "./dist/migrations.js"
+    },
+    "./migrations/0004_telegram.sql": "./migrations/0004_telegram.sql",
+    "./migrations/0005_telegram_inbound.sql": "./migrations/0005_telegram_inbound.sql"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json",
+    "test": "node --test --test-force-exit \"test/*.test.ts\""
+  },
+  "dependencies": {
+    "@n2ns/aidesk-core": "^0.1.0"
+  },
+  "peerDependencies": {
+    "fastify": "^5.0.0"
+  },
+  "devDependencies": {
+    "@n2ns/aidesk-web": "^0.1.0",
+    "@types/node": "^26.6.12",
+    "fastify": "5.12.8",
+    "typescript": "^7.0.2"
+  }
+}

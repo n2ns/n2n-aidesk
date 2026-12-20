@@ -1,5 +1,5 @@
-import type { HandoffPlugin, Place, Role } from "@n2ns/chat-core";
-import { accuracyNote, type AccuracyFormats, type DefaultHandoffPluginOptions } from "@n2ns/chat-core/helpers";
+import type { HandoffPlugin, Place, Role } from "@n2ns/aidesk-core";
+import { accuracyNote, type AccuracyFormats, type DefaultHandoffPluginOptions } from "@n2ns/aidesk-core/helpers";
 import type { LanguageTexts, ServiceConfig, StaffTexts } from "./config.js";
 
 // One text of every language that configures it: { locale: text }.
@@ -85,7 +85,7 @@ export function modelAlert(status: number, language: "en" | "zh"): { key: string
   if (status !== 401 && status !== 402 && status !== 403) return undefined;
   const balance = status === 402;
   const text = language === "zh"
-    ? `n2n-chat 调用模型接口：${balance ? "余额不足" : "鉴权失败"}（HTTP ${status}）。`
-    : `n2n-chat model API: ${balance ? "insufficient balance" : "authentication failed"} (HTTP ${status}).`;
+    ? `n2n-aidesk 调用模型接口：${balance ? "余额不足" : "鉴权失败"}（HTTP ${status}）。`
+    : `n2n-aidesk model API: ${balance ? "insufficient balance" : "authentication failed"} (HTTP ${status}).`;
   return { key: balance ? "balance" : "auth", text };
 }

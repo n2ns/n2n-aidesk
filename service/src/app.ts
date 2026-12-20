@@ -3,16 +3,16 @@ import { createRequire } from "node:module";
 import cors from "@fastify/cors";
 import rateLimit from "@fastify/rate-limit";
 import Fastify, { type FastifyInstance } from "fastify";
-import { createChat, createOpenAiClient, createPhoneRules, type Chat, type ChatLogger, type CustomerChannel, type LlmClient, type ToolProvider, type TurnPlugin } from "@n2ns/chat-core";
-import { createBasicTurnPlugin, createCooldownAlert, createDefaultHandoffPlugin, TRANSFER_TO_HUMAN_TOOL } from "@n2ns/chat-core/helpers";
-import { telegramAlert } from "@n2ns/chat-telegram/alert";
-import { telegramAgent } from "@n2ns/chat-telegram/agent";
-import { createTelegramBot } from "@n2ns/chat-telegram/bot";
-import { telegramCustomer } from "@n2ns/chat-telegram/customer";
-import { TELEGRAM_MIGRATIONS } from "@n2ns/chat-telegram/migrations";
-import { telegramWebhook } from "@n2ns/chat-telegram/webhook";
-import { createMcpToolProvider, createOpenApiToolProvider, type McpToolProvider } from "@n2ns/chat-tools";
-import { webChannel } from "@n2ns/chat-web";
+import { createChat, createOpenAiClient, createPhoneRules, type Chat, type ChatLogger, type CustomerChannel, type LlmClient, type ToolProvider, type TurnPlugin } from "@n2ns/aidesk-core";
+import { createBasicTurnPlugin, createCooldownAlert, createDefaultHandoffPlugin, TRANSFER_TO_HUMAN_TOOL } from "@n2ns/aidesk-core/helpers";
+import { telegramAlert } from "@n2ns/aidesk-telegram/alert";
+import { telegramAgent } from "@n2ns/aidesk-telegram/agent";
+import { createTelegramBot } from "@n2ns/aidesk-telegram/bot";
+import { telegramCustomer } from "@n2ns/aidesk-telegram/customer";
+import { TELEGRAM_MIGRATIONS } from "@n2ns/aidesk-telegram/migrations";
+import { telegramWebhook } from "@n2ns/aidesk-telegram/webhook";
+import { createMcpToolProvider, createOpenApiToolProvider, type McpToolProvider } from "@n2ns/aidesk-tools";
+import { webChannel } from "@n2ns/aidesk-web";
 import type { ServiceConfig } from "./config.js";
 import { recordsRoutes } from "./records.js";
 import { knowledgeQuery, siteKnowledge } from "./site-knowledge.js";
@@ -162,7 +162,7 @@ export async function createService(config: ServiceConfig, overrides: ServiceOve
     logger,
   });
 
-  const widget = readFileSync(createRequire(import.meta.url).resolve("@n2ns/chat-embed/chat-embed.js"), "utf8");
+  const widget = readFileSync(createRequire(import.meta.url).resolve("@n2ns/aidesk-embed/aidesk-embed.js"), "utf8");
   await app.register(cors, { origin: config.origins });
   await app.register(rateLimit, { global: false });
   await app.register(chat.fastify);

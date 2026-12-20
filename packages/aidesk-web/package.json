@@ -1,0 +1,49 @@
+{
+  "name": "@n2ns/aidesk-web",
+  "version": "0.1.0",
+  "description": "The web customer channel of n2n-aidesk: chat HTTP routes, the SSE stream and web presence for Fastify.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/n2ns/n2n-aidesk.git",
+    "directory": "packages/aidesk-web"
+  },
+  "homepage": "https://github.com/n2ns/n2n-aidesk/tree/main/packages/aidesk-web#readme",
+  "bugs": {
+    "url": "https://github.com/n2ns/n2n-aidesk/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "type": "module",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json",
+    "test": "node --test --test-force-exit \"test/*.test.ts\""
+  },
+  "dependencies": {
+    "@n2ns/aidesk-core": "^0.1.0"
+  },
+  "peerDependencies": {
+    "fastify": "^5.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "fastify": "5.12.8",
+    "typescript": "^7.0.2"
+  }
+}

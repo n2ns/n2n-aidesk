@@ -1,0 +1,47 @@
+{
+  "name": "@n2ns/aidesk-tools",
+  "version": "0.1.0",
+  "description": "Site business-logic tool providers for n2n-aidesk: MCP (Streamable HTTP) client and OpenAPI HTTP tool adapter.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/n2ns/n2n-aidesk.git",
+    "directory": "packages/aidesk-tools"
+  },
+  "homepage": "https://github.com/n2ns/n2n-aidesk/tree/main/packages/aidesk-tools#readme",
+  "bugs": {
+    "url": "https://github.com/n2ns/n2n-aidesk/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "type": "module",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "test": "node --test --test-force-exit \"test/*.test.ts\""
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "@n2ns/aidesk-core": "^0.1.0",
+    "ajv": "^8.20.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2"
+  }
+}

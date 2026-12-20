@@ -3,9 +3,9 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import Fastify from "fastify";
-import { createChat, type LlmClient, type StreamEvent } from "@n2ns/chat-core";
-import { createBasicTurnPlugin } from "@n2ns/chat-core/helpers";
-import { webChannel } from "@n2ns/chat-web";
+import { createChat, type LlmClient, type StreamEvent } from "@n2ns/aidesk-core";
+import { createBasicTurnPlugin } from "@n2ns/aidesk-core/helpers";
+import { webChannel } from "@n2ns/aidesk-web";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
@@ -50,11 +50,11 @@ export async function startExampleServer(options: {
   });
 
   const html = readFileSync(join(here, "index.html"), "utf8");
-  const embedBundle = readFileSync(require.resolve("@n2ns/chat-embed/chat-embed.js"), "utf8");
+  const embedBundle = readFileSync(require.resolve("@n2ns/aidesk-embed/aidesk-embed.js"), "utf8");
 
   const app = Fastify({ logger: false });
   app.get("/", async (_req, reply) => reply.type("text/html; charset=utf-8").send(html));
-  app.get("/chat-embed.js", async (_req, reply) =>
+  app.get("/aidesk-embed.js", async (_req, reply) =>
     reply.type("application/javascript; charset=utf-8").send(embedBundle),
   );
   await app.register(chat.fastify);
@@ -72,12 +72,12 @@ const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv
 if (isMain) {
   const databasePath = process.env.DATABASE_PATH;
   if (!databasePath) {
-    console.error("Set DATABASE_PATH to a SQLite database file (for example: /tmp/n2n_chat_demo.db)");
+    console.error("Set DATABASE_PATH to a SQLite database file (for example: /tmp/n2n_aidesk_demo.db)");
     process.exit(1);
   }
   const port = Number(process.env.PORT ?? 3000);
   const server = await startExampleServer({ databasePath, port });
-  console.log(`n2n-chat example listening on ${server.address}`);
+  console.log(`n2n-aidesk example listening on ${server.address}`);
   for (const sig of ["SIGINT", "SIGTERM"] as const) {
     process.on(sig, () => {
       void server.close().then(() => process.exit(0));
