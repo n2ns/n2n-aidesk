@@ -54,7 +54,7 @@ export function parseToolHints(
 
   if (raw.staffNote !== undefined && raw.staffNote !== null) {
     if (typeof raw.staffNote === "string") {
-      const trimmed = raw.staffNote.trim();
+      const trimmed = raw.staffNote.replace(/\r\n/g, "\n").trim();
       if (trimmed.length > 0 && trimmed.length <= MAX_STAFF_NOTE_CHARS && !MULTILINE_CTRL_RE.test(trimmed)) {
         hints.staffNote = trimmed;
       } else {
@@ -94,7 +94,7 @@ export function parseToolHints(
 
   if (raw.connecting !== undefined && raw.connecting !== null) {
     if (typeof raw.connecting === "string") {
-      const trimmed = raw.connecting.trim();
+      const trimmed = raw.connecting.replace(/\r\n/g, "\n").trim();
       if (trimmed.length > 0 && trimmed.length <= MAX_CONNECTING_CHARS && !MULTILINE_CTRL_RE.test(trimmed)) {
         hints.connecting = trimmed;
       } else {

@@ -28,7 +28,7 @@ async function main() {
     if (!target || rest.length > 2) throw new Error(USAGE);
     // opening a missing file would create an empty database and back that up
     if (!existsSync(config.databasePath)) throw new Error(`The database ${config.databasePath} does not exist`);
-    const source = new DatabaseSync(config.databasePath);
+    const source = new DatabaseSync(config.databasePath, { timeout: 5000 });
     try {
       const pages = await backup(source, target);
       console.log(`Backed up ${config.databasePath} to ${target} (${pages} pages)`);

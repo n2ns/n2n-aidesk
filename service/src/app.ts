@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import cors from "@fastify/cors";
 import rateLimit from "@fastify/rate-limit";
-import Fastify, { type FastifyInstance } from "fastify";
+import Fastify, { LogController, type FastifyInstance, type FastifyRequest } from "fastify";
 import { createChat, createOpenAiClient, createPhoneRules, type Chat, type ChatLogger, type CustomerChannel, type LlmClient, type ToolProvider, type TurnPlugin } from "@n2ns/aidesk-core";
 import { createBasicTurnPlugin, createCooldownAlert, createDefaultHandoffPlugin, TRANSFER_TO_HUMAN_TOOL } from "@n2ns/aidesk-core/helpers";
 import { telegramAlert } from "@n2ns/aidesk-telegram/alert";
@@ -11,7 +11,7 @@ import { createTelegramBot } from "@n2ns/aidesk-telegram/bot";
 import { telegramCustomer } from "@n2ns/aidesk-telegram/customer";
 import { TELEGRAM_MIGRATIONS } from "@n2ns/aidesk-telegram/migrations";
 import { telegramWebhook } from "@n2ns/aidesk-telegram/webhook";
-import { createMcpToolProvider, createOpenApiToolProvider, type McpToolProvider } from "@n2ns/aidesk-tools";
+import { createMcpToolProvider, loadOpenApiToolProvider, type McpToolProvider } from "@n2ns/aidesk-tools";
 import { webChannel } from "@n2ns/aidesk-web";
 import type { ServiceConfig } from "./config.js";
 import { recordsRoutes } from "./records.js";
@@ -44,15 +44,7 @@ function systemPrompt(config: ServiceConfig) {
 async function siteTools(config: ServiceConfig): Promise<(ToolProvider & { close?(): Promise<void> }) | undefined> {
   const site = config.site;
   if (site?.mcpUrl) return createMcpToolProvider({ url: site.mcpUrl, secret: site.secret });
-  if (site?.openApiUrl) {
-    const res = await fetch(site.openApiUrl, { headers: { Authorization: `Bearer ${site.secret}` }, signal: AbortSignal.timeout(15_000) });
-    if (!res.ok) throw new Error(`The OpenAPI document ${site.openApiUrl} answered HTTP ${res.status}`);
-    const document = await res.json() as Record<string, unknown>;
-    // the operations are called on the document's first server (relative to the document's URL), or on its origin
-    const servers = Array.isArray(document.servers) ? document.servers as { url?: unknown }[] : [];
-    const server = typeof servers[0]?.url === "string" ? servers[0].url : "/";
-    return createOpenApiToolProvider({ document, baseUrl: new URL(server, site.openApiUrl).href, secret: site.secret });
-  }
+  if (site?.openApiUrl) return loadOpenApiToolProvider(site.openApiUrl, site.secret);
   return undefined;
 }
 
@@ -67,7 +59,16 @@ export async function createService(config: ServiceConfig, overrides: ServiceOve
   const modelTools: ToolProvider | undefined = tools && serviceTools.size
     ? { list: async (signal) => (await tools.list(signal)).filter((tool) => !serviceTools.has(tool.name)), call: (...args) => tools.call(...args) }
     : tools;
-  const app = Fastify({ trustProxy: config.trustProxy, logger: overrides.logger ?? true });
+  // Session IDs are access credentials. Log route templates only, including on request errors.
+  const { trustProxy } = config;
+  const app = Fastify({
+    trustProxy: typeof trustProxy === "number" ? (_address, hop) => hop < trustProxy : trustProxy,
+    logger: overrides.logger === false ? false : {
+      serializers: { req: (req: FastifyRequest) => ({ method: req.method, url: req.routeOptions?.url, remoteAddress: req.ip }) },
+    },
+    // Fastify's default 404 log embeds the raw URL in the message itself.
+    logController: new LogController({ disableRequestLogging: (req) => !req.routeOptions?.url }),
+  });
   const logger: ChatLogger = { error: (e) => app.log.error(e), warn: (m) => app.log.warn(m) };
   // the site's knowledge: the resources of its MCP server, read in the background from the start on
   const mcp = tools && "readResources" in tools ? tools as McpToolProvider : undefined;

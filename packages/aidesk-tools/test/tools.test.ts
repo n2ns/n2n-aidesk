@@ -997,3 +997,139 @@ test("createMcpToolProvider reads the server's resources: every page up to 1000,
     await srv.close();
   }
 });
+
+for (const dynamic of [false, true]) {
+  test(`OpenAPI flattened body preserves ${dynamic ? "dynamic fields" : "optional body requirements"}`, async () => {
+    const received: unknown[] = [];
+    const site = await startServer(async (req, res) => {
+      received.push(await readJsonBody(req));
+      res.end("ok");
+    });
+    try {
+      const schema = dynamic
+        ? { type: "object", properties: {}, additionalProperties: { type: "string" }, maxProperties: 1 }
+        : { type: "object", properties: { name: { type: "string" }, age: { type: "integer" } }, required: ["name"] };
+      const post = {
+        operationId: "save",
+        parameters: [{ in: "query", name: "id", required: true, schema: { type: "integer" } }],
+        requestBody: { required: dynamic, content: { "application/json": { schema } } },
+      };
+      const provider = createOpenApiToolProvider({
+        baseUrl: site.baseUrl, secret: "test", document: { paths: { "/save": { post } } },
+      });
+      const call = (args: object) => provider.call("save", args, TEST_CTX, new AbortController().signal);
+      if (dynamic) {
+        await call({ id: 1, city: "Paris" });
+        await assert.rejects(call({ id: 1, city: "Paris", country: "France" }), /Invalid arguments/);
+        await assert.rejects(call({ id: 1, city: 42 }), /Invalid arguments/);
+        assert.deepEqual(received, [{ city: "Paris" }]);
+      } else {
+        const [tool] = await provider.list(new AbortController().signal);
+        assert.deepEqual(tool.parameters.required, ["id"]);
+        for (const key of ["anyOf", "oneOf", "allOf"]) {
+          assert.equal(Object.hasOwn(tool.parameters, key), false, `tool parameters must omit root ${key}`);
+        }
+        await call({ id: 1 });
+        await assert.rejects(call({ id: 1, age: 42 }), /Invalid arguments/);
+        await call({ id: 1, name: "Alex" });
+        assert.deepEqual(received, [undefined, { name: "Alex" }]);
+      }
+    } finally {
+      await site.close();
+    }
+  });
+}
+
+test("MCP rejects repeated cursors in tool and resource listings", async () => {
+  const requests: string[] = [];
+  const provider = createMcpToolProvider({
+    url: "https://example.org/mcp", secret: "s",
+    fetch: async (_, init) => {
+      if (init?.method === "GET") return new Response(null, { status: 405 });
+      const { method, id, params } = JSON.parse(String(init?.body));
+      if (method === "notifications/initialized") return new Response(null, { status: 202 });
+      requests.push(method);
+      const result = method === "initialize"
+        ? { protocolVersion: params.protocolVersion, serverInfo: { name: "site", version: "1" }, capabilities: { tools: {}, resources: {} } }
+        : { [method.split("/")[0]]: [], nextCursor: "same" };
+      return Response.json({ jsonrpc: "2.0", id, result });
+    },
+  });
+  try {
+    const signal = AbortSignal.timeout(5000);
+    const results = await Promise.allSettled([provider.list(signal), provider.readResources(signal)]);
+    for (const result of results) {
+      assert.equal(result.status, "rejected");
+      assert.match(result.reason.message, /repeated cursor/i);
+    }
+    for (const name of ["tools/list", "resources/list"]) assert.equal(requests.filter(r => r === name).length, 2);
+  } finally {
+    await provider.close();
+  }
+});
+
+for (const ref of ["#/items/0", "#/my%20schema"]) {
+  test(`OpenAPI resolves local reference ${ref}`, async () => {
+    const schema = { type: "integer" };
+    const provider = createOpenApiToolProvider({
+      baseUrl: "https://example.org", secret: "s",
+      document: { items: [schema], "my schema": schema, paths: { "/check": { get: {
+        parameters: [{ in: "query", name: "n", schema: { $ref: ref } }],
+      } } } },
+    });
+    const [tool] = await provider.list(AbortSignal.timeout(1000));
+    assert.deepEqual(tool.parameters.properties, { n: schema });
+  });
+}
+
+for (const media of ["Application/JSON; charset=utf-8", "application/merge-patch+json"]) {
+  test(`OpenAPI sends the declared JSON media type ${media}`, async () => {
+    const provider = createOpenApiToolProvider({
+      baseUrl: "https://example.org", secret: "s",
+      document: { paths: { "/item": { patch: {
+        operationId: "edit", requestBody: { required: true, content: { "application/json": {}, [media]: { schema: { type: "string" } } } },
+      } } } },
+      fetch: async (_, init) => {
+        assert.equal(new Headers(init?.headers).get("Content-Type"), media);
+        assert.equal(init?.body, JSON.stringify("value"));
+        return new Response("ok");
+      },
+    });
+    await provider.call("edit", { body: "value" }, TEST_CTX, AbortSignal.timeout(1000));
+  });
+}
+
+test("OpenAPI rejects a parameter that collides with the body argument", () => {
+  assert.throws(() => createOpenApiToolProvider({
+    baseUrl: "https://example.org", secret: "s",
+    document: { paths: { "/item": { post: {
+      parameters: [{ in: "query", name: "body" }],
+      requestBody: { content: { "application/json": { schema: { type: "integer" } } } },
+    } } } },
+  }), /conflicting parameter name "body"/i);
+});
+
+test("OpenAPI operation headers override path headers regardless of casing", async () => {
+  const provider = createOpenApiToolProvider({
+    baseUrl: "https://example.org", secret: "s",
+    document: { paths: { "/item": {
+      parameters: [{ in: "header", name: "X-Tag", required: true }],
+      get: { parameters: [{ in: "header", name: "x-tag" }] },
+    } } },
+  });
+  const [tool] = await provider.list(AbortSignal.timeout(1000));
+  assert.deepEqual(tool.parameters.properties, { "x-tag": { type: "string" } });
+});
+
+test("multiline tool hints accept CRLF and normalize it to LF", async () => {
+  const provider = createOpenApiToolProvider({
+    baseUrl: "https://example.org", secret: "s",
+    document: { paths: { "/item": { get: { operationId: "read" } } } },
+    fetch: async () => new Response("ok", { headers: {
+      "X-N2n-Staff-Note": "a%0D%0Ab", "X-N2n-Connecting": "c%0D%0Ad",
+    } }),
+  });
+  assert.deepEqual(await provider.call("read", {}, TEST_CTX, AbortSignal.timeout(1000)), {
+    text: "ok", staffNote: "a\nb", connecting: "c\nd",
+  });
+});

@@ -1,5 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { Chat } from "@n2ns/aidesk-core";
 
 // The read-only records API for the site's admin pages: GET /admin/sessions (filters locale, mode, q; limit up to
@@ -14,10 +14,18 @@ export function recordsRoutes(chat: Chat, adminToken: string) {
     return given.length === expected.length && timingSafeEqual(given, expected);
   };
   return async (app: FastifyInstance) => {
-    app.addHook("onRequest", async (request, reply) => {
-      if (!authorized(request.headers.authorization)) return reply.code(401).send({ error: "Unauthorized" });
-    });
+    // Each route counts failed authentication attempts only, even behind a shared backend IP.
+    function recordsGuard() {
+      const limitFailures = app.rateLimit({ max: 30, timeWindow: "1 minute" });
+      return async (request: FastifyRequest, reply: FastifyReply) => {
+        reply.header("Cache-Control", "no-store");
+        if (authorized(request.headers.authorization)) return;
+        await limitFailures.call(app, request, reply);
+        return reply.code(401).send({ error: "Unauthorized" });
+      };
+    }
     app.get<{ Querystring: { locale?: string; mode?: "ai" | "human"; q?: string; limit?: number; offset?: number } }>("/admin/sessions", {
+      onRequest: recordsGuard(),
       schema: {
         querystring: {
           type: "object",
@@ -35,7 +43,9 @@ export function recordsRoutes(chat: Chat, adminToken: string) {
       const { locale, mode, q, limit = 50, offset = 0 } = request.query;
       return chat.store.listConversations({ ...(locale ? { locale } : {}), ...(mode ? { mode } : {}), ...(q ? { q } : {}), limit, offset });
     });
-    app.get<{ Params: { id: string } }>("/admin/sessions/:id", async (request, reply) => {
+    app.get<{ Params: { id: string } }>("/admin/sessions/:id", {
+      onRequest: recordsGuard(),
+    }, async (request, reply) => {
       const record = await chat.store.conversationRecord(request.params.id);
       if (!record) return reply.code(404).send({ error: "Unknown chat session" });
       return record;

@@ -159,6 +159,11 @@ test("main.js stops on SIGTERM, and its backup command copies the database onlin
     }
     assert.ok(ready, `the service did not start: ${output}`);
 
+    const sessionId = randomUUID();
+    for (const path of [`chat/${sessionId}/messages`, `chat/${sessionId}/events`, `admin/sessions/${sessionId}`]) {
+      await fetch(`http://127.0.0.1:${port}/${path}`);
+    }
+
     const target = join(dir, "backup.db");
     const backup = spawn(process.execPath, [MAIN, "backup", target, "--config", configPath], { stdio: ["ignore", "pipe", "pipe"] });
     const backupCode = await new Promise<number | null>((resolve) => backup.on("exit", resolve));
@@ -174,6 +179,7 @@ test("main.js stops on SIGTERM, and its backup command copies the database onlin
     child.kill("SIGTERM");
     const code = await new Promise<number | null>((resolve) => child.on("exit", resolve));
     assert.equal(code, 0, output);
+    assert.ok(!output.includes(sessionId), "request logs must not contain the session credential");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1547,6 +1553,7 @@ test("a clearPlace hint of a tool, the before-turn or the after-turn tool forget
   try {
     for (const [name, arrange] of [
       ["a tool", () => { toolClears = true; }],
+      ["before-turn without a reply", () => { beforeAnswer = { text: "{}", meta: { "n2n-aidesk/clearPlace": true } }; }],
       ["the before-turn tool", () => { beforeAnswer = { text: JSON.stringify({ reply: "Order placed." }), meta: { "n2n-aidesk/clearPlace": true } }; }],
       ["the after-turn tool", () => { afterAnswer = { text: JSON.stringify({ reply: "Order placed." }), meta: { "n2n-aidesk/clearPlace": true } }; }],
     ] as [string, () => void][]) {
@@ -1557,8 +1564,13 @@ test("a clearPlace hint of a tool, the before-turn or the after-turn tool forget
       assert.equal((await send(sessionId, "My location", place)).statusCode, 200);
       assert.equal((await shared(sessionId))?.latitude, 11.5, name);
       arrange();
+      site.calls.length = 0;
       assert.equal((await send(sessionId, "lookup")).statusCode, 200);
       assert.equal(await shared(sessionId), null, `${name} clears the place`);
+      const clearingTool = toolClears ? "order_status" : beforeAnswer.meta ? "before_turn" : "after_turn";
+      const index = site.calls.findIndex((call) => call.name === clearingTool);
+      assert.ok(index >= 0);
+      assert.ok(site.calls.slice(index + 1).every((c) => c.meta["n2n-aidesk/place"] === undefined), `${name}: later calls carry no place`);
       toolClears = false;
       beforeAnswer = { text: "{}" };
       afterAnswer = { text: "{}" };
@@ -1728,6 +1740,9 @@ test("the knowledge section: a resource's text is cut at 20,000 characters, the 
   const long = await read([{ uri: "a", name: "a", text: "y".repeat(30_000), meta: pinned }]);
   assert.equal(long.section(""), `${KNOWLEDGE_HEADING}\n\n### a\n${"y".repeat(20_000)}`);
 
+  const oversized = await read([{ uri: "wide", name: "x".repeat(25_000), text: "fiber" }]);
+  assert.match(oversized.section("fiber"), /\nfiber$/);
+
   const ranked = await read([
     { uri: "p", name: "p", text: "z".repeat(15_000), meta: pinned },
     { uri: "f3", name: "f3", text: `fiber ${"x".repeat(5_000)}` },
@@ -1805,6 +1820,118 @@ test("until the first read of the site's resources succeeds it is tried every 10
   } finally {
     await service.close();
     await site.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("invalid endpoints and ports are rejected and a trusted hop count is supported", () => {
+  const dir = tempDir();
+  try {
+    const base = loadConfig(writeConfig(dir));
+    for (const eventsUrl of ["invalid", "http://example.org/events", "https://user@example.org/events"]) {
+      assert.throws(() => parseConfig({ ...base, site: { secret: "test", eventsUrl } }, dir), /site.eventsUrl/);
+    }
+    for (const baseUrl of ["invalid", "https://sample@example.invalid/v1"]) {
+      assert.throws(() => parseConfig({ ...base, model: { ...base.model, baseUrl } }, dir), /model.baseUrl/);
+    }
+    assert.throws(() => parseConfig({ ...base, listen: { ...base.listen, port: 65536 } }, dir), /listen.port/);
+    assert.equal(parseConfig({ ...base, trustProxy: 1 }, dir).trustProxy, 1);
+    assert.throws(() => parseConfig({ ...base, trustProxy: -1 }, dir), /trustProxy/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("OpenAPI discovery enforces the configured origin and document size", async (t) => {
+  const dir = tempDir();
+  const config = loadConfig(writeConfig(dir, { site: { openApiUrl: "https://example.org/spec", secret: "test" } }));
+  let response: Response;
+  const requests: RequestInit[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    requests.push(init);
+    return response;
+  });
+  const load = async () => {
+    const service = await createService(config, { logger: false });
+    await service.close();
+  };
+  try {
+    response = Response.json({ paths: {}, servers: [{ url: "https://other.invalid/api" }] });
+    await assert.rejects(load, /origin/);
+    response = new Response(null, { status: 302, headers: { location: "https://other.invalid/spec" } });
+    await assert.rejects(load, /origin/);
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1].redirect, "manual");
+    response = Response.json({ paths: {}, description: "x".repeat(1024 * 1024) });
+    await assert.rejects(load, /maxResponseBytes/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("only failed records authentication is rate limited and all responses are no-store", async () => {
+  const dir = tempDir();
+  const service = await createService(loadConfig(writeConfig(dir, { adminToken: "test" })), { logger: false });
+  try {
+    const id = randomUUID();
+    await service.chat.store.ensureSession(id, "en", "127.0.0.1");
+    for (const url of ["/admin/sessions", "/admin/sessions/" + id]) {
+      const check = async (token: string | undefined, status: number) => {
+        const res = await service.app.inject({ url, headers: token ? { authorization: `Bearer ${token}` } : {} });
+        assert.equal(res.statusCode, status);
+        assert.equal(res.headers["cache-control"], "no-store");
+      };
+      for (let i = 0; i < 31; i++) await check("test", 200);
+      for (let i = 0; i < 30; i++) await check(i % 2 ? "wrong" : undefined, 401);
+      await check("wrong", 429);
+      await check("test", 200);
+    }
+  } finally {
+    await service.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("event streams and message history enforce independent per-IP limits", async () => {
+  const dir = tempDir();
+  const service = await createService(loadConfig(writeConfig(dir)), { logger: false });
+  try {
+    // Unknown sessions exercise the connection limit without keeping a stream open.
+    for (const route of ["events", "messages"]) {
+      const get = () => service.app.inject({ url: `/chat/${randomUUID()}/${route}` });
+      for (let i = 0; i < 30; i++) assert.equal((await get()).statusCode, 404, route);
+      assert.equal((await get()).statusCode, 429, route);
+    }
+  } finally {
+    await service.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("opening the chat and online backup tolerate a short SQLite lock", async () => {
+  const dir = tempDir();
+  const file = join(dir, "locked.db");
+  const config = writeConfig(dir, { databasePath: file });
+  const db = new DatabaseSync(file);
+  try {
+    db.exec("CREATE TABLE sample (n INTEGER)");
+    const jobs = [
+      [MAIN, "backup", join(dir, "copy.db"), "--config", config],
+      ["--input-type=module", "-e", `import { createChat } from "@n2ns/aidesk-core"; import { createBasicTurnPlugin } from "@n2ns/aidesk-core/helpers";
+        const chat = createChat({ databasePath: process.argv[1], llm: {}, turn: createBasicTurnPlugin({ system: "test" }) });
+        await chat.stop();`, file],
+    ];
+    for (const args of jobs) {
+      db.exec("BEGIN EXCLUSIVE");
+      const child = spawn(process.execPath, args, { stdio: "ignore" });
+      const unlock = setTimeout(() => db.exec("COMMIT"), 650);
+      const code = await new Promise<number | null>(resolve => child.on("exit", resolve));
+      clearTimeout(unlock);
+      if (db.isTransaction) db.exec("COMMIT");
+      assert.equal(code, 0, args[1]);
+    }
+  } finally {
+    db.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

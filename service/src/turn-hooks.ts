@@ -13,7 +13,7 @@ const message = (turn: TurnInput) => (turn.place ? "" : turn.lastContent);
 
 // The context site tools get, as for the model's tool calls.
 function contextOf(turn: TurnInput): ToolCallContext {
-  const place = turn.place ?? turn.session.shared_location ?? undefined;
+  const place = turn.placeCleared ? undefined : turn.place ?? turn.session.shared_location ?? undefined;
   return { sessionId: turn.session.id, channel: turn.session.channel ?? "web", locale: turn.language, ...(place ? { place } : {}) };
 }
 
@@ -80,8 +80,8 @@ export function turnHooks(options: { provider: ToolProvider; locales: readonly s
       }, turn, locales);
       return {
         ...(language !== undefined ? { language } : {}),
-        // the hints count only with a reply: without one the model answers
-        ...(reply !== undefined ? { reply, ...hints } : {}),
+        // Forgetting a place is independent of who answers the turn.
+        ...(reply !== undefined ? { reply, ...hints } : hints.clearPlace ? { clearPlace: true } : {}),
       };
     };
   }

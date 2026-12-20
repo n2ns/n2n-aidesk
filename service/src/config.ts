@@ -5,7 +5,7 @@ import { dirname, resolve } from "node:path";
 export type ServiceConfig = {
   listen: { host: string; port: number };
   // trust X-Forwarded-For from a reverse proxy, so rate limits see the visitor's address (default false)
-  trustProxy: boolean;
+  trustProxy: boolean | number;
   databasePath: string;
   // the site origins allowed to call the chat API from a browser
   origins: string[];
@@ -199,6 +199,7 @@ function siteUrl(value: string, path: string) {
   } catch {
     throw new ConfigError(`${path} is not a URL`);
   }
+  if (url.username || url.password) throw new ConfigError(`${path} must not contain credentials`);
   const host = url.hostname.replace(/^\[|\]$/g, "");
   const loopback = host === "localhost" || host === "::1" || /^127\.\d+\.\d+\.\d+$/.test(host);
   if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) {
@@ -320,7 +321,8 @@ export function parseConfig(raw: unknown, baseDir: string): ServiceConfig {
     const mcpUrl = mcpUrlRaw && siteUrl(mcpUrlRaw, "site.mcpUrl");
     const openApiUrl = openApiUrlRaw && siteUrl(openApiUrlRaw, "site.openApiUrl");
     if (mcpUrl && openApiUrl) throw new ConfigError("site: give mcpUrl or openApiUrl, not both");
-    const eventsUrl = str(s, "eventsUrl", "site.", true);
+    const eventsRaw = str(s, "eventsUrl", "site.", true);
+    const eventsUrl = eventsRaw && siteUrl(eventsRaw, "site.eventsUrl");
     const tools = Object.fromEntries((["settingsTool", "beforeTurnTool", "afterTurnTool"] as const).flatMap((key) => {
       const name = str(s, key, "site.", true);
       if (name && !mcpUrl && !openApiUrl) throw new ConfigError(`site.${key} needs site.mcpUrl or site.openApiUrl`);
@@ -391,13 +393,20 @@ export function parseConfig(raw: unknown, baseDir: string): ServiceConfig {
   }
 
   const adminToken = str(raw, "adminToken", "", true);
+  const port = int(listen, "port", "listen.");
+  if (port > 65535) throw new ConfigError("listen.port must be at most 65535");
+  const baseUrl = str(model, "baseUrl", "model.");
+  const endpoint = URL.parse(baseUrl);
+  if (!endpoint || endpoint.username || endpoint.password || !["https:", "http:"].includes(endpoint.protocol)) {
+    throw new ConfigError("model.baseUrl must be an HTTP or HTTPS URL without credentials");
+  }
   return {
-    listen: { host: str(listen, "host", "listen."), port: int(listen, "port", "listen.") },
-    trustProxy: bool(raw, "trustProxy", "", false),
+    listen: { host: str(listen, "host", "listen."), port },
+    trustProxy: typeof raw.trustProxy === "number" ? int(raw, "trustProxy", "") : bool(raw, "trustProxy", "", false),
     databasePath: file(str(raw, "databasePath", "")),
     origins: origins.map((o) => o.replace(/\/+$/, "")),
     model: {
-      baseUrl: str(model, "baseUrl", "model."),
+      baseUrl,
       apiKey: str(model, "apiKey", "model."),
       model: str(model, "model", "model."),
       maxTokens: int(model, "maxTokens", "model.", 800),

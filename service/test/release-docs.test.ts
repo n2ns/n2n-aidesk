@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
-import { posix } from "node:path";
+import { existsSync, readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, posix } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { releaseDocs, REPOSITORY } from "../scripts/release-docs.ts";
@@ -32,4 +33,20 @@ test("every link of the release's documents opens: in the release, or on GitHub 
     }
   }
   assert.ok(links > 10);
+});
+
+test("release documents use GitHub tree links for directories and leave code fences alone", () => {
+  const fixture = mkdtempSync(join(tmpdir(), "aidesk-docs-"));
+  try {
+    for (const dir of ["service", "docs"]) mkdirSync(join(fixture, dir));
+    const code = "```md\n[example](../example)\n```";
+    writeFileSync(join(fixture, "service/README.md"), code);
+    writeFileSync(join(fixture, "docs/deployment.md"), "[service](../service)");
+    writeFileSync(join(fixture, "docs/integration.md"), "");
+    const docs = releaseDocs(fixture);
+    assert.equal(docs.get("README.md"), code);
+    assert.match(docs.get("docs/deployment.md")!, /\/tree\/main\/service\)/);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
 });

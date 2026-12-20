@@ -270,6 +270,7 @@ export function createMcpToolProvider(options: McpToolProviderOptions): McpToolP
   async function listTools(signal: AbortSignal): Promise<ToolSpec[]> {
     const specs = await withClient(signal, async (client) => {
       const out: ToolSpec[] = [];
+      const seen = new Set<string>();
       let cursor: string | undefined;
       for (let page = 0; page < MAX_LIST_PAGES; page++) {
         const response = await client.listTools(cursor ? { cursor } : undefined, { signal, timeout: timeoutMs });
@@ -285,6 +286,8 @@ export function createMcpToolProvider(options: McpToolProviderOptions): McpToolP
         }
         if (!response.nextCursor) break;
         cursor = response.nextCursor;
+        if (seen.has(cursor)) throw new Error("MCP server returned a repeated cursor");
+        seen.add(cursor);
       }
       return out;
     });
@@ -296,6 +299,7 @@ export function createMcpToolProvider(options: McpToolProviderOptions): McpToolP
     return withClient(signal, async (client) => {
       if (!client.getServerCapabilities()?.resources) return null;
       const listed: Omit<McpResource, "text">[] = [];
+      const seen = new Set<string>();
       let cursor: string | undefined;
       // every page counts at least one resource, or the listing stops at the limit of pages
       for (let page = 0; page < MAX_RESOURCES && listed.length < MAX_RESOURCES; page++) {
@@ -311,6 +315,8 @@ export function createMcpToolProvider(options: McpToolProviderOptions): McpToolP
         }
         if (!response.nextCursor) break;
         cursor = response.nextCursor;
+        if (seen.has(cursor)) throw new Error("MCP server returned a repeated cursor");
+        seen.add(cursor);
       }
       const out: McpResource[] = new Array(listed.length);
       let next = 0;

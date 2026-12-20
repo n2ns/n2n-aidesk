@@ -80,7 +80,8 @@ export function siteKnowledge(options: {
   function build(resources: McpResource[]) {
     // a resource without text (only blobs) has nothing to give
     const entries = resources.filter((r) => r.text.trim()).map((r): Entry => {
-      const heading = r.title?.trim() || r.name;
+      // A single resource must fit even when its title is longer than the prompt budget.
+      const heading = (r.title?.trim() || r.name).slice(0, MAX_SECTION - MAX_TEXT - HEADING.length - "\n\n### \n".length);
       const text = r.text.slice(0, MAX_TEXT);
       const words = terms([r.name, r.title, r.description, text].filter(Boolean).join("\n"));
       return { heading, text, pinned: r.meta?.["n2n-aidesk/pinned"] === true, terms: counts(words), length: words.length };
@@ -162,7 +163,7 @@ export function siteKnowledge(options: {
         found.pop();
         section = render();
       }
-      return section.slice(0, MAX_SECTION);
+      return pinned.length || found.length ? section.slice(0, MAX_SECTION) : "";
     },
   };
 }

@@ -47,11 +47,15 @@ type CompiledParam = {
   schema: Record<string, unknown>;
 };
 
-type CompiledBody = {
+type CompiledBody = { mediaType: string } & ({
   required: boolean;
-  flattened: boolean;
-  propertyNames: string[];
-};
+  flattened: true;
+  paramNames: Set<string>;
+  schema: Record<string, unknown>;
+} | {
+  required: boolean;
+  flattened: false;
+});
 
 type CompiledOperation = {
   spec: ToolSpec;
@@ -66,15 +70,20 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function resolvePointer(root: Record<string, unknown>, ref: string): unknown {
-  if (!ref.startsWith("#/")) {
+  const pointer = ref.startsWith("#") ? decodeURIComponent(ref.slice(1)) : "";
+  if (!pointer.startsWith("/")) {
     throw new Error(`External OpenAPI $ref "${ref}" is not allowed`);
   }
-  const segments = ref
-    .slice(2)
+  const segments = pointer
+    .slice(1)
     .split("/")
     .map((segment) => segment.replace(/~1/g, "/").replace(/~0/g, "~"));
   let current: unknown = root;
   for (const segment of segments) {
+    if (Array.isArray(current) && /^(0|[1-9]\d*)$/.test(segment) && Number(segment) < current.length) {
+      current = current[Number(segment)];
+      continue;
+    }
     if (!isRecord(current) || !Object.hasOwn(current, segment)) {
       throw new Error(`Unresolved OpenAPI $ref "${ref}"`);
     }
@@ -154,7 +163,7 @@ function collectParameters(
       if (location === "header" && FORBIDDEN_HEADER_PARAMS.has(name.toLowerCase())) continue;
       const schema = isRecord(resolved.schema) ? resolved.schema : { type: "string" };
       const description = typeof resolved.description === "string" ? resolved.description : undefined;
-      byKey.set(`${location}:${name}`, {
+      byKey.set(`${location}:${location === "header" ? name.toLowerCase() : name}`, {
         name,
         location,
         required: location === "path" || resolved.required === true,
@@ -203,43 +212,52 @@ function compileDocument(doc: Record<string, unknown>): Map<string, CompiledOper
       }
 
       let body: CompiledBody | undefined;
+      let additionalProperties: unknown = false;
       if (rawOp.requestBody !== undefined) {
         const resolvedBody = dereference(doc, rawOp.requestBody);
         if (isRecord(resolvedBody) && isRecord(resolvedBody.content)) {
-          const jsonMedia = resolvedBody.content["application/json"];
-          if (isRecord(jsonMedia) && jsonMedia.schema !== undefined) {
+          const content = resolvedBody.content;
+          const types = Object.keys(content).filter(type => {
+            const media = content[type];
+            return isRecord(media) && isRecord(media.schema);
+          });
+          const mediaType = types.find(type => type === "application/json")
+            ?? types.find(type => /^application\/json\s*(?:;|$)/i.test(type))
+            ?? types.find(type => /^application\/[^*;\s/]+\+json\s*(?:;|$)/i.test(type));
+          const jsonMedia = mediaType && resolvedBody.content[mediaType];
+          if (mediaType && isRecord(jsonMedia) && jsonMedia.schema !== undefined) {
             const bodySchema = dereference(doc, jsonMedia.schema);
             if (isRecord(bodySchema)) {
               const bodyRequired = resolvedBody.required === true;
               const bodyProps = isRecord(bodySchema.properties) ? bodySchema.properties : null;
+              const fields = Array.isArray(bodySchema.required)
+                ? bodySchema.required.filter((key): key is string => typeof key === "string")
+                : [];
               const canFlatten =
                 bodyProps !== null &&
                 (bodySchema.type === "object" || bodySchema.type === undefined) &&
+                fields.every((key) => !Object.hasOwn(properties, key)) &&
                 Object.keys(bodyProps).every((key) => !Object.hasOwn(properties, key));
 
               if (canFlatten && bodyProps) {
+                const paramNames = new Set(Object.keys(properties));
+                additionalProperties = bodySchema.additionalProperties ?? false;
+                // Optional bodies are validated when supplied, keeping root combinators out of tool schemas.
+                if (bodyRequired) required.push(...fields);
                 for (const [key, propSchema] of Object.entries(bodyProps)) {
                   properties[key] = propSchema;
                 }
-                if (Array.isArray(bodySchema.required)) {
-                  for (const reqKey of bodySchema.required) {
-                    if (typeof reqKey === "string" && !required.includes(reqKey)) {
-                      required.push(reqKey);
-                    }
-                  }
-                }
-                body = {
-                  required: bodyRequired,
-                  flattened: true,
-                  propertyNames: Object.keys(bodyProps),
-                };
+                body = { mediaType, required: bodyRequired, flattened: true, paramNames, schema: bodySchema };
               } else {
+                if (Object.hasOwn(properties, "body")) {
+                  throw new Error(`Conflicting parameter name "body" in OpenAPI operation "${name}"`);
+                }
                 properties.body = bodySchema;
                 if (bodyRequired && !required.includes("body")) required.push("body");
                 body = {
+                  mediaType,
                   required: bodyRequired,
                   flattened: false,
-                  propertyNames: [],
                 };
               }
             }
@@ -250,7 +268,7 @@ function compileDocument(doc: Record<string, unknown>): Map<string, CompiledOper
       const parametersSchema: Record<string, unknown> = {
         type: "object",
         properties,
-        additionalProperties: false,
+        additionalProperties,
         ...(required.length > 0 ? { required } : {}),
       };
 
@@ -377,20 +395,18 @@ export function createOpenApiToolProvider(options: OpenApiToolProviderOptions): 
       let bodyStr: string | undefined;
       if (op.body) {
         if (op.body.flattened) {
-          const payload: Record<string, unknown> = {};
-          for (const key of op.body.propertyNames) {
-            if (args[key] !== undefined) payload[key] = args[key];
-          }
+          const { paramNames } = op.body;
+          const payload = Object.fromEntries(Object.entries(args).filter(([key]) => !paramNames.has(key)));
           if (Object.keys(payload).length > 0 || op.body.required) {
+            validateToolArgs(op.body.schema, payload, name);
             bodyStr = JSON.stringify(payload);
-            headers.set("Content-Type", "application/json");
           }
         } else if (args.body !== undefined) {
           bodyStr = JSON.stringify(args.body);
-          headers.set("Content-Type", "application/json");
         } else if (op.body.required) {
           throw new Error(`Missing required request body for tool "${name}"`);
         }
+        if (bodyStr !== undefined) headers.set("Content-Type", op.body.mediaType);
       }
 
       const sessionHeader = sanitizeHeaderContextValue(context.sessionId);

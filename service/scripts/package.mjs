@@ -26,14 +26,23 @@ mkdirSync(packs, { recursive: true });
 run("npm", ["run", "build"], root);
 
 // the workspace packages the service uses, as the tarballs npm would publish
+// Keep the locked production graph, replacing workspace links with the exact archives shipped below.
+const lock = JSON.parse(readFileSync(join(root, "package-lock.json"), "utf8"));
+const packages = Object.fromEntries(Object.entries(lock.packages).filter(([key, pkg]) =>
+  key.startsWith("node_modules/") && !pkg.dev && !pkg.link
+));
 const local = {};
 for (const dep of Object.keys(service.dependencies).filter((d) => d.startsWith("@n2ns/"))) {
   const dir = `packages/${dep.slice("@n2ns/".length)}`;
   const [packed] = JSON.parse(run("npm", ["pack", "-w", dir, "--pack-destination", packs, "--json"], root));
   local[dep] = `file:.packs/${packed.filename}`;
+  const { version, dependencies, engines, peerDependencies } = lock.packages[dir];
+  packages[`node_modules/${dep}`] = {
+    version, dependencies, engines, peerDependencies, resolved: local[dep], integrity: packed.integrity,
+  };
 }
 
-writeFileSync(join(out, "package.json"), JSON.stringify({
+const manifest = {
   name: "n2n-aidesk-service",
   version: service.version,
   private: true,
@@ -43,9 +52,14 @@ writeFileSync(join(out, "package.json"), JSON.stringify({
   dependencies: { ...service.dependencies, ...local },
   // the workspace packages depend on each other by version: use the packed ones everywhere
   overrides: local,
-}, null, 2) + "\n");
-run("npm", ["install", "--omit=dev", "--no-audit", "--no-fund"], out);
-rmSync(packs, { recursive: true, force: true });
+};
+const writeJson = (file, value) => writeFileSync(join(out, file), JSON.stringify(value, null, 2) + "\n");
+writeJson("package.json", manifest);
+writeJson("package-lock.json", {
+  name: manifest.name, version: manifest.version, lockfileVersion: lock.lockfileVersion, requires: true,
+  packages: { "": manifest, ...packages },
+});
+run("npm", ["ci", "--omit=dev", "--no-audit", "--no-fund"], out);
 
 cpSync(join(root, "service/dist"), join(out, "service/dist"), { recursive: true });
 // README.md and docs/: the deployment and integration documents, their links to the rest of the repository on GitHub
