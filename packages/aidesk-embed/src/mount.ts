@@ -42,13 +42,15 @@ function applyNonce(styleEl: HTMLStyleElement, nonce?: string) {
   }
 }
 
-function attachAdoptedSheet(shadowRoot: ShadowRoot, cssText: string): CSSStyleSheet | null {
-  if (typeof CSSStyleSheet === "undefined" || !("adoptedStyleSheets" in shadowRoot)) return null;
+// A constructed style sheet belongs to the document that made it (a host adopted by another document loses it),
+// so it is made with the constructor of the host's current document.
+function constructSheet(owner: Document, cssText: string): CSSStyleSheet | null {
+  const Sheet = (owner.defaultView as (Window & { CSSStyleSheet?: typeof CSSStyleSheet }) | null)?.CSSStyleSheet;
+  if (typeof Sheet !== "function") return null;
   try {
-    const sheet = new CSSStyleSheet();
+    const sheet = new Sheet();
     if (typeof sheet.replaceSync !== "function") return null;
     sheet.replaceSync(cssText);
-    shadowRoot.adoptedStyleSheets = [...shadowRoot.adoptedStyleSheets, sheet];
     return sheet;
   } catch {
     return null;
@@ -93,23 +95,39 @@ export function mount(options: ChatEmbedOptions): MountedChat {
   host.setAttribute("data-n2n-aidesk-host", "");
   const shadowRoot = host.attachShadow({ mode: "open" });
 
-  const initialCss = composeShadowCss(currentOptions.theme, currentOptions.css);
-  const adoptedSheet = attachAdoptedSheet(shadowRoot, initialCss);
+  let adopted: { sheet: CSSStyleSheet; owner: Document } | null = null;
   let styleEl: HTMLStyleElement | null = null;
   const mountNode = document.createElement("div");
   mountNode.className = "n2n-aidesk-root";
-  if (adoptedSheet) {
-    shadowRoot.append(mountNode);
-  } else {
-    styleEl = document.createElement("style");
+  shadowRoot.append(mountNode);
+  // Called with the host in its document: a constructed sheet of that document, else a <style> element with the nonce.
+  const applyStyles = () => {
+    const cssText = composeShadowCss(currentOptions.theme, currentOptions.css);
+    const owner = host.ownerDocument;
+    if (adopted && adopted.owner === owner) {
+      adopted.sheet.replaceSync(cssText);
+      return;
+    }
+    const sheet = "adoptedStyleSheets" in shadowRoot ? constructSheet(owner, cssText) : null;
+    adopted = sheet ? { sheet, owner } : null;
+    if ("adoptedStyleSheets" in shadowRoot) shadowRoot.adoptedStyleSheets = sheet ? [sheet] : [];
+    if (sheet) {
+      styleEl?.remove();
+      styleEl = null;
+      return;
+    }
+    // the nonce and the text are set before the element is inserted, which is when the policy is checked
+    const fresh = styleEl === null;
+    styleEl ??= owner.createElement("style");
     applyNonce(styleEl, currentOptions.nonce);
-    styleEl.textContent = initialCss;
-    shadowRoot.append(styleEl, mountNode);
-  }
+    styleEl.textContent = cssText;
+    if (fresh) shadowRoot.prepend(styleEl);
+  };
   let root: Root | null = null;
   state.activeStorageKeys.add(activeKey);
   try {
     container.append(host);
+    applyStyles();
     root = createRoot(mountNode);
     root.render(createElement(ChatWidget, toWidgetProps(currentOptions)));
   } catch (error) {
@@ -139,13 +157,7 @@ export function mount(options: ChatEmbedOptions): MountedChat {
         activeKey = nextKey;
       }
       currentOptions = updated;
-      const nextCss = composeShadowCss(currentOptions.theme, currentOptions.css);
-      if (adoptedSheet) {
-        adoptedSheet.replaceSync(nextCss);
-      } else if (styleEl) {
-        applyNonce(styleEl, currentOptions.nonce);
-        styleEl.textContent = nextCss;
-      }
+      applyStyles();
       root.render(createElement(ChatWidget, toWidgetProps(currentOptions)));
     },
     unmount() {

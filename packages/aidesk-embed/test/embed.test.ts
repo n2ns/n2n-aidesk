@@ -630,3 +630,38 @@ test("falls back to a <style> element carrying the script or explicit nonce when
     (globalThis as Record<string, unknown>).CSSStyleSheet = originalCSSStyleSheet;
   }
 });
+
+test("a host placed in another document gets styles that work there, at mount and when moved", async () => {
+  executeBundle();
+  await settle();
+  // A constructed style sheet belongs to the document that made it: a shadow host adopted by another document loses it.
+  const other = document.implementation.createHTMLDocument("other");
+
+  const mounted = window.N2nAidesk!.mount({ apiUrl: "https://api.example.com", locale: "en", target: other.body, storageKey: "other-doc" });
+  await settle();
+  try {
+    assert.equal(mounted.host.ownerDocument, other);
+    assert.equal(mounted.shadowRoot.adoptedStyleSheets.length, 0, "no sheet of the first document stays adopted");
+    assert.ok(shadowCss(mounted.shadowRoot).includes(".chat-panel"), "the styles are present in the other document");
+  } finally {
+    mounted.unmount();
+  }
+
+  const moved = window.N2nAidesk!.mount({ apiUrl: "https://api.example.com", locale: "en", theme: { "--chat-accent": "#2563eb" } });
+  await settle();
+  try {
+    assert.equal(moved.shadowRoot.adoptedStyleSheets.length, 1);
+    moved.update({ target: other.body });
+    await settle();
+    assert.equal(moved.shadowRoot.adoptedStyleSheets.length, 0, "the first document's sheet is dropped after the move");
+    assert.equal(moved.shadowRoot.querySelectorAll("style").length, 1);
+    assert.ok(shadowCss(moved.shadowRoot).includes("--chat-accent:#2563eb"));
+    moved.update({ target: document.body, theme: { "--chat-accent": "#dc2626" } });
+    await settle();
+    assert.equal(moved.shadowRoot.querySelectorAll("style").length, 0, "back in the first document the constructed sheet is used again");
+    assert.equal(moved.shadowRoot.adoptedStyleSheets.length, 1);
+    assert.ok(shadowCss(moved.shadowRoot).includes("#dc2626"));
+  } finally {
+    moved.unmount();
+  }
+});
