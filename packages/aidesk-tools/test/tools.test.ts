@@ -1256,3 +1256,89 @@ test("MCP readResources aborts in-flight reads and starts no further reads after
     await provider.close();
   }
 });
+
+test("MCP repeated list and call reuse compiled validators and rebuild Ajv when cache exceeds 500 schemas", async () => {
+  const AjvModule = await import("ajv");
+  const AjvCtor = ((AjvModule as unknown as { default?: { prototype: { compile: Function } } }).default ?? AjvModule) as {
+    prototype: { compile: Function };
+  };
+  const originalCompile = AjvCtor.prototype.compile;
+  let compileCount = 0;
+  let lastAjvInstance: any;
+  AjvCtor.prototype.compile = function patchedCompile(this: any, ...args: unknown[]) {
+    compileCount++;
+    lastAjvInstance = this;
+    return originalCompile.apply(this, args);
+  };
+
+  let dynamicProp = "id";
+  const provider = createMcpToolProvider({
+    url: "https://example.org/mcp",
+    secret: "s",
+    fetch: async (_input, init) => {
+      if (init?.method === "GET") return new Response(null, { status: 405 });
+      const { method, id, params } = JSON.parse(String(init?.body)) as {
+        method: string;
+        id?: number;
+        params?: { protocolVersion?: string };
+      };
+      if (method === "notifications/initialized") return new Response(null, { status: 202 });
+      if (method === "initialize") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { protocolVersion: params?.protocolVersion, serverInfo: { name: "site", version: "1" }, capabilities: { tools: {} } },
+        });
+      }
+      if (method === "tools/list") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            tools: [{
+              name: "lookup_order",
+              description: "Look up an order",
+              inputSchema: {
+                type: "object",
+                properties: { [dynamicProp]: { type: "string" } },
+                required: [dynamicProp],
+                additionalProperties: false,
+              },
+            }],
+          },
+        });
+      }
+      if (method === "tools/call") {
+        return Response.json({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: "ok" }] } });
+      }
+      return new Response(null, { status: 404 });
+    },
+  });
+
+  try {
+    const signal = AbortSignal.timeout(15_000);
+    // 1. Same MCP tool schema across 1000 fresh list()+call() rounds must compile at most once.
+    const compilesBefore = compileCount;
+    for (let i = 0; i < 1000; i++) {
+      await provider.list(signal);
+      await provider.call("lookup_order", { id: `ORD-${i}` }, TEST_CTX, signal);
+    }
+    assert.ok(compileCount - compilesBefore <= 1, `expected at most 1 Ajv compile for identical MCP schema across 1000 rounds, got ${compileCount - compilesBefore}`);
+    const schemaCountAfterSame = lastAjvInstance?.scope?._values?.schema?.size ?? 0;
+    assert.ok(schemaCountAfterSame < 50, `expected bounded Ajv scope after 1000 identical MCP tool calls, got ${schemaCountAfterSame}`);
+
+    // 2. More than 500 distinct schemas must reset the Ajv instance and cache instead of growing unboundedly.
+    const firstInstance = lastAjvInstance;
+    for (let i = 0; i < 520; i++) {
+      dynamicProp = `field_${i}`;
+      await provider.list(signal);
+      await provider.call("lookup_order", { [dynamicProp]: "v" }, TEST_CTX, signal);
+    }
+    assert.notEqual(lastAjvInstance, firstInstance, "expected Ajv instance to be recreated once cache exceeds 500 schemas");
+    const schemaCountAfterReset = lastAjvInstance?.scope?._values?.schema?.size ?? 0;
+    assert.ok(schemaCountAfterReset < 200, `expected reset Ajv scope to stay small, got ${schemaCountAfterReset}`);
+  } finally {
+    AjvCtor.prototype.compile = originalCompile;
+    await provider.close();
+  }
+});

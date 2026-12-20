@@ -109,19 +109,23 @@ export function parseToolHints(
 }
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_COMPILED_VALIDATORS = 500;
 
-type AjvCtor = new (opts?: Record<string, unknown>) => {
+type AjvInstance = {
   compile(schema: Record<string, unknown>): ValidateFunction;
-  removeSchema(schemaKeyRef?: Record<string, unknown>): unknown;
   errorsText(errors?: ValidateFunction["errors"]): string;
 };
+type AjvCtor = new (opts?: Record<string, unknown>) => AjvInstance;
 
 const Ajv7Ctor = ((AjvModule as unknown as { default?: AjvCtor }).default ?? AjvModule) as unknown as AjvCtor;
 const Ajv2020Ctor = ((Ajv2020Module as unknown as { default?: AjvCtor }).default ?? Ajv2020Module) as unknown as AjvCtor;
 
-const ajvDraft7 = new Ajv7Ctor({ allErrors: true, strict: false, validateFormats: false });
-const ajvDraft2020 = new Ajv2020Ctor({ allErrors: true, strict: false, validateFormats: false });
-const compiledValidators = new WeakMap<Record<string, unknown>, { ajv: typeof ajvDraft7; validate: ValidateFunction }>();
+const createAjv7 = () => new Ajv7Ctor({ allErrors: true, strict: false, validateFormats: false });
+const createAjv2020 = () => new Ajv2020Ctor({ allErrors: true, strict: false, validateFormats: false });
+
+let ajvDraft7 = createAjv7();
+let ajvDraft2020 = createAjv2020();
+let compiledValidators = new Map<string, { ajv: AjvInstance; validate: ValidateFunction }>();
 
 export function truncateErrorMessage(message: string, maxChars = MAX_ERROR_CHARS): string {
   const compact = message.replace(/\s+/g, " ").trim();
@@ -140,13 +144,9 @@ export function truncateError(err: unknown, maxChars = MAX_ERROR_CHARS): Error {
   return out;
 }
 
-function getValidator(schema: Record<string, unknown>): { ajv: typeof ajvDraft7; validate: ValidateFunction } {
-  const cached = compiledValidators.get(schema);
-  if (cached) return cached;
-
+function getValidator(schema: Record<string, unknown>): { ajv: AjvInstance; validate: ValidateFunction } {
   const rawSchemaUri = typeof schema.$schema === "string" ? schema.$schema : "";
   const use2020 = rawSchemaUri.includes("2020-12");
-  const ajv = use2020 ? ajvDraft2020 : ajvDraft7;
 
   const cleaned: Record<string, unknown> = { ...schema };
   delete cleaned.$id;
@@ -154,20 +154,30 @@ function getValidator(schema: Record<string, unknown>): { ajv: typeof ajvDraft7;
     delete cleaned.$schema;
   }
 
+  const cacheKey = `${use2020 ? "2020:" : "7:"}${JSON.stringify(cleaned)}`;
+  const cached = compiledValidators.get(cacheKey);
+  if (cached) return cached;
+
+  // Ajv retains compiled schemas in its instance scope; drop and recreate both instances once the cache cap is hit.
+  if (compiledValidators.size >= MAX_COMPILED_VALIDATORS) {
+    ajvDraft7 = createAjv7();
+    ajvDraft2020 = createAjv2020();
+    compiledValidators = new Map();
+  }
+
+  let ajv = use2020 ? ajvDraft2020 : ajvDraft7;
   let validate: ValidateFunction;
   try {
     validate = ajv.compile(cleaned);
-    ajv.removeSchema(cleaned);
   } catch {
-    ajv.removeSchema(cleaned);
     const fallback = { ...cleaned };
     delete fallback.$schema;
-    validate = ajvDraft7.compile(fallback);
-    ajvDraft7.removeSchema(fallback);
+    ajv = ajvDraft7;
+    validate = ajv.compile(fallback);
   }
 
   const entry = { ajv, validate };
-  compiledValidators.set(schema, entry);
+  compiledValidators.set(cacheKey, entry);
   return entry;
 }
 

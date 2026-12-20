@@ -273,6 +273,27 @@ function matchesServerMessage(serverMsg: Msg, localMsg: Msg): boolean {
   );
 }
 
+// Finds the latest server-synced (untagged) user message that could be this in-flight send.
+function findPendingSyncedUserIndex(
+  msgs: readonly Msg[],
+  mine: Msg,
+  priorCount: number,
+  priorSyncedMaxId: number,
+  currentSyncedMaxId: number,
+  allowFollowingAssistant: boolean,
+): number {
+  const truncatedSync = msgs.length >= 200 && currentSyncedMaxId > priorSyncedMaxId;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i];
+    if (m.role !== "user") continue;
+    if (i < priorCount && !truncatedSync) return -1;
+    if (m.turnId || !matchesServerMessage(m, mine)) return -1;
+    if (!allowFollowingAssistant && msgs.slice(i + 1).some((after) => after.role === "assistant")) return -1;
+    return i;
+  }
+  return -1;
+}
+
 // Whether this tab is the one in front (always so on the server).
 function onVisibility(change: () => void) {
   document.addEventListener("visibilitychange", change);
@@ -442,12 +463,30 @@ function ChatSession({
   const [open, setOpen] = useState(false);
   const isOpen = open && !hidden;
   const [conversation, setConversation] = useState<Saved | null>(null);
-  const [pending, setPending] = useState<{ sessionId: string; msgs: Msg[] } | null>(null);
+  const [pending, setPending] = useState<{ sessionId: string; msgs: Msg[]; priorCount: number; priorSyncedMaxId: number } | null>(null);
   const { sessionId, mode = "ai", started } = conversation ?? {};
   const savedMsgs = conversation?.msgs ?? [];
   const unsaved = pending && pending.sessionId === sessionId ? pending.msgs : [];
-  const msgs = [...savedMsgs, ...unsaved.filter((message) => !savedMsgs.some((saved) =>
-    saved.turnId === message.turnId && saved.role === message.role))];
+  const pendingSyncedUserIdx = pending && pending.sessionId === sessionId
+    ? (() => {
+        const pendingUser = unsaved.find((m) => m.role === "user");
+        return pendingUser
+          ? findPendingSyncedUserIndex(
+              savedMsgs,
+              pendingUser,
+              pending.priorCount,
+              pending.priorSyncedMaxId,
+              conversation?.syncedMaxId ?? 0,
+              false,
+            )
+          : -1;
+      })()
+    : -1;
+  const msgs = [...savedMsgs, ...unsaved.filter((message) => {
+    if (savedMsgs.some((saved) => saved.turnId === message.turnId && saved.role === message.role)) return false;
+    if (message.role === "user" && pendingSyncedUserIdx >= 0) return false;
+    return true;
+  })];
   const lastReply = savedMsgs.at(-1);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
@@ -834,19 +873,45 @@ function ChatSession({
     };
     const mine: Msg = { role: "user", content: text, turnId: clientMessageId, ...(location && { isLocation: true }) };
     const history = [...current.msgs, mine];
+    const priorCount = current.msgs.length;
+    const priorSyncedMaxId = current.syncedMaxId ?? 0;
     let assistant: Msg = { role: "assistant", content: "", turnId: mine.turnId };
-    setPending({ sessionId: activeSessionId, msgs: current.mode === "human" ? [mine] : [mine, assistant] });
+    setPending({ sessionId: activeSessionId, msgs: current.mode === "human" ? [mine] : [mine, assistant], priorCount, priorSyncedMaxId });
     if (!location && !review) setInput("");
     setFailed("");
     let reply = "";
     let accepted = false;
+    let deferredMine = false;
     let unknownDelivery = false;
     const saveReply = () => remember(activeSessionId, (saved) => {
-      const question = saved.msgs.findIndex((message) => message.turnId === mine.turnId);
+      const updatedMsgs = saved.msgs.slice();
+      if (deferredMine) {
+        const candidateIdx = findPendingSyncedUserIndex(
+          updatedMsgs,
+          mine,
+          priorCount,
+          priorSyncedMaxId,
+          saved.syncedMaxId ?? 0,
+          true,
+        );
+        const next = candidateIdx >= 0 ? updatedMsgs[candidateIdx + 1] : undefined;
+        if (candidateIdx >= 0 && next && !next.turnId && next.role === "assistant" && next.content === reply) {
+          updatedMsgs[candidateIdx] = {
+            ...updatedMsgs[candidateIdx],
+            turnId: mine.turnId,
+            ...(mine.isLocation ? { isLocation: true } : {}),
+          };
+          updatedMsgs[candidateIdx + 1] = { ...next, ...assistant, content: reply };
+        } else {
+          const joined = current.mode === "ai" ? updatedMsgs.findIndex((m, i) => i >= priorCount && m.role === "notice") : -1;
+          updatedMsgs.splice(joined < 0 ? updatedMsgs.length : joined, 0, mine, { ...assistant, content: reply });
+        }
+        return { ...saved, started: true, msgs: updatedMsgs };
+      }
+      const question = updatedMsgs.findIndex((message) => message.turnId === mine.turnId);
       if (question < 0) return saved;
       // Another tab may have sent its question before this answer finished streaming, or a reopen sync
       // may already have loaded this server reply right after the question.
-      const updatedMsgs = saved.msgs.slice();
       const next = updatedMsgs[question + 1];
       if (next && !next.turnId && next.role === "assistant" && next.content === reply) {
         updatedMsgs[question + 1] = { ...next, ...assistant, content: reply };
@@ -886,19 +951,19 @@ function ChatSession({
         unknownDelivery = !res.ok && await deliveryUnknown(res);
         throw new Error(`HTTP ${res.status}`);
       }
+      const responseIsJson = isJson(res);
       await remember(activeSessionId, (saved) => {
         // A handoff event can arrive before the HTTP response that confirms this question,
         // or a reopen sync while POST /chat was in flight may already have fetched this user message.
         const updatedMsgs = saved.msgs.slice();
-        let syncedIdx = updatedMsgs.findIndex((m, i) => i >= current.msgs.length && !m.turnId && matchesServerMessage(m, mine));
-        if (syncedIdx < 0 && (saved.syncedMaxId ?? 0) > (current.syncedMaxId ?? 0)) {
-          for (let i = updatedMsgs.length - 1; i >= 0; i--) {
-            if (updatedMsgs[i].role === "user") {
-              if (!updatedMsgs[i].turnId && matchesServerMessage(updatedMsgs[i], mine)) syncedIdx = i;
-              break;
-            }
-          }
-        }
+        const syncedIdx = findPendingSyncedUserIndex(
+          updatedMsgs,
+          mine,
+          priorCount,
+          priorSyncedMaxId,
+          saved.syncedMaxId ?? 0,
+          false,
+        );
         if (syncedIdx >= 0) {
           updatedMsgs[syncedIdx] = {
             ...updatedMsgs[syncedIdx],
@@ -907,12 +972,21 @@ function ChatSession({
           };
           return { ...saved, started: true, msgs: updatedMsgs };
         }
-        const joined = current.mode === "ai" ? updatedMsgs.findIndex((m, i) => i >= current.msgs.length && m.role === "notice") : -1;
+        // If a reopen sync brought back a matching user message that already has an assistant reply,
+        // wait until we read this response's reply text to tell whether it is an earlier turn or this turn.
+        if (
+          !responseIsJson &&
+          findPendingSyncedUserIndex(updatedMsgs, mine, priorCount, priorSyncedMaxId, saved.syncedMaxId ?? 0, true) >= 0
+        ) {
+          deferredMine = true;
+          return { ...saved, started: true };
+        }
+        const joined = current.mode === "ai" ? updatedMsgs.findIndex((m, i) => i >= priorCount && m.role === "notice") : -1;
         updatedMsgs.splice(joined < 0 ? updatedMsgs.length : joined, 0, mine);
         return { ...saved, started: true, msgs: updatedMsgs };
       });
       accepted = true;
-      if (isJson(res)) {
+      if (responseIsJson) {
         const { mode: targetMode } = await res.json();
         await remember(activeSessionId, (saved) => withMode(saved, targetMode));
         return;
@@ -922,7 +996,7 @@ function ChatSession({
         const { done, value } = await reader.read();
         if (done) break;
         reply += value;
-        setPending({ sessionId: activeSessionId, msgs: [{ ...assistant, content: reply }] });
+        setPending({ sessionId: activeSessionId, msgs: [{ ...assistant, content: reply }], priorCount, priorSyncedMaxId });
       }
       if (!reply) throw new Error("empty reply");
       const actionHeader = res.headers.get("X-Chat-Action")?.trim();

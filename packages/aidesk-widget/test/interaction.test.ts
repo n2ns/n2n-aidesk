@@ -877,3 +877,244 @@ test("enableLocation follows /chat/config when omitted, lets explicit true or fa
   await openChat();
   assert.ok(container.querySelector(".chat-location"), "explicit enableLocation=true overrides server false");
 });
+
+test("in-flight send does not show duplicate user messages after reopening the window", async () => {
+  const baseFetch = globalThis.fetch;
+  let resolvePost!: (response: Response) => void;
+  const installPendingPost = () => {
+    globalThis.fetch = (url, init = {}) => {
+      const method = init.method ?? "GET";
+      const path = new URL(String(url), API).pathname;
+      if (method === "POST" && path === "/chat") {
+        requests.push({ method, path, body: typeof init.body === "string" ? JSON.parse(init.body) : undefined });
+        return new Promise<Response>((resolve) => { resolvePost = resolve; });
+      }
+      return baseFetch(url, init);
+    };
+  };
+
+  // 1. Existing conversation: reopen while POST /chat is pending and server returns up to the question.
+  installPendingPost();
+  localStorage.setItem(KEY, JSON.stringify({
+    apiUrl: API,
+    sessionId: "00000000-0000-4000-8000-000000000061",
+    mode: "ai",
+    started: true,
+    msgs: [
+      { role: "user", content: "Hello", at: Date.now() - 1000, turnId: "t0" },
+      { role: "assistant", content: "Hi!", at: Date.now() - 500, turnId: "t0" },
+    ],
+  }));
+  reply("GET", "/chat/:id/messages", () =>
+    json({
+      mode: "ai",
+      hasEverHuman: false,
+      messages: [
+        { id: 1, role: "user", content: "Hello", at: Date.now() - 1000 },
+        { id: 2, role: "assistant", content: "Hi!", at: Date.now() - 500 },
+      ],
+    }),
+  );
+  reply("GET", "/chat/:id/messages", () =>
+    json({
+      mode: "ai",
+      hasEverHuman: false,
+      messages: [
+        { id: 1, role: "user", content: "Hello", at: Date.now() - 1000 },
+        { id: 2, role: "assistant", content: "Hi!", at: Date.now() - 500 },
+        { id: 3, role: "user", content: "Is my order shipped?", at: Date.now() },
+      ],
+    }),
+  );
+
+  await mount();
+  await openChat();
+  await type("Is my order shipped?");
+  await act(async () => {
+    container.querySelector<HTMLFormElement>(".chat-form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  });
+  await settle();
+
+  await act(async () => container.querySelector<HTMLButtonElement>(".chat-x")!.click());
+  await openChat();
+
+  // While POST /chat is still pending, the question must appear only once (plus typing dots).
+  assert.equal(shown().filter((line) => line === "Is my order shipped?").length, 1);
+
+  await act(async () => resolvePost(text("Yes, shipped.")));
+  await settle();
+  assert.deepEqual(
+    saved().msgs.map((m) => [m.role, m.content]),
+    [
+      ["user", "Hello"],
+      ["assistant", "Hi!"],
+      ["user", "Is my order shipped?"],
+      ["assistant", "Yes, shipped."],
+    ],
+  );
+
+  // 2. First message of a brand-new conversation: reopen while POST /chat is pending.
+  await act(async () => root.unmount());
+  localStorage.clear();
+  root = createRoot(container);
+  installPendingPost();
+  reply("GET", "/chat/:id/messages", () =>
+    json({
+      mode: "ai",
+      hasEverHuman: false,
+      messages: [{ id: 1, role: "user", content: "First question", at: Date.now() }],
+    }),
+  );
+
+  await mount();
+  await openChat();
+  await type("First question");
+  await act(async () => {
+    container.querySelector<HTMLFormElement>(".chat-form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  });
+  await settle();
+
+  await act(async () => container.querySelector<HTMLButtonElement>(".chat-x")!.click());
+  await openChat();
+
+  assert.equal(shown().filter((line) => line === "First question").length, 1);
+
+  await act(async () => resolvePost(text("First answer")));
+  await settle();
+  assert.deepEqual(
+    saved().msgs.map((m) => [m.role, m.content]),
+    [
+      ["user", "First question"],
+      ["assistant", "First answer"],
+    ],
+  );
+});
+
+test("reopening while resending the same text keeps server order after a prior 502 or lost first response", async () => {
+  const baseFetch = globalThis.fetch;
+  let resolvePost!: (response: Response) => void;
+  const installPendingPost = () => {
+    globalThis.fetch = (url, init = {}) => {
+      const method = init.method ?? "GET";
+      const path = new URL(String(url), API).pathname;
+      if (method === "POST" && path === "/chat") {
+        requests.push({ method, path, body: typeof init.body === "string" ? JSON.parse(init.body) : undefined });
+        return new Promise<Response>((resolve) => { resolvePost = resolve; });
+      }
+      return baseFetch(url, init);
+    };
+  };
+
+  // Case A: prior 502 stored the user message on the server; customer resends same text and reopens mid-flight.
+  installPendingPost();
+  reply("GET", "/chat/:id/messages", () =>
+    json({
+      mode: "ai",
+      hasEverHuman: false,
+      messages: [
+        { id: 1, role: "user", content: "Same question", at: Date.now() - 1000 },
+        { id: 2, role: "user", content: "Same question", at: Date.now() },
+      ],
+    }),
+  );
+
+  await mount();
+  await openChat();
+  await type("Same question");
+  await act(async () => {
+    container.querySelector<HTMLFormElement>(".chat-form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  });
+  await settle();
+  await act(async () => container.querySelector<HTMLButtonElement>(".chat-x")!.click());
+  await openChat();
+  assert.equal(shown().filter((line) => line === "Same question").length, 2);
+
+  await act(async () => resolvePost(text("New answer")));
+  await settle();
+  assert.deepEqual(
+    saved().msgs.map((m) => [m.role, m.content]),
+    [
+      ["user", "Same question"],
+      ["user", "Same question"],
+      ["assistant", "New answer"],
+    ],
+  );
+
+  // Case B: lost first response stored [Q, Old answer]; customer resends same text and reopens mid-flight (server has [Q, Old answer, Q]).
+  await act(async () => root.unmount());
+  localStorage.clear();
+  root = createRoot(container);
+  installPendingPost();
+  reply("GET", "/chat/:id/messages", () =>
+    json({
+      mode: "ai",
+      hasEverHuman: false,
+      messages: [
+        { id: 1, role: "user", content: "Same question", at: Date.now() - 2000 },
+        { id: 2, role: "assistant", content: "Old answer", at: Date.now() - 1500 },
+        { id: 3, role: "user", content: "Same question", at: Date.now() },
+      ],
+    }),
+  );
+
+  await mount();
+  await openChat();
+  await type("Same question");
+  await act(async () => {
+    container.querySelector<HTMLFormElement>(".chat-form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  });
+  await settle();
+  await act(async () => container.querySelector<HTMLButtonElement>(".chat-x")!.click());
+  await openChat();
+  assert.equal(shown().filter((line) => line === "Same question").length, 2);
+
+  await act(async () => resolvePost(text("New answer")));
+  await settle();
+  assert.deepEqual(
+    saved().msgs.map((m) => [m.role, m.content]),
+    [
+      ["user", "Same question"],
+      ["assistant", "Old answer"],
+      ["user", "Same question"],
+      ["assistant", "New answer"],
+    ],
+  );
+
+  // Case C: lost first response stored [Q, Old answer]; reopen happens before the resent Q lands on the server.
+  await act(async () => root.unmount());
+  localStorage.clear();
+  root = createRoot(container);
+  installPendingPost();
+  reply("GET", "/chat/:id/messages", () =>
+    json({
+      mode: "ai",
+      hasEverHuman: false,
+      messages: [
+        { id: 1, role: "user", content: "Same question", at: Date.now() - 2000 },
+        { id: 2, role: "assistant", content: "Old answer", at: Date.now() - 1500 },
+      ],
+    }),
+  );
+
+  await mount();
+  await openChat();
+  await type("Same question");
+  await act(async () => {
+    container.querySelector<HTMLFormElement>(".chat-form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  });
+  await settle();
+  await act(async () => container.querySelector<HTMLButtonElement>(".chat-x")!.click());
+  await openChat();
+
+  await act(async () => resolvePost(text("New answer")));
+  await settle();
+  assert.deepEqual(
+    saved().msgs.map((m) => [m.role, m.content]),
+    [
+      ["user", "Same question"],
+      ["assistant", "Old answer"],
+      ["user", "Same question"],
+      ["assistant", "New answer"],
+    ],
+  );
+});
