@@ -53,7 +53,7 @@ export const BOT_TEXT_KEYS = ["welcome", "unsupported", "unavailable", "humanAct
 // the bot texts a language other than en or zh needs when private chats are on (noHuman falls back to the first language's)
 const REQUIRED_BOT_TEXT_KEYS = ["welcome", "unsupported", "unavailable", "humanActive", "myLocation"] as const;
 export const NOTICE_KEYS = [
-  "closed", "humanNonText", "closedNonText", "reopenedWeb", "reopenedTelegram", "anonymousAdminReminder", "mainAreaReminder",
+  "closed", "unknownCommand", "humanNonText", "closedNonText", "reopenedWeb", "reopenedTelegram", "anonymousAdminReminder", "mainAreaReminder",
 ] as const;
 type NoticeKey = (typeof NOTICE_KEYS)[number];
 

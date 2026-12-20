@@ -393,27 +393,33 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
       locale: turn.language,
       ...(place ? { place } : {}),
     };
-    try {
-      const result = await provider.call(call.name, parsedArgs, context, callSignal);
-      const { text, action, staffNote, handoffLabel, handoff, connecting, clearPlace: clears } = result;
-      // done at once: the site acted on it (for example an order was placed), whatever the turn's reply becomes
-      if (clears) await clearPlace(turn);
-      const hints: Omit<ToolResult, "text"> = {
-        ...(action !== undefined ? { action } : {}),
-        ...(staffNote !== undefined ? { staffNote } : {}),
-        ...(handoffLabel !== undefined ? { handoffLabel } : {}),
-        ...(handoff ? { handoff: true } : {}),
-        ...(connecting !== undefined ? { connecting } : {}),
-      };
-      return { text, hints };
-    } catch (err) {
-      if (turn.signal.aborted) throw err;
-      if (budgetSignal.aborted) {
-        return { text: "Error: tool execution time limit exceeded" };
+    const slot = turn.toolResult?.(call.name, parsedArgs);
+    let result = slot?.cached;
+    if (!result) {
+      try {
+        result = await provider.call(call.name, parsedArgs, context, callSignal);
+      } catch (err) {
+        if (turn.signal.aborted) throw err;
+        if (budgetSignal.aborted) {
+          return { text: "Error: tool execution time limit exceeded" };
+        }
+        const detail = logTruncatedError(turn.log, err);
+        return { text: truncateToolError(`Error calling tool "${call.name}": ${detail}`) };
       }
-      const detail = logTruncatedError(turn.log, err);
-      return { text: truncateToolError(`Error calling tool "${call.name}": ${detail}`) };
+      turn.lockSignal?.throwIfAborted();
+      slot?.save(result);
     }
+    const { text, action, staffNote, handoffLabel, handoff, connecting, clearPlace: clears } = result;
+    // done at once: the site acted on it (for example an order was placed), whatever the turn's reply becomes
+    if (clears) await clearPlace(turn);
+    const hints: Omit<ToolResult, "text"> = {
+      ...(action !== undefined ? { action } : {}),
+      ...(staffNote !== undefined ? { staffNote } : {}),
+      ...(handoffLabel !== undefined ? { handoffLabel } : {}),
+      ...(handoff ? { handoff: true } : {}),
+      ...(connecting !== undefined ? { connecting } : {}),
+    };
+    return { text, hints };
   }
 
   const finalReply = (text: string, handoff: boolean, hints: TurnHints, usage?: FinalReply["usage"]): FinalReply => ({
@@ -431,6 +437,7 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
   const plugin: TurnPlugin = {
     locales,
     settings: resolveSettings,
+    fixedSettings: typeof options.settings !== "function",
     languageOf: detectLocale,
     askedForPlace: options.askedForPlace ?? (() => false),
     formatStored: options.formatStored

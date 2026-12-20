@@ -1,5 +1,6 @@
 import { extractCustomerContact } from "./contact.js";
 import { capabilitiesOf, type ChatContext } from "./context.js";
+import { toolResults } from "./tool-results.js";
 import { isPendingHandoffActive, type Place, type Session } from "./store.js";
 import type { ChatLogger, ChatMessage, CoreChatSettings, StreamEvent, ToolCall, TurnInput, TurnResult } from "./types.js";
 
@@ -65,7 +66,7 @@ export function createTurns(ctx: ChatContext) {
           }
         }
         if (userMessageId === undefined || userMessageId > handoffSummaryMaxMessageId(id)) {
-          await forwardToAgent(live.handoff_thread, place ? { place } : { text: lastContent });
+          await forwardToAgent(live.handoff_thread, place ? { place } : { text: lastContent }, id, userMessageId);
         }
         if (clientMessageId && userMessageId !== undefined) await confirmForward(userMessageId);
       } catch (err) {
@@ -154,7 +155,7 @@ export function createTurns(ctx: ChatContext) {
           }
           try {
             if (messageId > handoffSummaryMaxMessageId(id)) {
-              await forwardToAgent(live.handoff_thread, place ? { place } : { text: lastContent });
+              await forwardToAgent(live.handoff_thread, place ? { place } : { text: lastContent }, id, messageId);
             }
             if (clientMessageId) await confirmForward(messageId);
           } catch (err) {
@@ -170,6 +171,7 @@ export function createTurns(ctx: ChatContext) {
     const previous = await lastCompletedReply(id);
     const turn: TurnInput = {
       session, store: ctx.store, llm: ctx.llm, siteLocale, language, messages,
+      toolResult: clientMessageId ? toolResults(ctx.db, ctx.retentionDays, id, clientMessageId) : undefined,
       ...(clientPreviousReply !== undefined ? { clientPreviousReply } : {}),
       ...(sessionLocale !== undefined ? { sessionLocale } : {}),
       lastContent, stored, place, previous, settings, signal, lockSignal: params.lockSignal, log,

@@ -252,7 +252,7 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
       }
 
       const msgNotices = supportNotices();
-      if (text && /^\/close(@\w+)?$/.test(text)) {
+      if (text && /^\/close(@\w+)?$/i.test(text)) {
         // the handoff the session has once its serialized work is ours, not the one seen on arrival
         const closed = await ctx.queue.runSerially(session.id, async () => {
           const current = await sessionByThread(thread);
@@ -263,6 +263,8 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
           publish(session.id, { type: "mode", mode: "ai" });
           notices.push(() => sendToTopic(threadId, msgNotices.closed));
         }
+      } else if (text?.startsWith("/")) {
+        notices.push(() => sendToTopic(threadId, msgNotices.unknownCommand));
       } else if (!text) {
         notices.push(() => sendToTopic(threadId, session.mode === "human" ? msgNotices.humanNonText : msgNotices.closedNonText));
       } else {
@@ -383,7 +385,7 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
         return live?.handoff_thread ?? session.handoff_thread;
       };
 
-      const forwardPayloadToStaff = async (payload: { text: string } | { place: Place }, thread: string) => {
+      const sendPayloadToStaff = async (payload: { text: string } | { place: Place }, thread: string) => {
         if ((ctx.agent as { [TELEGRAM_AGENT]?: true } | undefined)?.[TELEGRAM_AGENT]) {
           const threadId = telegramTopic(settings.supportChatId!, thread);
           const { staff } = ctx.handoff;
@@ -421,6 +423,12 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
         }
       };
 
+      const forwardPayloadToStaff = (payload: { text: string } | { place: Place }, thread: string) =>
+        forwardToAgent(thread, payload, session.id, userMessageId ?? undefined, async (target) => {
+          if (target !== thread) sentParts = 0;
+          await sendPayloadToStaff(payload, target);
+        });
+
       const forwardAndComplete = async (payload: { text: string } | { place: Place }, storedText: string) => {
         const thread = await resolveHandoffThread();
         if (!ctx.agent || !thread || ctx.agent.acceptsThread?.(thread) === false) {
@@ -433,16 +441,7 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
         if (userMessageId === null) {
           userMessageId = await addCustomerTelegramUserMessage(session.id, updateId, storedText);
         }
-        try {
-          await forwardPayloadToStaff(payload, thread);
-        } catch (err) {
-          if (!(err instanceof TelegramApiError && err.errorCode === 400 && /message thread not found/i.test(err.description ?? ""))) throw err;
-          const result = await ctx.store.closeHumanSession(session.id, "unreachable", thread);
-          if (result?.closed) publish(session.id, { type: "mode", mode: "ai" });
-          sentParts = 0;
-          await sendReplyAndComplete(botTexts.unavailable[language]);
-          return;
-        }
+        await forwardPayloadToStaff(payload, thread);
         await completeCustomerTelegramUpdate(updateId);
       };
 
@@ -516,6 +515,8 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
       const limits = await turnPlugin.settings(
         { sessionId: session.id, channel: "telegram", locale: language, ...(sharedPlace ? { place: sharedPlace } : {}) }, lockSignal,
       );
+      lockSignal?.throwIfAborted();
+      ctx.idle.remember(session.id, limits);
       const limitMessage = (rejection: Parameters<typeof turnPlugin.limitNotice>[1]) =>
         turnPlugin.limitNotice(language, rejection, limits).message;
 

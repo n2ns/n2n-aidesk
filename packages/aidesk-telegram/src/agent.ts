@@ -35,6 +35,17 @@ export function telegramAgent(options: TelegramAgentOptions) {
   const base = telegramChannel({ bot: options.bot, supportChatId: role.supportChatId });
   return (chat: object): AgentChannel => Object.assign(base(chat), {
     [TELEGRAM_ROLE]: role,
+    prepareThreadReplacement(sessionId: string) {
+      const rows = chatContext(chat).db.all<{ user_message_id: number; kind: string }>(
+        `UPDATE chat_telegram_customer_updates SET sent_parts = 0
+         WHERE session_id = ? AND status = 'processing' AND kind IN ('forward', 'handoff')
+           AND reply IS NULL AND user_message_id IS NOT NULL
+         RETURNING user_message_id, kind`,
+        sessionId,
+      );
+      // A handoff note belongs in its summary. A forward will be retried in full, including map points.
+      return new Set(rows.filter(row => row.kind === "forward").map(row => row.user_message_id));
+    },
     prepareThreads() {
       const { db, customers, turn } = chatContext(chat);
       const customer = (customers.get("telegram") as { [TELEGRAM_ROLE]?: TelegramCustomerRole } | undefined)?.[TELEGRAM_ROLE];

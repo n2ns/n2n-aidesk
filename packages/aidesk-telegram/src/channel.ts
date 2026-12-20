@@ -1,5 +1,5 @@
 import type { AgentChannel } from "@n2ns/aidesk-core/types";
-import type { TelegramBot } from "./bot.js";
+import { TelegramApiError, type TelegramBot } from "./bot.js";
 import { purgeTelegramRecords } from "./purge.js";
 
 export { telegramCustomerChannel } from "./customer-channel.js";
@@ -30,6 +30,12 @@ export function telegramChannel({ bot, supportChatId }: { bot: TelegramBot; supp
     return {
       [TELEGRAM_AGENT]: true,
       acceptsThread: (thread) => ownsTopic(supportChatId, thread),
+      isThreadMissing(error) {
+        // A partial post or location caption failure may wrap the Bot API error.
+        while (error instanceof Error && error.cause instanceof Error) error = error.cause;
+        return error instanceof TelegramApiError && error.httpStatus === 400 && error.errorCode === 400 &&
+          /message thread not found/i.test(error.description ?? "");
+      },
       maxTitleLength: 128,
       openThread: async (title) => telegramThread(supportChatId, await bot.createTopic(title)),
       renameThread: async (thread, title) => bot.editTopic(topic(thread), title),

@@ -24,8 +24,8 @@ export type OpenedDatabase = ChatDatabase & {
   close(): void;
 };
 
-// The core's numbered SQL files. All migration directories share one numbering (the files of aidesk-telegram continue
-// after the core's), and PRAGMA user_version records the highest number applied.
+// The core's numbered SQL files. Core files from 0007 have their own ledger so existing custom numbers remain valid.
+// PRAGMA user_version records the highest number applied across directories.
 export const CORE_MIGRATIONS = new URL("../migrations/", import.meta.url);
 
 function bind(params: SqlParam[]): SQLInputValue[] {
@@ -108,16 +108,18 @@ const legacyTelegramTables = new Map([
 
 // Each missing file and its record commit together, including channel files added after newer core files.
 function migrate(sqlite: DatabaseSync, dirs: readonly URL[]): string[] {
-  const files: { number: number; name: string; url: URL }[] = [];
+  const files: { number: number; name: string; url: URL; core: boolean }[] = [];
   for (const dir of new Set(dirs.map(String))) {
     for (const name of readdirSync(new URL(dir))) {
       const match = /^(\d+)_.+\.sql$/.exec(name);
-      if (match) files.push({ number: Number(match[1]), name, url: new URL(name, dir) });
+      if (!match) continue;
+      const number = Number(match[1]);
+      files.push({ number, name, url: new URL(name, dir), core: dir === CORE_MIGRATIONS.href && number >= 7 });
     }
   }
-  files.sort((a, b) => a.number - b.number);
+  files.sort((a, b) => a.number - b.number || Number(b.core) - Number(a.core));
   for (let i = 1; i < files.length; i++) {
-    if (files[i].number === files[i - 1].number) {
+    if (files[i].number === files[i - 1].number && files[i].core === files[i - 1].core) {
       throw new Error(`Two migrations use the number ${files[i].number}: ${files[i - 1].name} and ${files[i].name}`);
     }
   }
@@ -128,7 +130,11 @@ function migrate(sqlite: DatabaseSync, dirs: readonly URL[]): string[] {
   const mark = sqlite.prepare("INSERT INTO aidesk_migrations (number) VALUES (?)");
   const applied: string[] = [];
   for (const file of files) {
-    const entry = recorded.get(file.number);
+    // Migration 0007 creates the core ledger. A legacy high-water mark only covers
+    // custom files at these numbers, even if their directories are currently absent.
+    const entry = file.core
+      ? hasTable.get("aidesk_core_migrations") && sqlite.prepare("SELECT 1 FROM aidesk_core_migrations WHERE number = ?").get(file.number)
+      : recorded.get(file.number);
     const table = entry?.legacy_start != null ? legacyTelegramTables.get(file.name) : undefined;
     if (entry && (!table || hasTable.get(table))) continue;
     const sql = readFileSync(file.url, "utf8");
@@ -137,7 +143,8 @@ function migrate(sqlite: DatabaseSync, dirs: readonly URL[]): string[] {
     sqlite.exec("BEGIN IMMEDIATE");
     try {
       sqlite.exec(sql);
-      if (!entry) mark.run(file.number);
+      if (file.core) sqlite.prepare("INSERT INTO aidesk_core_migrations (number) VALUES (?)").run(file.number);
+      else if (!entry) mark.run(file.number);
       if (file.number > current) sqlite.exec(`PRAGMA user_version = ${file.number}`);
       sqlite.exec("COMMIT");
     } catch (err) {

@@ -565,7 +565,7 @@ test("staff texts, group notices and private-chat texts come from the configurat
     languages: [{ locale: "en" }, { locale: "km", texts: { ...KM_TEXTS, telegram: KM_BOT } }],
     telegram: {
       ...TELEGRAM, privateChats: true, staffLanguage: "zh",
-      notices: { closed: "已结束人工服务，之后由 AI 回答这位客户。" },
+      notices: { closed: "已结束人工服务，之后由 AI 回答这位客户。", unknownCommand: "请发送 /close。" },
       staffTexts: {
         languageName: { en: "英文", km: "高棉文", zh: "中文" },
         speakers: { user: "客户", assistant: "AI", agent: "客服" },
@@ -611,7 +611,17 @@ test("staff texts, group notices and private-chat texts come from the configurat
     await service.app.inject({ method: "POST", url: "/chat", payload: { sessionId, locale: "en", messages: [{ role: "user", content: "+1 555 010 0123" }] } });
     await service.app.inject({ method: "POST", url: "/chat/handoff", payload: { sessionId, locale: "en" } });
     assert.equal((await service.chat.store.getSession(sessionId))?.mode, "human");
-    await webhook({ update_id: 2, message: { message_id: 2, chat: { id: -1001, type: "supergroup", is_forum: true }, message_thread_id: 77, from: { id: 9, is_bot: false }, text: "/close" } });
+    const staffCommand = (update_id: number, text: string) => webhook({
+      update_id, message: { message_id: update_id, chat: { id: -1001, type: "supergroup", is_forum: true }, message_thread_id: 77, from: { id: 9, is_bot: false }, text },
+    });
+    await staffCommand(2, "/help");
+    assert.equal(telegramCalls.at(-1)?.body.text, "请发送 /close。");
+    assert.equal(telegramCalls.at(-1)?.body.message_thread_id, 77);
+    await staffCommand(3, "/Close@DeskBot");
+    assert.equal((await service.chat.store.getSession(sessionId))?.mode, "ai");
+    await staffCommand(4, "/close later");
+    assert.equal((await service.chat.store.getSession(sessionId))?.mode, "ai");
+    assert.equal(chatContext(service.chat).db.get("SELECT 1 FROM chat_messages WHERE role = 'agent'"), undefined);
     assert.ok(
       telegramCalls.some((c) => c.method === "sendMessage" && c.body.text === "已结束人工服务，之后由 AI 回答这位客户。"),
       JSON.stringify(telegramCalls.map((c) => [c.method, c.body.text])),
@@ -750,9 +760,9 @@ test("the settings tool is read once per message before the limits; its instruct
     assert.equal(limited.json().message, "Slow down, says the site.");
     assert.equal(settingsCalls.length, 3, "one read per message, the limited one too");
 
-    // the idle handback, outside any turn, uses the idle minutes read last; the other limits are the file's
+    // A context-free settings read always returns the configured defaults.
     const { turn } = chatContext(service.chat);
-    assert.deepEqual(await turn.settings(), { ipDaily: 100, sessionDaily: 100, messageMinute: 30, handoffMinute: 5, idleMinutes: 9 });
+    assert.deepEqual(await turn.settings(), { ipDaily: 100, sessionDaily: 100, messageMinute: 30, handoffMinute: 5, idleMinutes: 30 });
     // the failure note of the turn comes from the turn's settings
     answer = () => JSON.stringify({ texts: { en: { failureNote: "Site failure note", dayLimit: "Site day limit" } } });
     const read = await turn.settings({ sessionId, channel: "web", locale: "en" }, AbortSignal.timeout(5_000));
@@ -796,7 +806,7 @@ test("the settings tool is read once per message before the limits; its instruct
     assert.equal(warnings.length, 1);
     assert.match(warnings[0], /chat_settings.*failed.*HTTP 500/);
     assert.doesNotMatch(warnings[0], /leak-value/);
-    assert.equal((await turn.settings()).idleMinutes, 9, "results that could not be used leave the idle minutes read last");
+    assert.equal((await turn.settings()).idleMinutes, 30);
   } finally {
     await service.close();
     rmSync(dir, { recursive: true, force: true });
@@ -1937,6 +1947,68 @@ test("opening the chat and online backup tolerate a short SQLite lock", async ()
     }
   } finally {
     db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("idle handback remembers each session's own settings across restarts", async (t) => {
+  const dir = tempDir();
+  const calls = fakeTelegram(t);
+  const config = loadConfig(writeConfig(dir, {
+    site: { mcpUrl: "http://127.0.0.1:9/mcp", secret: "site-secret", settingsTool: "chat_settings" },
+    telegram: { ...TELEGRAM, privateChats: true }, limits: { idleMinutes: 30 },
+  }));
+  const a = randomUUID(), b = randomUUID(), c = randomUUID();
+  const replies = new Map<string, number>([[a, 5], [b, 20], [c, 2]]);
+  const toolProvider = {
+    async list() { return [{ name: "chat_settings", description: "Settings", parameters: { type: "object", properties: {} } }]; },
+    async call(_name: string, _args: unknown, context: ToolCallContext) {
+      const idleMinutes = context.channel === "telegram" ? 8 : replies.get(context.sessionId);
+      if (idleMinutes === -1) throw new Error("settings offline");
+      return { text: JSON.stringify({ limits: { idleMinutes } }) };
+    },
+  };
+  const open = () => createService(config, { llm: fakeLlm, toolProvider, logger: false });
+  let service = await open();
+  try {
+    await service.app.ready();
+    const send = (sessionId: string) => service.chat.customerMessage({
+      sessionId, channel: "web", content: "Hi", locale: "en", rateKey: "test", signal: new AbortController().signal,
+    });
+    await send(a);
+    replies.set(a, -1);
+    await send(a);
+    await service.chat.requestHandoff({ sessionId: b, channel: "web", locale: "en", rateKey: "test" });
+    await send(c);
+    replies.delete(c);
+    await send(c);
+    await service.app.inject({
+      method: "POST", url: "/telegram/webhook", headers: { "x-telegram-bot-api-secret-token": TELEGRAM.webhookSecret },
+      payload: { update_id: 91, message: { chat: { id: 555, type: "private" }, from: { id: 555, is_bot: false }, text: "Hi" } },
+    });
+    const { db } = chatContext(service.chat);
+    const tg = db.get<{ id: string }>("SELECT id FROM chat_sessions WHERE channel = 'telegram'")!.id;
+    const ids = [a, b, c, tg];
+    const then = Date.now() - 10 * 60_000;
+    ids.forEach((id, i) => db.run("UPDATE chat_sessions SET mode = 'human', handoff_thread = ?, human_since = ?, last_message_at = ? WHERE id = ?", `-1001:${i + 1}`, then, then, id));
+    await service.close();
+    service = await open();
+    await service.app.ready();
+    const modes = await Promise.all(ids.map(async (id) => (await service.chat.store.getSession(id))?.mode));
+    assert.deepEqual(modes, ["ai", "human", "human", "ai"]);
+    assert.ok(calls.some(c => c.body.message_thread_id === 1 && String(c.body.text).includes("5")));
+    assert.ok(calls.some(c => c.body.message_thread_id === 4 && String(c.body.text).includes("8")));
+
+    const current = chatContext(service.chat).db;
+    current.run("UPDATE chat_sessions SET mode = 'human', last_message_at = ?, human_since = ? WHERE id = ?", then, then, a);
+    await service.close();
+    service = await createService(config, { llm: fakeLlm, toolProvider: null, logger: false });
+    await service.app.ready();
+    assert.equal((await service.chat.store.getSession(a))?.mode, "human", "a disabled settings tool leaves the configured default");
+    await send(a);
+    assert.equal(chatContext(service.chat).db.get("SELECT idle_minutes FROM chat_sessions WHERE id = ?", a)?.idle_minutes, null);
+  } finally {
+    await service.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

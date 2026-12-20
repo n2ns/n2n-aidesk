@@ -1,3 +1,4 @@
+import { clearToolResults } from "./tool-results.js";
 import type { ChatDatabase } from "./db.js";
 import type { ChatEventSink, Place } from "./types.js";
 
@@ -141,18 +142,13 @@ export function createStore(db: ChatDatabase, hooks: { bumpSessionEpoch(sessionI
   }
 
   // Staff closes require a thread. Startup also recovers sessions with a missing thread.
-  // A late delivery failure can retire only the thread it actually tried.
   // Returns null if the session does not exist, or { closed, hasThread } otherwise.
-  async function closeHumanSession(id: string, reason?: "disabled" | "unreachable", deletedThread?: string): Promise<{ closed: boolean; hasThread: boolean; channel: Channel } | null> {
+  async function closeHumanSession(id: string, reason?: "disabled" | "unreachable"): Promise<{ closed: boolean; hasThread: boolean; channel: Channel } | null> {
     const row = db.transaction(() => {
       const target = db.get<{ mode: Mode; handoff_thread: string | null; channel: Channel }>(
         "SELECT mode, handoff_thread, channel FROM chat_sessions WHERE id = ?", id,
       );
       if (!target) return null;
-      if (deletedThread !== undefined) {
-        if (target.handoff_thread !== deletedThread) return null;
-        db.run("UPDATE chat_sessions SET handoff_thread = NULL WHERE id = ?", id);
-      }
       const closed = target.mode === "human" && (target.handoff_thread !== null || reason !== undefined);
       if (closed) {
         db.run(
@@ -298,8 +294,12 @@ export function createStore(db: ChatDatabase, hooks: { bumpSessionEpoch(sessionI
     db.run("UPDATE chat_sessions SET customer_contact = ? WHERE id = ?", contact, id);
   }
 
-  async function setThread(id: string, thread: string) {
-    db.run("UPDATE chat_sessions SET handoff_thread = ? WHERE id = ?", thread, id);
+  async function setThread(id: string, thread: string, expected?: string) {
+    if (expected === undefined) {
+      db.run("UPDATE chat_sessions SET handoff_thread = ? WHERE id = ?", thread, id);
+    } else if (!db.run("UPDATE chat_sessions SET handoff_thread = ? WHERE id = ? AND handoff_thread = ?", thread, id, expected).changes) {
+      throw new Error("The handoff thread changed during replacement");
+    }
   }
 
   async function addMessage(
@@ -358,11 +358,15 @@ export function createStore(db: ChatDatabase, hooks: { bumpSessionEpoch(sessionI
 
   // Only rejected messages in the history actually posted to staff are now delivered.
   async function confirmSummary(sessionId: string, first: number, last: number) {
-    db.run(
-      `UPDATE chat_messages SET forwarded_at = ?, forward_rejected_at = NULL
-       WHERE session_id = ? AND id BETWEEN ? AND ? AND forward_rejected_at IS NOT NULL AND client_message_id IS NOT NULL`,
-      Date.now(), sessionId, first, last,
-    );
+    db.transaction(() => {
+      const delivered = db.all<{ client_message_id: string }>(
+        `UPDATE chat_messages SET forwarded_at = ?, forward_rejected_at = NULL
+         WHERE session_id = ? AND id BETWEEN ? AND ? AND forward_rejected_at IS NOT NULL AND client_message_id IS NOT NULL
+         RETURNING client_message_id`,
+        Date.now(), sessionId, first, last,
+      );
+      for (const row of delivered) clearToolResults(db, sessionId, row.client_message_id);
+    });
   }
 
   // A rejected keyed message whose session left human mode stays stored; its key is freed for a new turn.
@@ -468,6 +472,7 @@ export function createStore(db: ChatDatabase, hooks: { bumpSessionEpoch(sessionI
     for (const channelPurge of channelPurges) await channelPurge(db, retentionDays);
     db.run("DELETE FROM chat_messages WHERE created_at < ?", horizon);
     db.run("DELETE FROM chat_site_events WHERE created_at < ?", horizon);
+    db.run("DELETE FROM chat_tool_results WHERE created_at < ?", horizon);
     db.run(
       `DELETE FROM chat_sessions WHERE last_message_at < ?
          AND NOT EXISTS (SELECT 1 FROM chat_messages WHERE session_id = chat_sessions.id)`,

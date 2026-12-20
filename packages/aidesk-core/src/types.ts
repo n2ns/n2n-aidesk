@@ -121,6 +121,9 @@ export type CoreChatSettings = {
   messageMinute: number;
   handoffMinute: number;
   idleMinutes: number;
+  // Dynamic providers normally persist idleMinutes. A configured default clears an
+  // override, while a temporary fallback preserves the last usable result.
+  idleMinutesSource?: "configured" | "fallback";
 };
 
 export type RateLimitOptions = { prefix: string; timezoneOffsetMs: number };
@@ -150,6 +153,8 @@ export type TurnInput = {
   session: TurnSession;
   // the storage of the Chat this turn runs in; a hook that answers the turn itself stores messages through it
   store: ChatStore;
+  // Available for keyed customer messages. A failed turn can reuse successful site calls on retry.
+  toolResult?: (name: string, args: unknown) => { cached?: ToolResult; save(result: ToolResult): void };
   // the model client of the Chat this turn runs in, for plugins that make their own requests (for example tool rounds)
   llm: LlmClient;
   siteLocale: string;
@@ -219,6 +224,8 @@ export type FinalReply = {
 // Everything that makes the chat one site's assistant: its knowledge, tools, checks and customer-facing texts.
 // A hook that answers a turn itself stores the customer's and its own messages through turn.store.
 export interface TurnPlugin {
+  // A fixed configuration supersedes overrides left by an earlier dynamic settings tool.
+  readonly fixedSettings?: boolean;
   readonly locales: readonly string[];
   // The settings of one turn: read once per customer message and per handoff request, before the rate limits, with its
   // context (the context site tools get). Without a context (the idle handback, outside any turn) it returns the
@@ -364,6 +371,10 @@ export interface AgentChannel {
   // Bind legacy thread IDs before the first sweep, then test whether a thread is still routable.
   prepareThreads?(): void;
   acceptsThread?(thread: string): boolean;
+  // Only a definitive rejection because the destination thread is gone permits creating a replacement.
+  isThreadMissing?(error: unknown): boolean;
+  // Reset progress for a deleted thread and return message IDs still scheduled for separate delivery.
+  prepareThreadReplacement?(sessionId: string): ReadonlySet<number>;
   readonly maxTitleLength: number;
   openThread(title: string): Promise<string>;
   renameThread(thread: string, title: string): Promise<void>;

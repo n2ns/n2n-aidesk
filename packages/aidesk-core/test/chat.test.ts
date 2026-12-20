@@ -882,3 +882,114 @@ test("a late handoff summary cannot reopen a thread after a staff reply and clos
     await chat.stop();
   }
 });
+
+test("a retry after afterTurn fails reuses successful site tool results across restarts until success or expiry", async () => {
+  await withSchema(async (db) => {
+    const input = { ...message("Save it"), clientMessageId: "save-1" };
+    let writes = 0;
+    let fail = true;
+    let args = '{"order":{"id":1,"items":[2,3]}}';
+    let name = "save";
+    let repeat = false;
+    const results: string[] = [];
+    const open = () => createChat({
+      databasePath: db.path, retentionDays: 1,
+      logger: { error() {}, warn() {} },
+      llm: {
+        ...llm,
+        async stream(request) {
+          return (async function* () {
+            const last = request.messages.at(-1)!;
+            if (last.role === "tool") {
+              results.push(last.content);
+              yield { type: "text" as const, text: "Saved." };
+            } else {
+              yield { type: "tools" as const, calls: repeat ? [{ name, args }, { name, args }] : [{ name, args }] };
+            }
+          })();
+        },
+      },
+      turn: createBasicTurnPlugin({
+        system: "test",
+        toolProvider: {
+          list: async () => ["save", "update"].map(name => ({ name, description: name, parameters: { type: "object" } })),
+          call: async () => ({ text: `result-${++writes}`, action: `action-${writes}` }),
+        },
+        afterTurn: async () => {
+          if (fail) throw new Error("afterTurn failed");
+          return undefined;
+        },
+      }),
+    });
+    const first = open();
+    try {
+      assert.deepEqual(await first.customerMessage(input), { kind: "error", statusCode: 502, error: "The assistant is unavailable" });
+      assert.equal(writes, 1);
+    } finally {
+      await first.stop();
+    }
+
+    const chat = open();
+    try {
+      args = '{"order":{"items":[2,3], "id":1}}';
+      fail = false;
+      assert.deepEqual(await chat.customerMessage(input), { kind: "reply", text: "Saved.", action: "action-1" });
+      assert.equal(writes, 1);
+      assert.deepEqual(results, ["result-1", "result-1"]);
+      assert.equal(db.get("SELECT 1 FROM chat_tool_results"), undefined);
+
+      fail = true;
+      await chat.customerMessage(input);
+      await chat.customerMessage({ ...input, sessionId: randomUUID() });
+      await chat.customerMessage({ ...input, clientMessageId: "save-2" });
+      name = "update";
+      await chat.customerMessage(input);
+      args = '{"order":{"items":[3,2],"id":1}}';
+      await chat.customerMessage(input);
+      assert.equal(writes, 6, "session, message, name and argument changes must call the tool");
+      db.run("UPDATE chat_tool_results SET created_at = 1");
+      await chat.customerMessage(input);
+      assert.equal(writes, 7, "expired entries cannot be reused before the next purge");
+      await chat.store.purge(1);
+      assert.equal(db.get("SELECT count(*) AS n FROM chat_tool_results")!.n, 1);
+
+      repeat = true;
+      const repeated = { ...input, clientMessageId: "repeat" };
+      await chat.customerMessage(repeated);
+      assert.equal(writes, 9, "two calls in the initial turn both run");
+      fail = false;
+      await chat.customerMessage(repeated);
+      assert.equal(writes, 9, "the retry only reuses results from a previous attempt");
+
+      const rejected = await chat.store.addMessage(input.sessionId, "user", input.content, undefined, false, undefined, input.clientMessageId);
+      await chat.store.rejectForward(rejected);
+      assert.equal(db.get("SELECT count(*) AS n FROM chat_tool_results")!.n, 1);
+      await chat.store.confirmSummary(input.sessionId, rejected, rejected);
+      assert.equal(db.get("SELECT count(*) AS n FROM chat_tool_results")!.n, 0, "delivery in a later summary clears the result");
+    } finally {
+      await chat.stop();
+    }
+  });
+});
+
+test("dynamic turn settings supply the idle timeout for each handoff", async () => {
+  const a = message("a"), b = message("b");
+  const chat = createChat({
+    databasePath: ":memory:", llm, handoff: handoffPlugin, agent: () => memoryAgent([]),
+    turn: turnPlugin({ settings: async (context) => ({
+      ...SETTINGS, idleMinutes: context?.sessionId === a.sessionId ? 5 : 30,
+    }) }),
+  });
+  try {
+    await chat.requestHandoff(a);
+    await chat.requestHandoff(b);
+    const { db, idle } = chatContext(chat);
+    const then = Date.now() - 10 * 60_000;
+    db.run("UPDATE chat_sessions SET human_since = ?, last_message_at = ?", then, then);
+    await idle.returnIdle();
+    assert.equal((await chat.store.getSession(a.sessionId))?.mode, "ai");
+    assert.equal((await chat.store.getSession(b.sessionId))?.mode, "human");
+  } finally {
+    await chat.stop();
+  }
+});

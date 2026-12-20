@@ -1,6 +1,7 @@
 import { extractCustomerContact } from "./contact.js";
 import { capabilitiesOf, presenceOf, type ChatContext } from "./context.js";
 import { isNotDelivered } from "./handoff.js";
+import { clearToolResults } from "./tool-results.js";
 import { TimeLimitExceeded } from "./time-limit.js";
 import { isPendingHandoffActive, type Mode, type Place, type Session } from "./store.js";
 import type { ChatLogger, ChatMessage, CoreChatSettings, LimitNotice, RateLimitRejection } from "./types.js";
@@ -128,27 +129,36 @@ export function createInbound(ctx: ChatContext) {
         { sessionId: id, channel: input.channel, locale: language, ...(sharedPlace ? { place: sharedPlace } : {}) }, signal,
       );
       lockSignal?.throwIfAborted();
+      if (session) ctx.idle.remember(id, settings);
       const countDaily = session?.mode !== "human" && !isPendingHandoffActive(session, settings.idleMinutes, asksContact) &&
         (turn.countsTowardDailyLimit?.({ channel: input.channel, content, place, language }) ?? true);
       const limited = await limitedBy({ ...input, sessionId: id }, "message", countDaily, language, settings);
       if (limited) return limited;
       if (!session || session.locale !== input.locale) {
+        const creating = !session;
         session = await store.ensureSession(id, input.locale, input.ip ?? null, input.channel);
         if (!session) return { kind: "error", statusCode: 404, error: "Unknown chat session" };
+        if (creating) ctx.idle.remember(id, settings);
       }
       // what is kept (back office, the history sent to staff): the customer's words plus their place
       const stored = turn.formatStored(content, place, input.locale);
 
       const key = input.clientMessageId;
+      const finish = (result: CustomerMessageResult) => {
+        if (key && (result.kind === "reply" || result.kind === "forwarded")) {
+          clearToolResults(ctx.db, id, key);
+        }
+        return result;
+      };
       let rejectedId: number | undefined;
       if (key) {
         const prior = await store.priorForward(id, key);
-        if (prior?.delivered) return { kind: "forwarded", mode: session.mode };
+        if (prior?.delivered) return finish({ kind: "forwarded", mode: session.mode });
         if (prior && !prior.rejected) return { kind: "error", statusCode: 502, error: NOT_PASSED_ON, code: DELIVERY_UNKNOWN };
         if (prior && session.mode === "human") rejectedId = prior.id;
         else if (prior) await store.releaseForwardKey(prior.id);
       }
-      if (session.mode === "human") return forwardHuman(session, id, stored, content, place, key, rejectedId, log);
+      if (session.mode === "human") return finish(await forwardHuman(session, id, stored, content, place, key, rejectedId, log));
 
       const recent = place ? [] : await store.listRecentMessages(id, MAX_HISTORY);
       const messages: ChatMessage[] = [
@@ -181,8 +191,7 @@ export function createInbound(ctx: ChatContext) {
           await store.priorForward(id, key).then((prior) => prior !== undefined && !prior.delivered, () => true);
         return { kind: "error", statusCode: result.statusCode, error: result.error, ...(unknown ? { code: DELIVERY_UNKNOWN } : {}) };
       }
-      if (result.kind === "forwarded") return { kind: "forwarded", mode: "human" };
-      return result;
+      return finish(result.kind === "forwarded" ? { kind: "forwarded", mode: "human" } : result);
     }, BUSY);
   }
 
@@ -207,7 +216,7 @@ export function createInbound(ctx: ChatContext) {
       if (rejectedId !== undefined && !await store.beginForwardRetry(rejectedId)) {
         return { kind: "error", statusCode: 502, error: NOT_PASSED_ON, code: DELIVERY_UNKNOWN };
       }
-      await ctx.handoffs.forwardToAgent(session.handoff_thread, place ? { place } : { text: content });
+      await ctx.handoffs.forwardToAgent(session.handoff_thread, place ? { place } : { text: content }, id, messageId);
     } catch (err) {
       log.error(err);
       if (isNotDelivered(err)) {
@@ -246,10 +255,12 @@ export function createInbound(ctx: ChatContext) {
         { sessionId: id, channel: input.channel, locale: lang, ...(sharedPlace ? { place: sharedPlace } : {}) }, lockSignal,
       );
       lockSignal?.throwIfAborted();
+      if (existing) ctx.idle.remember(id, settings);
       const limited = await limitedBy({ ...input, sessionId: id }, "handoff", false, lang, settings);
       if (limited) return limited;
       const session = await store.ensureSession(id, lang, input.ip ?? null, input.channel);
       if (!session) return { kind: "error", statusCode: 404, error: "Unknown chat session" };
+      if (!existing) ctx.idle.remember(id, settings);
       if (session.mode === "human") return { kind: "human" };
       const asksContact = capabilitiesOf(ctx, input.channel).asksContactBeforeHandoff;
       const activePending = isPendingHandoffActive(session, settings.idleMinutes, asksContact) ? session.pending_handoff : null;

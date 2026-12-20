@@ -84,7 +84,7 @@ export function siteText(settings: CoreChatSettings | undefined, locale: string,
 
 // The settings function of the turn plugin with a settings tool: each turn calls the tool once with its context; a turn
 // whose call fails or whose result cannot be used gets the configured settings, and the reason is logged. Outside a
-// turn (the idle handback) the configured limits hold, with the idle minutes the last usable result gave.
+// turn (the idle handback) the configured limits are the defaults for sessions without overrides.
 export function siteSettings(options: {
   tool: string;
   provider: ToolProvider;
@@ -93,16 +93,15 @@ export function siteSettings(options: {
   warn(message: string): void;
 }) {
   const { tool, provider, limits, locales, warn } = options;
-  let idleMinutes = limits.idleMinutes;
   return async (context?: ToolCallContext, signal?: AbortSignal): Promise<TurnSettings> => {
-    if (!context) return { ...limits, idleMinutes };
+    if (!context) return { ...limits };
     try {
       const { text } = await provider.call(tool, {}, context, signal ?? new AbortController().signal);
       const site = parseSiteSettings(text, locales);
       const turn = { ...limits, ...site.limits };
-      idleMinutes = turn.idleMinutes;
       return {
         ...turn,
+        ...(site.limits?.idleMinutes === undefined ? { idleMinutesSource: "configured" as const } : {}),
         ...(site.instructions ? { instructions: site.instructions } : {}),
         ...(Object.keys(site.texts).length ? { texts: site.texts } : {}),
       };
@@ -111,7 +110,7 @@ export function siteSettings(options: {
       if (!signal?.aborted) {
         warn(`The site's settings tool "${tool}" ${failureReason(err)}. This turn uses the configured settings.`);
       }
-      return { ...limits };
+      return { ...limits, idleMinutesSource: "fallback" };
     }
   };
 }

@@ -3,6 +3,7 @@
 // Operational notices posted in the support group (forum topics and main area), in the staff's language.
 export type TelegramSupportNotices = {
   closed: string;
+  unknownCommand: string;
   humanNonText: string;
   closedNonText: string;
   reopenedWeb: string;
@@ -13,6 +14,7 @@ export type TelegramSupportNotices = {
 
 export const TELEGRAM_NOTICES: Readonly<Record<"en" | "zh", Readonly<TelegramSupportNotices>>> = {
   en: {
+    unknownCommand: "Unknown command. Send /close to return the conversation to AI. The customer did not receive this command.",
     closed: "Human support has ended. The AI assistant will handle future messages from this customer.",
     humanNonText: "Only text messages can be forwarded; the customer did not receive this message.",
     closedNonText: "Only text messages can be forwarded; the customer did not receive this message. Send a text reply to automatically reopen human support.",
@@ -22,6 +24,7 @@ export const TELEGRAM_NOTICES: Readonly<Record<"en" | "zh", Readonly<TelegramSup
     mainAreaReminder: "Please reply inside the customer's topic. Messages in the main group chat are not sent to customers.",
   },
   zh: {
+    unknownCommand: "未知命令，未转发给客户。发送 /close 将会话交还给 AI。",
     closed: "人工客服已结束，之后这位客户的消息由 AI 助手处理。",
     humanNonText: "只能转发文字消息，客户没有收到这条消息。",
     closedNonText: "只能转发文字消息，客户没有收到这条消息。发送文字回复会自动重新开启人工客服。",

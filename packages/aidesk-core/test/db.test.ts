@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { copyFileSync, mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -64,27 +64,45 @@ test("a core-only database can add Telegram later without replaying existing mig
   try {
     db.migrate([core]);
     assert.deepEqual(db.migrate([core, telegram]), ["0004_telegram.sql", "0005_telegram_inbound.sql"]);
-    assert.equal(db.get("PRAGMA user_version")!.user_version, 6);
+    assert.equal(db.get("PRAGMA user_version")!.user_version, 9);
     assert.deepEqual(db.migrate([core, telegram]), []);
   } finally {
     db.close();
   }
 });
 
-test("legacy version 6 databases recover Telegram migrations from their tables", () => {
+test("upgrading legacy sessions and events installs the new schema once even with a custom high-water mark", () => {
   const core = new URL("../migrations/", import.meta.url);
   const telegram = new URL("../../aidesk-telegram/migrations/", import.meta.url);
-  for (const installed of [true, false]) {
-    const db = openDatabase(":memory:");
-    try {
-      db.migrate(installed ? [core, telegram] : [core]);
-      db.run("DROP TABLE aidesk_migrations");
-      assert.deepEqual(db.migrate([core]), []);
-      assert.deepEqual(db.migrate([core, telegram]), installed ? [] : ["0004_telegram.sql", "0005_telegram_inbound.sql"]);
-      assert.equal(db.get("PRAGMA user_version")!.user_version, 6);
-    } finally {
-      db.close();
+  const dir = mkdtempSync(join(tmpdir(), "aidesk-legacy-"));
+  try {
+    for (const name of ["0001_core.sql", "0002_forward_rejected.sql", "0003_deliveries.sql", "0006_site_events.sql"]) {
+      copyFileSync(new URL(name, core), join(dir, name));
     }
+    const old = pathToFileURL(dir + "/");
+    mkdirSync(join(dir, "custom"));
+    writeFileSync(join(dir, "custom/0007_custom.sql"), "CREATE TABLE old_orders (id INTEGER);");
+    const custom = pathToFileURL(join(dir, "custom") + "/");
+    for (const installed of [true, false]) {
+      const db = openDatabase(":memory:");
+      try {
+        db.migrate(installed ? [old, telegram] : [old, custom]);
+        db.run("INSERT INTO chat_sessions (id, channel, locale) VALUES ('a', 'web', 'en')");
+        db.run("INSERT INTO chat_site_events (type, payload, attempts) VALUES ('session_started', ?, 2)", JSON.stringify({ sessionId: "a" }));
+        db.run("DROP TABLE aidesk_migrations");
+        if (!installed) db.run("PRAGMA user_version = 10");
+        assert.deepEqual(db.migrate(installed ? [core] : [core, custom]), ["0007_tool_results.sql", "0008_site_events_session.sql", "0009_session_idle.sql"]);
+        assert.equal(db.get("SELECT idle_minutes FROM chat_sessions WHERE id = 'a'")?.idle_minutes, null);
+        assert.equal(db.get("SELECT attempts FROM chat_site_events WHERE status = 'pending'")?.attempts, 2);
+        assert.deepEqual(db.migrate([core, telegram]), installed ? [] : ["0004_telegram.sql", "0005_telegram_inbound.sql"]);
+        assert.equal(db.get("PRAGMA user_version")!.user_version, installed ? 9 : 10);
+        assert.deepEqual(db.migrate([core, telegram]), []);
+      } finally {
+        db.close();
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

@@ -2,11 +2,14 @@ import { createHmac, randomUUID } from "node:crypto";
 import type { OpenedDatabase } from "./db.js";
 import type { ChatEvent, ChatLogger } from "./types.js";
 
+const CONCURRENCY = 4;
 const POLL_MS = 2_000;
 const REQUEST_TIMEOUT_MS = 15_000;
 const BASE_DELAY_MS = 2_000;
 const MAX_DELAY_MS = 5 * 60_000;
 const GIVE_UP_MS = 24 * 60 * 60_000;
+
+type PendingEvent = { id: number; session_id: string; payload: string; attempts: number; created_at: number };
 
 export type SiteEventsOptions = { url: string; secret: string };
 
@@ -20,7 +23,7 @@ export type SiteEvents = ReturnType<typeof createSiteEvents>;
 
 // Sends the site the events it can link its own records to: session_started, handoff_started and handoff_closed
 // (closed by staff or handed back when idle). Each event is stored first (chat_site_events) and then POSTed as JSON,
-// one after another in the order they happened, with the X-N2n-Signature header; a failure is retried from 2 s doubling
+// in order within each session, with the X-N2n-Signature header. A failure is retried from 2 s doubling
 // to 5 min, and an event still failing after 24 h is given up.
 export function createSiteEvents(db: OpenedDatabase, options: SiteEventsOptions, logger: ChatLogger) {
   const endpoint = new URL(options.url);
@@ -29,8 +32,7 @@ export function createSiteEvents(db: OpenedDatabase, options: SiteEventsOptions,
     throw new Error("Site events require https without credentials (http is allowed on loopback)");
   }
   let timer: NodeJS.Timeout | undefined;
-  let running: Promise<void> | undefined;
-  let again = false;
+  const sending = new Map<string, Promise<void>>();
   let stopping = true;
 
   function logError(err: unknown) {
@@ -71,64 +73,62 @@ export function createSiteEvents(db: OpenedDatabase, options: SiteEventsOptions,
     db.afterCommit(kick);
   }
 
-  async function sendDue() {
-    for (;;) {
-      if (stopping) return;
-      const now = Date.now();
-      const row = db.get<{ id: number; payload: string; attempts: number; created_at: number }>(
-        `SELECT id, payload, attempts, created_at FROM chat_site_events
-         WHERE status = 'pending' AND id = (SELECT min(id) FROM chat_site_events WHERE status = 'pending') AND next_attempt_at <= ?`,
-        now,
-      );
-      if (!row) return;
-      const attempts = row.attempts + 1;
-      db.run("UPDATE chat_site_events SET attempts = ? WHERE id = ?", attempts, row.id);
-      let error: string | undefined;
-      try {
-        const res = await fetch(endpoint.href, {
-          redirect: "error",
-          method: "POST",
-          headers: { "Content-Type": "application/json", "X-N2n-Signature": signSiteEvent(options.secret, row.payload) },
-          body: row.payload,
-          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-        });
-        await res.body?.cancel().catch(() => {});
-        if (!res.ok) error = `HTTP ${res.status}`;
-      } catch (err) {
-        error = String((err as Error)?.message ?? err).slice(0, 200);
-      }
-      if (!error) {
-        db.run("UPDATE chat_site_events SET status = 'sent', last_error = NULL WHERE id = ?", row.id);
-        continue;
-      }
-      if (Date.now() - row.created_at >= GIVE_UP_MS) {
-        db.run("UPDATE chat_site_events SET status = 'failed', last_error = ? WHERE id = ?", error, row.id);
-        logError(new Error(`The site event ${row.id} was given up after 24 hours: ${error}`));
-        continue;
-      }
-      const delay = Math.min(BASE_DELAY_MS * 2 ** (attempts - 1), MAX_DELAY_MS);
-      db.run("UPDATE chat_site_events SET next_attempt_at = ?, last_error = ? WHERE id = ?", Date.now() + delay, error, row.id);
-      // the next events wait: they go out in order
+  async function send(row: PendingEvent) {
+    const attempts = row.attempts + 1;
+    db.run("UPDATE chat_site_events SET attempts = ? WHERE id = ?", attempts, row.id);
+    let error: string | undefined;
+    try {
+      const res = await fetch(endpoint.href, {
+        redirect: "error",
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-N2n-Signature": signSiteEvent(options.secret, row.payload) },
+        body: row.payload,
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+      await res.body?.cancel().catch(() => {});
+      if (!res.ok) error = `HTTP ${res.status}`;
+    } catch (err) {
+      error = String((err as Error)?.message ?? err).slice(0, 200);
+    }
+    if (!error) {
+      db.run("UPDATE chat_site_events SET status = 'sent', last_error = NULL WHERE id = ?", row.id);
       return;
     }
+    if (Date.now() - row.created_at >= GIVE_UP_MS) {
+      db.run("UPDATE chat_site_events SET status = 'failed', last_error = ? WHERE id = ?", error, row.id);
+      logError(new Error(`The site event ${row.id} was given up after 24 hours: ${error}`));
+      return;
+    }
+    const delay = Math.min(BASE_DELAY_MS * 2 ** (attempts - 1), MAX_DELAY_MS);
+    db.run("UPDATE chat_site_events SET next_attempt_at = ?, last_error = ? WHERE id = ?", Date.now() + delay, error, row.id);
   }
 
-  // Looks for due events now (the poll also finds them within 2 seconds).
+  // Only the oldest pending event of each session is eligible, even when its retry is not due yet.
   function kick() {
-    if (stopping) return;
-    if (running) {
-      again = true;
-      return;
+    try {
+      while (!stopping && sending.size < CONCURRENCY) {
+        const row = db.get<PendingEvent>(
+          `SELECT e.id, e.payload ->> 'sessionId' AS session_id, e.payload, e.attempts, e.created_at
+           FROM chat_site_events e
+           WHERE e.status = 'pending' AND e.next_attempt_at <= ?
+             AND (e.payload ->> 'sessionId') COLLATE NOCASE NOT IN (SELECT value FROM json_each(?))
+             AND NOT EXISTS (
+               SELECT 1 FROM chat_site_events p
+               WHERE p.status = 'pending' AND p.id < e.id
+                 AND (p.payload ->> 'sessionId') COLLATE NOCASE = (e.payload ->> 'sessionId')
+             )
+           ORDER BY e.next_attempt_at, e.id LIMIT 1`,
+          Date.now(), JSON.stringify([...sending.keys()]),
+        );
+        if (!row) return;
+        const task = send(row).finally(() => sending.delete(row.session_id));
+        sending.set(row.session_id, task);
+        // On database errors leave the retry to the poll instead of spinning.
+        void task.then(kick, logError);
+      }
+    } catch (error) {
+      logError(error);
     }
-    running = sendDue()
-      .catch(logError)
-      .finally(() => {
-        running = undefined;
-        if (again && !stopping) {
-          again = false;
-          kick();
-        }
-      });
   }
 
   function start() {
@@ -142,7 +142,7 @@ export function createSiteEvents(db: OpenedDatabase, options: SiteEventsOptions,
     stopping = true;
     if (timer) clearInterval(timer);
     timer = undefined;
-    await running;
+    await Promise.allSettled(sending.values());
   }
 
   return { record, kick, start, stop };

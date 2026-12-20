@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import Fastify, { type FastifyInstance } from "fastify";
+import { webChannel } from "@n2ns/aidesk-web";
 import { createChat, type ChatOptions } from "@n2ns/aidesk-core";
 import { chatContext } from "@n2ns/aidesk-core/internal";
 import type { HandoffPlugin, LlmClient, TurnPlugin } from "@n2ns/aidesk-core/types";
@@ -747,18 +748,152 @@ test("binding a mixed database preserves the existing owner of a topic", async (
   assert.equal(await s.modeOf(duplicate), "ai");
 });
 
-test("a deleted Telegram topic ends the private forward and permits a fresh handoff", async (t) => {
+for (const channel of ["web", "telegram"] as const) {
+  test(`a deleted topic is replaced with history before the ${channel} message`, async (t) => {
+    const s = await setup(t, {
+      ...(channel === "web" ? { chatOptions: { customers: [webChannel()] } } : {}),
+      respond: (method, body) => method === "sendMessage" && body.message_thread_id === 44
+        ? Response.json({ ok: false, error_code: 400, description: "Bad Request: message thread not found" }, { status: 400 })
+        : undefined,
+    });
+    const id = channel === "web" ? randomUUID() : await s.humanSession(44, 101);
+    if (channel === "web") {
+      s.db.run("INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since) VALUES (?, 'web', 'en', 'human', ?, ?)",
+        id, `${SUPPORT}:44`, Date.now());
+    }
+    await s.chat.store.addMessage(id, "user", "Earlier");
+    const key = randomUUID();
+    const send = () => channel === "web"
+      ? s.app.inject({ method: "POST", url: "/chat", payload: {
+        sessionId: id, clientMessageId: key, locale: "en", messages: [{ role: "user", content: "Help" }],
+      } })
+      : s.post(s.privateMessage(8501, 101, { text: "Help" }));
+    assert.equal((await send()).statusCode, 200);
+    assert.equal(await s.modeOf(id), "human");
+    const thread = (await s.chat.store.getSession(id))?.handoff_thread;
+    assert.equal(thread, `${SUPPORT}:701`);
+    assert.deepEqual(s.sent.map(m => [m.method, m.threadId]), [["createForumTopic", undefined], ["sendMessage", 701], ["sendMessage", 701]]);
+    assert.match(s.sent[1].text!, /History\nuser: Earlier/);
+    assert.doesNotMatch(s.sent[1].text!, /Help/);
+    assert.equal(s.sent[2].text, "Customer: Help");
+    assert.equal((await send()).statusCode, 200);
+    assert.equal(s.sent.length, 3);
+  });
+}
+
+test("a deleted topic during a location caption resends the point on the new topic", async (t) => {
   const s = await setup(t, {
     respond: (method, body) => method === "sendMessage" && body.message_thread_id === 44
       ? Response.json({ ok: false, error_code: 400, description: "Bad Request: message thread not found" }, { status: 400 })
       : undefined,
   });
+  await s.humanSession(44, 101);
+  await s.post(s.privateMessage(8502, 101, { location: { latitude: 1, longitude: 2 } }));
+  assert.deepEqual(s.sent.map(m => [m.method, m.threadId]), [
+    ["sendLocation", 44], ["createForumTopic", undefined], ["sendMessage", 702], ["sendLocation", 702], ["sendMessage", 702],
+  ]);
+  assert.equal(s.sent[4].text, "Location");
+});
+
+test("a failed replacement summary is retried before the customer message", async (t) => {
+  let fail = true;
+  const s = await setup(t, {
+    respond: (method, body) => {
+      if (method !== "sendMessage") return;
+      if (body.message_thread_id === 44) {
+        return Response.json({ ok: false, error_code: 400, description: "Bad Request: message thread not found" }, { status: 400 });
+      }
+      if (fail) return Response.json({ ok: false, error_code: 503 }, { status: 503 });
+    },
+  });
   const id = await s.humanSession(44, 101);
-  await s.post(s.privateMessage(8501, 101, { text: "Help" }));
-  assert.equal(s.db.get("SELECT status FROM chat_telegram_inbound WHERE telegram_update_id = 8501")?.status, "done");
-  assert.deepEqual(s.sent.map(m => m.text), [TELEGRAM_BOT_TEXTS.unavailable.en]);
-  assert.equal(await s.modeOf(id), "ai");
-  await s.post(s.privateMessage(8502, 101, { text: "/human" }));
+  const update = s.privateMessage(8503, 101, { text: "Help" });
+  await s.post(update);
+  assert.deepEqual(s.sent.map(m => m.method), ["createForumTopic"]);
   assert.equal(await s.modeOf(id), "human");
-  assert.notEqual((await s.chat.store.getSession(id))?.handoff_thread, `${SUPPORT}:44`);
+  fail = false;
+  s.db.run("UPDATE chat_telegram_inbound SET next_attempt_at = ? WHERE telegram_update_id = 8503", Date.now());
+  await s.post(update);
+  assert.match(s.sent.at(-2)!.text!, /History/);
+  assert.equal(s.sent.at(-1)!.text, "Customer: Help");
+  assert.equal(s.db.all("SELECT id FROM chat_messages WHERE session_id = ?", id).length, 1);
+});
+
+const missingTopic = () => Response.json(
+  { ok: false, error_code: 400, description: "Bad Request: message thread not found" }, { status: 400 },
+);
+const temporaryFailure = () => Response.json({ ok: false, error_code: 503 }, { status: 503 });
+
+test("a late failed summary cannot strand a second web message on an unmapped topic", async (t) => {
+  const blocked = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const s = await setup(t, {
+    chatOptions: { customers: [webChannel()], sessionLockTimeoutMs: 100 },
+    respond: async (method, body) => {
+      if (method !== "sendMessage") return;
+      if (body.message_thread_id === 44) return missingTopic();
+      if (body.message_thread_id === 701 && body.text.includes("History")) {
+        blocked.resolve();
+        await release.promise;
+        return temporaryFailure();
+      }
+    },
+  });
+  const id = randomUUID();
+  s.db.run("INSERT INTO chat_sessions (id, channel, locale, mode, handoff_thread, human_since) VALUES (?, 'web', 'en', 'human', ?, ?)",
+    id, `${SUPPORT}:44`, Date.now());
+  const send = (content: string) => s.app.inject({ method: "POST", url: "/chat", payload: {
+    sessionId: id, clientMessageId: content, locale: "en", messages: [{ role: "user", content }],
+  } });
+  const first = send("First");
+  await blocked.promise;
+  try {
+    assert.equal((await first).statusCode, 502);
+    assert.equal((await send("Second")).statusCode, 502);
+    assert.equal(s.sent.some(m => m.threadId === 701), false);
+  } finally {
+    release.resolve();
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.equal((await send("Second")).statusCode, 200);
+  const thread = (await s.chat.store.getSession(id))!.handoff_thread!;
+  assert.equal(thread, `${SUPPORT}:702`);
+  assert.equal((await s.chat.agentReply(thread, "Reply")).kind, "stored");
+});
+
+test("a new handoff replacing a deleted topic resets pending location progress", async (t) => {
+  let deleted = false;
+  const s = await setup(t, {
+    respond: (method, body) => {
+      if (method === "sendMessage" && body.message_thread_id === 44) return deleted ? missingTopic() : temporaryFailure();
+    },
+  });
+  const id = await s.humanSession(44, 101);
+  const update = s.privateMessage(8504, 101, { location: { latitude: 1, longitude: 2 } });
+  await s.post(update);
+  await s.post(s.topicMessage(8505, 44, { text: "/close" }));
+  deleted = true;
+  await s.post(s.privateMessage(8506, 101, { text: "/human" }));
+  const thread = (await s.chat.store.getSession(id))!.handoff_thread!;
+  s.db.run("UPDATE chat_telegram_inbound SET next_attempt_at = ? WHERE telegram_update_id = 8504", Date.now());
+  await s.post(update);
+  assert.deepEqual(s.sent.filter(m => `${SUPPORT}:${m.threadId}` === thread).map(m => m.method),
+    ["sendMessage", "sendLocation", "sendMessage"]);
+});
+
+test("a pending Telegram forward reaches a replacement topic just once", async (t) => {
+  const s = await setup(t, {
+    respond: (method, body) => {
+      if (method === "sendMessage" && body.message_thread_id === 44) {
+        return body.text.includes("First") ? temporaryFailure() : missingTopic();
+      }
+    },
+  });
+  await s.humanSession(44, 101);
+  const first = s.privateMessage(8507, 101, { text: "First" });
+  await s.post(first);
+  await s.post(s.privateMessage(8508, 101, { text: "Second" }));
+  s.db.run("UPDATE chat_telegram_inbound SET next_attempt_at = ? WHERE telegram_update_id = 8507", Date.now());
+  await s.post(first);
+  assert.equal(s.sent.filter(m => m.text?.includes("First")).length, 1);
 });

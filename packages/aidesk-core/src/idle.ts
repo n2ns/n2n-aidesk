@@ -1,3 +1,4 @@
+import type { CoreChatSettings } from "./types.js";
 import { agentOf, presenceOf, type ChatContext } from "./context.js";
 import { JOB_TIMEOUT_MS, withTimeLimit } from "./time-limit.js";
 
@@ -36,17 +37,24 @@ export function createIdleHandback(ctx: ChatContext) {
     return run;
   }
 
+  // An unusable settings read leaves the session's last successful result intact.
+  function remember(sessionId: string, settings: CoreChatSettings) {
+    if (ctx.turn.fixedSettings || settings.idleMinutesSource === "fallback") return;
+    const minutes = settings.idleMinutesSource === "configured" ? null : settings.idleMinutes;
+    ctx.db.run("UPDATE chat_sessions SET idle_minutes = ? WHERE id = ? AND idle_minutes IS NOT ?", minutes, sessionId, minutes);
+  }
+
   async function sweepOnce() {
     const { idleMinutes } = await ctx.turn.settings();
     const rows = ctx.db.transaction(() => {
-      const changed = ctx.db.all<{ id: string; thread: string | null; channel: string }>(
+      const changed = ctx.db.all<{ id: string; thread: string | null; channel: string; minutes: number | null }>(
         `UPDATE chat_sessions SET mode = 'ai', human_since = NULL, away_notice = NULL, pending_handoff = NULL
-         WHERE mode = 'human' AND max(last_message_at, COALESCE(human_since, last_message_at)) <= ?
+         WHERE mode = 'human' AND max(last_message_at, COALESCE(human_since, last_message_at)) <= ? - COALESCE(idle_minutes, ?) * 60000
            AND id NOT IN (SELECT value FROM json_each(?))
-         RETURNING id, handoff_thread AS thread, channel`,
-        Date.now() - idleMinutes * 60_000, JSON.stringify(ctx.queue.busySessions()),
+         RETURNING id, handoff_thread AS thread, channel, idle_minutes AS minutes`,
+        Date.now(), idleMinutes, JSON.stringify(ctx.queue.busySessions()),
       );
-      for (const s of changed) ctx.emit({ type: "handback_idle", sessionId: s.id, idleMinutes });
+      for (const s of changed) ctx.emit({ type: "handback_idle", sessionId: s.id, idleMinutes: s.minutes ?? idleMinutes });
       return changed;
     });
     // Publish every committed transition before awaiting any channel I/O.
@@ -61,7 +69,7 @@ export function createIdleHandback(ctx: ChatContext) {
       await presenceOf(ctx, s.channel)?.handedBack(s.id).catch(logError);
       if (s.thread && ctx.agent && stillIdle()) {
         try {
-          await agentOf(ctx).post(s.thread, ctx.handoff.staff.presence.idle(idleMinutes));
+          await agentOf(ctx).post(s.thread, ctx.handoff.staff.presence.idle(s.minutes ?? idleMinutes));
         } catch (err) {
           logError(err);
         }
@@ -70,6 +78,7 @@ export function createIdleHandback(ctx: ChatContext) {
   }
 
   async function start() {
+    if (ctx.turn.fixedSettings) ctx.db.run("UPDATE chat_sessions SET idle_minutes = NULL WHERE idle_minutes IS NOT NULL");
     await returnIdle();
     if (sweep) clearInterval(sweep);
     sweep = setInterval(() => {
@@ -83,6 +92,6 @@ export function createIdleHandback(ctx: ChatContext) {
     await activeSweep;
   }
 
-  return { returnIdle, start, stop };
+  return { remember, returnIdle, start, stop };
 }
 

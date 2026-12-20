@@ -4,6 +4,10 @@
 
 Each site keeps its own business logic and database; the service reaches them as tools the AI can call during a turn (several rounds of tool calls per turn, up to 5). The site exposes the tools over one of two interfaces and names it in the service's `site` configuration, with a shared secret; tool failures are handed back to the model or turned into a safe fallback reply without failing the turn.
 
+When a customer message carries a `clientMessageId`, the standard turn plugin saves each successful model-requested tool result (text and hints) in SQLite. On retry, a matching call in the same session with that message ID, tool name and JSON arguments reuses the last successful result from a prior attempt, even after a restart. Repeated calls within the initial attempt still run independently. Object key order is ignored and array order matters. The after-turn hook sees reused results in `toolCalls`. Settings and before-turn and after-turn hooks still run as usual.
+
+A successful reply or forwarding clears that message's results. The conversation retention period also applies to each result from the time it was saved. Failed calls are not saved. A request can reach the site without its result being saved, for example if the connection breaks after a write. Use a site-side operation identifier to protect writes in that case.
+
 Each tool request, including OpenAPI discovery, sends `Authorization: Bearer <secret>`, pins all requests and redirects to the configured endpoint's origin, requires `https:` (allowing `http:` only for loopback hosts `localhost`, `127.0.0.0/8`, `::1`), and enforces per-request timeouts and response byte limits.
 
 OpenAPI discovery accepts a document of up to 1 MiB and requires the first server URL to have the configured document origin. Event deliveries use a signature and never follow redirects.
@@ -83,7 +87,7 @@ With `site.settingsTool` in the configuration, settings the site changes take ef
   - `limits`: any of `ipDaily`, `sessionDaily`, `messageMinute`, `handoffMinute`, `idleMinutes` (positive integers), replacing the configured ones;
   - `texts`: `{ "<locale>": { … } }` for languages of `languages`, each with any of four texts only: `minuteLimit`, `dayLimit`, `toolError` and `failureNote` (non-empty strings). They replace the language's configured texts for this turn.
 - When the call fails, or the result is not a JSON object, has a key not listed above, or has a value that is not valid, the whole result is ignored: the turn uses the configuration's values, and the service logs one warning naming the tool and the reason: for a result, the key at fault (key names only, never values); for a failed call, the kind of error and the HTTP status (never what the site answered).
-- The idle handback runs outside any message: it uses the `idleMinutes` of the last result that could be used (the configured value until there is one).
+- Idle handback uses each conversation’s most recent valid `idleMinutes` override, saved across restarts. A successful result without that field restores the configured default. A failed read preserves the previous override. Sessions without an override use the default. Disabling the settings tool clears saved overrides on startup.
 
 ## Site knowledge
 
@@ -120,7 +124,7 @@ With `site.beforeTurnTool` and `site.afterTurnTool` in the configuration, the si
 
 ## Events
 
-With `site.eventsUrl` in the configuration, the service sends the site `session_started`, `handoff_started` and `handoff_closed` events, signed with `site.secret` (header `X-N2n-Signature`), retried with backoff; see "Site Events" in the `@n2ns/aidesk-core` README for the bodies and the signature.
+With `site.eventsUrl` in the configuration, the service sends the site `session_started`, `handoff_started` and `handoff_closed` events, signed with `site.secret` (header `X-N2n-Signature`), retried with backoff. Events are ordered within each session. A failed event delays only later events of that session. See "Site Events" in the `@n2ns/aidesk-core` README for the bodies and the signature.
 
 ## Records API
 

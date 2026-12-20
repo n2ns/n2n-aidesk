@@ -1,6 +1,6 @@
 import { extractCustomerContact, stripContactFromLabel } from "./contact.js";
 import { agentOf, capabilitiesOf, presenceOf, type ChatContext } from "./context.js";
-import type { Channel, Place, StoredMessage } from "./store.js";
+import type { Channel, Place, Session, StoredMessage } from "./store.js";
 
 // Passes a customer's message to the person answering the conversation (its handoff thread).
 // Throws if the session has no handoff thread instead of passing null to the channel adapter.
@@ -16,9 +16,40 @@ export function createHandoffs(ctx: ChatContext) {
     addAgentReply, closeHumanSession, getSession, listHandoffMessages, setCustomerContact, setMode, setThread,
   } = ctx.store;
   const publish = ctx.live.publish;
+  // A summary may still be posting after its session lock timed out. Its thread can still roll back.
+  const replacing = new Set<string>();
 
-  async function forwardToAgent(thread: string | null, message: { text: string } | { place: Place }) {
+  async function forwardToAgent(
+    thread: string | null,
+    message: { text: string } | { place: Place },
+    sessionId?: string,
+    messageId?: number,
+    send = (target: string) => postCustomerMessage(target, message),
+  ) {
     if (!thread) throw new Error("Cannot forward message: session has no handoff thread");
+    const channel = agentOf(ctx);
+    if (sessionId && replacing.has(sessionId)) {
+      throw Object.assign(new Error("The replacement handoff summary is still pending"), { notDelivered: true });
+    }
+    try {
+      await send(thread);
+    } catch (err) {
+      if (!sessionId || !channel.isThreadMissing?.(err)) throw err;
+      let replacement: string;
+      try {
+        const session = await getSession(sessionId);
+        if (session?.handoff_thread !== thread) throw err;
+        const summary = await postSummary(session, { replace: true, exclude: messageId });
+        replacement = summary.thread;
+      } catch (cause) {
+        // Only history was attempted. The new customer message is still safe to retry.
+        throw Object.assign(new Error("Could not restore the missing handoff thread", { cause }), { notDelivered: true });
+      }
+      await send(replacement);
+    }
+  }
+
+  async function postCustomerMessage(thread: string, message: { text: string } | { place: Place }) {
     const channel = agentOf(ctx);
     const { staff } = ctx.handoff;
     if ("place" in message) {
@@ -91,11 +122,31 @@ export function createHandoffs(ctx: ChatContext) {
     if (!session) throw new Error("Unknown chat session");
     if (session.mode === "human") return false;
 
+    const { thread, source } = await postSummary(session, { note, pendingReply, labelHint, sourceOverride, pendingUserMessage });
+    // The summary may have outlived the session lock and a later staff action.
+    if (ctx.queue.sessionEpoch(sessionId) !== epoch) return false;
+    await setMode(sessionId, "human", { channel: session.channel ?? "web", thread, source });
+    publish(sessionId, { type: "mode", mode: "human" });
+    presenceOf(ctx, session.channel)?.handedOver(sessionId);
+    return true;
+  }
+
+  async function postSummary(session: Session, options: {
+    note?: string;
+    pendingReply?: string;
+    labelHint?: string;
+    sourceOverride?: string;
+    pendingUserMessage?: string;
+    replace?: boolean;
+    exclude?: number;
+  }) {
+    const { note, pendingReply, labelHint, sourceOverride, pendingUserMessage } = options;
+    const sessionId = session.id;
     const channel = agentOf(ctx);
     const { handoff: plugin, turn } = ctx;
     const { staff } = plugin;
     const asksContact = capabilitiesOf(ctx, session.channel).asksContactBeforeHandoff;
-    const history = await listHandoffMessages(sessionId);
+    let history = (await listHandoffMessages(sessionId)).filter(m => m.id !== options.exclude);
     const userTexts = [
       ...history.filter((m) => m.role === "user").map((m) => m.content),
       ...(pendingUserMessage ? [pendingUserMessage] : []),
@@ -112,34 +163,60 @@ export function createHandoffs(ctx: ChatContext) {
     const label = await plugin.handoffLabel(labelHistory, note, labelHint, { sessionId, store: ctx.store });
     const title = formatTopicTitle(session.locale, sessionId, label, session.channel);
 
+    const source = sourceOverride ?? (pendingReply || options.replace ? staff.source.system : staff.source.button);
+    const body = () => {
+      const lines = history.flatMap((m) => [
+        staff.historyLine(m.role, m.content),
+        ...(m.staff_note && m.staff_note !== note ? [m.staff_note] : []),
+      ]);
+      if (pendingUserMessage) lines.push(staff.customer(pendingUserMessage));
+      if (pendingReply) lines.push(staff.historyLine("assistant", pendingReply));
+      return formatHandoffBody(session.locale, source, label, note, lines, session.channel, contact);
+    };
+    if (replacing.has(sessionId)) throw new Error("The replacement handoff summary is still pending");
     let thread = session.handoff_thread;
     if (thread === null || channel.acceptsThread?.(thread) === false) {
       thread = await channel.openThread(title);
       await setThread(sessionId, thread);
-    } else if (label) {
-      // Best-effort title update when reusing a thread that was opened before a label was known.
-      await channel.renameThread(thread, title).catch(() => {});
+      await channel.post(thread, body());
+    } else {
+      let replace = options.replace;
+      if (!replace) {
+        if (label) await channel.renameThread(thread, title).catch(() => {});
+        try {
+          await channel.post(thread, body());
+        } catch (err) {
+          if (!channel.isThreadMissing?.(err)) throw err;
+          replace = true;
+        }
+      }
+      if (replace) {
+        const deleted = thread;
+        if (replacing.has(sessionId)) throw new Error("The replacement handoff summary is still pending");
+        replacing.add(sessionId);
+        try {
+          thread = await channel.openThread(title);
+          await setThread(sessionId, thread, deleted);
+          try {
+            const pending = channel.prepareThreadReplacement?.(sessionId);
+            if (pending?.size) history = history.filter(m => !pending.has(m.id));
+            await channel.post(thread, body());
+          } catch (err) {
+            // A subsequent retry must send history before any customer message.
+            await setThread(sessionId, deleted, thread);
+            throw err;
+          }
+        } finally {
+          replacing.delete(sessionId);
+        }
+      }
     }
-
-    const lines = history.flatMap((m) => [
-      staff.historyLine(m.role, m.content),
-      ...(m.staff_note && m.staff_note !== note ? [m.staff_note] : []),
-    ]);
-    if (pendingUserMessage) lines.push(staff.customer(pendingUserMessage));
-    if (pendingReply) lines.push(staff.historyLine("assistant", pendingReply));
-    const source = sourceOverride ?? (pendingReply ? staff.source.system : staff.source.button);
-    await channel.post(thread, formatHandoffBody(session.locale, source, label, note, lines, session.channel, contact));
     if (history.length) {
       const last = history.at(-1)!.id;
       recordHandoffSummaryUpTo(sessionId, last);
       await ctx.store.confirmSummary(sessionId, history[0].id, last);
     }
-    // The summary may have outlived the session lock and a later staff action.
-    if (ctx.queue.sessionEpoch(sessionId) !== epoch) return false;
-    await setMode(sessionId, "human", { channel: session.channel ?? "web", thread, source });
-    publish(sessionId, { type: "mode", mode: "human" });
-    presenceOf(ctx, session.channel)?.handedOver(sessionId);
-    return true;
+    return { thread, source };
   }
 
   function formatTopicTitle(

@@ -100,6 +100,15 @@ test("telegramAgent and telegramCustomer share one webhook, use built-in zh text
     assert.equal((await post(app, { update_id: 8, message: { chat: { id: -100700, type: "supergroup" }, message_thread_id: Number(s.handoff_thread.split(":")[1]), from: { id: 9, is_bot: false } } })).statusCode, 200);
     assert.equal(sent.at(-1)?.text, TELEGRAM_NOTICES.zh.humanNonText);
 
+    const command = (update_id: number, text: string) => post(app, {
+      update_id, message: { chat: { id: -100700, type: "supergroup" }, message_thread_id: 9, from: { id: 9, is_bot: false }, text },
+    });
+    await command(901, "/CLOSE");
+    assert.equal(chatContext(chat).db.get("SELECT mode FROM chat_sessions")?.mode, "ai");
+    await command(902, "/other");
+    assert.equal(sent.at(-1)?.text, TELEGRAM_NOTICES.zh.unknownCommand);
+    assert.equal(chatContext(chat).db.get("SELECT 1 FROM chat_messages WHERE role = 'agent'"), undefined);
+
     // only the agent role: private updates are acknowledged and ignored
     const agentOnly = createChat({ databasePath: join(dir, "agent-only.db"), migrations: [TELEGRAM_MIGRATIONS], llm, turn: turnPlugin(["zh"], () => true), handoff: handoffPlugin, agent: telegramAgent({ bot, supportChatId: "-100700", webhook: telegramWebhook({ bot, secret: "roles-secret" }) }) });
     const app2 = Fastify();
@@ -134,12 +143,12 @@ test("createChat applies the core and Telegram migration files once, in order", 
   };
   const first = make();
   const db = chatContext(first).db;
-  // 0001-0003 of the core, 0004-0005 of Telegram (whose tables reference the core's), then the core's 0006
-  assert.equal(db.get<{ user_version: number }>("PRAGMA user_version")!.user_version, 6);
+  // 0001-0003 of the core, 0004-0005 of Telegram (whose tables reference the core's), then the core's 0006-0009
+  assert.equal(db.get<{ user_version: number }>("PRAGMA user_version")!.user_version, 9);
   const tables = () => chatContext(first).db.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'chat_%' ORDER BY name").map((r) => r.name);
   assert.deepEqual(tables(), [
     "chat_deliveries", "chat_messages", "chat_sessions", "chat_site_events", "chat_telegram_agent_updates", "chat_telegram_closes", "chat_telegram_customer_updates",
-    "chat_telegram_customers", "chat_telegram_inbound", "chat_telegram_rejections",
+    "chat_telegram_customers", "chat_telegram_inbound", "chat_telegram_rejections", "chat_tool_results",
   ]);
   const id = randomUUID();
   db.run("INSERT INTO chat_sessions (id, channel, locale) VALUES (?, 'telegram', 'en')", id);
@@ -148,7 +157,7 @@ test("createChat applies the core and Telegram migration files once, in order", 
   const second = make();
   try {
     const again = chatContext(second).db;
-    assert.equal(again.get<{ user_version: number }>("PRAGMA user_version")!.user_version, 6);
+    assert.equal(again.get<{ user_version: number }>("PRAGMA user_version")!.user_version, 9);
     assert.deepEqual({ ...again.get<{ id: string }>("SELECT id FROM chat_sessions")! }, { id });
   } finally {
     await second.stop();
