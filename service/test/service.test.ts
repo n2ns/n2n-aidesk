@@ -190,13 +190,14 @@ test("the configuration drives the window config, phone rules, the location rule
   const actions = [{ name: "book", label: { en: "Book now", zh: "立即预订" }, message: { en: "I want to book", zh: "我要预订" } }];
   const service = await createService(loadConfig(writeConfig(dir, {
     actions,
+    web: { enableLocation: true },
     phone: { countryCode: "855", trunkPrefix: "0", digitSets: ["០១២៣៤៥៦៧៨៩"] },
     locationCountsTowardDailyLimit: false,
     telegram: { botToken: "123:test", supportChatId: "-1001", webhookSecret: "hook-secret", staffLanguage: "zh" },
   })), { llm: fakeLlm, toolProvider: null, logger: false });
   try {
     const res = await service.app.inject({ method: "GET", url: "/chat/config" });
-    assert.deepEqual(res.json(), { enableHandoff: true, locales: ["en", "zh"], actions });
+    assert.deepEqual(res.json(), { enableHandoff: true, enableLocation: true, locales: ["en", "zh"], actions });
 
     const { turn, handoff } = chatContext(service.chat);
     assert.deepEqual(turn.contact.normalizePhone?.(turn.contact.foldLocalDigits!("០១២ ៣៤៥ ៦៧៨")), { display: "+85512345678", key: "intl:+85512345678" });
@@ -213,8 +214,12 @@ test("the configuration drives the window config, phone rules, the location rule
   const noTelegram = await createService(loadConfig(writeConfig(plain)), { llm: fakeLlm, toolProvider: null, logger: false });
   try {
     const res = await noTelegram.app.inject({ method: "GET", url: "/chat/config" });
-    assert.deepEqual(res.json(), { enableHandoff: false, locales: ["en", "zh"], actions: [] });
+    assert.deepEqual(res.json(), { enableHandoff: false, enableLocation: false, locales: ["en", "zh"], actions: [] });
     assert.equal(chatContext(noTelegram.chat).turn.countsTowardDailyLimit, undefined, "by default every AI turn counts");
+    assert.throws(
+      () => parseConfig({ ...JSON.parse(readFileSync(join(plain, "config.json"), "utf8")), web: { enableLocation: "yes" } }, plain),
+      /web\.enableLocation must be true or false/,
+    );
   } finally {
     await noTelegram.close();
     rmSync(plain, { recursive: true, force: true });

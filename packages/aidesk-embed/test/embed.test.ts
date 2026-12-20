@@ -493,3 +493,48 @@ test("update moves the existing host to the new target", () => {
     handle.unmount();
   }
 });
+
+test("data-enable-location follows /chat/config when omitted and overrides it when set to true or false", async () => {
+  const runAuto = async (attrs: Record<string, string>, serverEnableLocation: boolean) => {
+    document.body.innerHTML = "";
+    Reflect.deleteProperty(window, "N2nAidesk");
+    delete (globalThis as Record<PropertyKey, unknown>)[Symbol.for("@n2ns/aidesk-embed/state")];
+    globalThis.fetch = async (input) => {
+      if (String(input).endsWith("/chat/config")) {
+        return new NativeResponse(JSON.stringify({ enableHandoff: false, enableLocation: serverEnableLocation, locales: ["en"], actions: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new NativeResponse("Not Found", { status: 404 });
+    };
+    const script = document.createElement("script");
+    script.setAttribute("src", "https://chat.example.com/widget.js");
+    for (const [k, v] of Object.entries(attrs)) script.setAttribute(k, v);
+    document.body.append(script);
+
+    const prevDesc = Object.getOwnPropertyDescriptor(document, "currentScript");
+    Object.defineProperty(document, "currentScript", { value: script, configurable: true });
+    try {
+      executeBundle();
+    } finally {
+      if (prevDesc) Object.defineProperty(document, "currentScript", prevDesc);
+      else delete (document as unknown as Record<string, unknown>).currentScript;
+    }
+    await settle();
+    const host = document.body.querySelector("[data-n2n-aidesk-host]");
+    assert.ok(host?.shadowRoot);
+    const fab = host.shadowRoot.querySelector<HTMLButtonElement>(".chat-fab-floating");
+    assert.ok(fab);
+    fab.click();
+    await settle();
+    const hasButton = Boolean(host.shadowRoot.querySelector(".chat-location"));
+    window.N2nAidesk?.auto?.unmount();
+    return hasButton;
+  };
+
+  assert.equal(await runAuto({}, true), true, "omitted data-enable-location follows server true");
+  assert.equal(await runAuto({}, false), false, "omitted data-enable-location follows server false");
+  assert.equal(await runAuto({ "data-enable-location": "false" }, true), false, "explicit false overrides server true");
+  assert.equal(await runAuto({ "data-enable-location": "true" }, false), true, "explicit true overrides server false");
+});

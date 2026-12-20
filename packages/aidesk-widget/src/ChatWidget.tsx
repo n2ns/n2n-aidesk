@@ -23,6 +23,7 @@ export type ChatServerActionDefinition = {
 
 export type ChatServerConfig = {
   enableHandoff?: boolean;
+  enableLocation?: boolean;
   locales?: string[];
   actions?: ChatServerActionDefinition[];
 };
@@ -205,6 +206,7 @@ function parseServerConfig(raw: unknown): ChatServerConfig | null {
   const obj = raw as Record<string, unknown>;
   const config: ChatServerConfig = {};
   if (typeof obj.enableHandoff === "boolean") config.enableHandoff = obj.enableHandoff;
+  if (typeof obj.enableLocation === "boolean") config.enableLocation = obj.enableLocation;
   if (Array.isArray(obj.locales)) {
     const locales = obj.locales.filter((l): l is string => typeof l === "string" && l.trim().length > 0).map((l) => l.trim());
     if (locales.length > 0) config.locales = locales;
@@ -372,7 +374,7 @@ function ChatSession({
   storageKey = DEFAULT_STORAGE_KEY,
   onEvent,
   contact,
-  enableLocation = false,
+  enableLocation,
   enableHandoff,
   hidden = false,
   actions,
@@ -422,6 +424,7 @@ function ChatSession({
   const effectiveLocale = supportedLocale(locale, serverConfig?.locales);
   const requestLocale = async () => supportedLocale(locale, (await configRequest.current)?.locales ?? serverConfig?.locales);
   const effectiveEnableHandoff = enableHandoff !== undefined ? enableHandoff : (serverConfig?.enableHandoff ?? true);
+  const effectiveEnableLocation = enableLocation !== undefined ? enableLocation : (serverConfig?.enableLocation ?? false);
   const serverActions = resolveServerActions(serverConfig?.actions, effectiveLocale, serverConfig?.locales);
   const resolvedActions: Record<string, ChatActionConfig> | undefined =
     actions || Object.keys(serverActions).length > 0 ? { ...serverActions, ...actions } : undefined;
@@ -942,7 +945,7 @@ function ChatSession({
   }
 
   function sendLocation() {
-    if (!enableLocation || busy || locationRequest.current) return;
+    if (!effectiveEnableLocation || busy || locationRequest.current) return;
     const geolocation = navigator.geolocation;
     if (!geolocation) {
       setFailed(stringsRef.current.locationUnsupported ?? "");
@@ -1122,7 +1125,7 @@ function ChatSession({
             </p>
           )}
         </div>
-        {enableLocation && (
+        {effectiveEnableLocation && (
           <button type="button" className="chat-location" onClick={sendLocation} disabled={busy || locating} aria-busy={locating}>
             {pinIcon} {locating ? strings.locating : strings.sendLocation}
           </button>

@@ -8,7 +8,7 @@ Errors are JSON objects with an `error` string. Requests that fail Fastify's sch
 
 ## `GET /chat/config`
 
-The standalone service returns `{ enableHandoff, locales, actions }`. The first locale is the default. Each action has a `name` and per-locale `label` and `message` maps. The widget matches the requested locale by full tag, base language, then a variant of the same language before using the default.
+The standalone service returns `{ enableHandoff, enableLocation, locales, actions }`. `enableLocation` defaults to `false`; an explicit page-level setting (`data-enable-location` or the React `enableLocation` prop) takes precedence over it. The first locale is the default. Each action has a `name` and per-locale `label` and `message` maps. The widget matches the requested locale by full tag, base language, then a variant of the same language before using the default.
 
 ## `POST /chat`
 

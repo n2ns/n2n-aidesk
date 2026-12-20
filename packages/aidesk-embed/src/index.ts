@@ -35,7 +35,8 @@ function optionsFromScript(script: HTMLScriptElement): ChatEmbedOptions | null {
   const assistantName = script.getAttribute("data-assistant-name")?.trim() || undefined;
   const storageKey = script.getAttribute("data-storage-key")?.trim() || undefined;
   const phone = script.getAttribute("data-phone")?.trim() || undefined;
-  const enableLocation = parseBoolAttr(script.getAttribute("data-enable-location"), false);
+  const rawEnableLocation = script.getAttribute("data-enable-location");
+  const enableLocation = rawEnableLocation === null ? undefined : parseBoolAttr(rawEnableLocation, false);
   const rawEnableHandoff = script.getAttribute("data-enable-handoff");
   const enableHandoff = rawEnableHandoff === null ? undefined : parseBoolAttr(rawEnableHandoff, true);
   const hidden = parseBoolAttr(script.getAttribute("data-hidden"), false);
@@ -45,7 +46,7 @@ function optionsFromScript(script: HTMLScriptElement): ChatEmbedOptions | null {
     ...(assistantName ? { assistantName } : {}),
     ...(storageKey ? { storageKey } : {}),
     ...(phone ? { contact: { phone } } : {}),
-    enableLocation,
+    ...(enableLocation !== undefined ? { enableLocation } : {}),
     ...(enableHandoff !== undefined ? { enableHandoff } : {}),
     hidden,
   };

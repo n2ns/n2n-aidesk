@@ -837,3 +837,43 @@ test("a late /chat/config still shows the action button after reopening syncs hi
   assert.ok(btn, "action button must still render when /chat/config arrives after sync");
   assert.equal(btn.textContent, "Confirm delivery");
 });
+
+test("enableLocation follows /chat/config when omitted, lets explicit true or false win, and shows the button when config arrives late", async () => {
+  // 1. Omitted prop follows server enableLocation: true, including when /chat/config arrives late.
+  let resolveConfig!: (response: Response) => void;
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = (url, init = {}) => {
+    if (String(url).endsWith("/chat/config")) {
+      return new Promise<Response>((resolve, reject) => {
+        resolveConfig = resolve;
+        init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+      });
+    }
+    return baseFetch(url, init);
+  };
+
+  await mount({ storageKey: `${KEY}-loc-late` });
+  await openChat();
+  assert.equal(container.querySelector(".chat-location"), null, "location button stays hidden before server config enables it");
+
+  await act(async () => resolveConfig(json({ enableLocation: true, locales: ["en"] })));
+  await settle();
+  assert.ok(container.querySelector(".chat-location"), "location button appears once late /chat/config enables it");
+
+  // 2. Explicit enableLocation={false} overrides server enableLocation: true.
+  globalThis.fetch = baseFetch;
+  await act(async () => root.unmount());
+  root = createRoot(container);
+  reply("GET", "/chat/config", () => json({ enableLocation: true, locales: ["en"] }));
+  await mount({ enableLocation: false, storageKey: `${KEY}-loc-off` });
+  await openChat();
+  assert.equal(container.querySelector(".chat-location"), null, "explicit enableLocation=false overrides server true");
+
+  // 3. Explicit enableLocation={true} overrides server enableLocation: false.
+  await act(async () => root.unmount());
+  root = createRoot(container);
+  reply("GET", "/chat/config", () => json({ enableLocation: false, locales: ["en"] }));
+  await mount({ enableLocation: true, storageKey: `${KEY}-loc-on` });
+  await openChat();
+  assert.ok(container.querySelector(".chat-location"), "explicit enableLocation=true overrides server false");
+});

@@ -17,8 +17,8 @@ export type ServiceConfig = {
   assistant: { instructions: string; knowledge: string[]; handoffToolDescription?: string };
   // the rate limits and the idle handback; daily counts restart at midnight utcOffsetMinutes from UTC
   limits: { ipDaily: number; sessionDaily: number; messageMinute: number; handoffMinute: number; idleMinutes: number; utcOffsetMinutes: number };
-  // the web channel: open chat streams allowed per conversation
-  web: { maxStreamsPerSession: number };
+  // the web channel: open chat streams allowed per conversation, and whether the window shows the share-location button (default false)
+  web: { maxStreamsPerSession: number; enableLocation: boolean };
   // the site's languages; the first is the default. handoffPhrases: phrases that announce a handoff in that language;
   // texts: the customer-facing texts of the language (a language other than en or zh needs all of them)
   languages: { locale: string; handoffPhrases: string[]; texts: LanguageTexts }[];
@@ -382,7 +382,7 @@ export function parseConfig(raw: unknown, baseDir: string): ServiceConfig {
     throw new ConfigError("limits.utcOffsetMinutes must be whole minutes from -720 to 840 (for example 420 for UTC+7)");
   }
   const webRaw = raw.web === undefined ? {} : object(raw, "web", "");
-  knownKeys(webRaw, ["maxStreamsPerSession"], "web.");
+  knownKeys(webRaw, ["maxStreamsPerSession", "enableLocation"], "web.");
 
   let alerts: ServiceConfig["alerts"];
   if (raw.alerts !== undefined) {
@@ -420,7 +420,10 @@ export function parseConfig(raw: unknown, baseDir: string): ServiceConfig {
       idleMinutes: int(limitsRaw, "idleMinutes", "limits.", 30),
       utcOffsetMinutes: utcOffsetMinutes as number,
     },
-    web: { maxStreamsPerSession: int(webRaw, "maxStreamsPerSession", "web.", 3) },
+    web: {
+      maxStreamsPerSession: int(webRaw, "maxStreamsPerSession", "web.", 3),
+      enableLocation: bool(webRaw, "enableLocation", "web.", false),
+    },
     maxConcurrentModelRequests: int(raw, "maxConcurrentModelRequests", "", 4),
     assistant: {
       instructions: file(str(assistant, "instructions", "assistant.")),

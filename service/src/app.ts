@@ -172,8 +172,13 @@ export async function createService(config: ServiceConfig, overrides: ServiceOve
     app.addHook("onClose", async () => knowledge.stop());
   }
   app.get("/widget.js", async (_request, reply) => reply.type("application/javascript; charset=utf-8").send(widget));
-  // what the chat window shows: the handoff button, the languages and the action buttons
-  const windowConfig = { enableHandoff: Boolean(telegram), locales, actions: config.actions };
+  // what the chat window shows: the handoff and location buttons, the languages and the action buttons
+  const windowConfig = {
+    enableHandoff: Boolean(telegram),
+    enableLocation: config.web.enableLocation,
+    locales,
+    actions: config.actions,
+  };
   app.get("/chat/config", async () => windowConfig);
   // the records API exists only with an admin token
   if (config.adminToken) await app.register(recordsRoutes(chat, config.adminToken));

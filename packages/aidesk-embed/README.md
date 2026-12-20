@@ -20,7 +20,7 @@ npm i @n2ns/aidesk-embed
 
 ### Automatic mount via `<script>` tag
 
-When served directly from an `n2n-aidesk` service as `widget.js`, the script derives `apiUrl` from its own `src` and loads settings (such as `enableHandoff`, `locales`, and `actions`) from `GET /chat/config`, so a single tag is enough:
+When served directly from an `n2n-aidesk` service as `widget.js`, the script derives `apiUrl` from its own `src` and loads settings (such as `enableHandoff`, `enableLocation`, `locales`, and `actions`) from `GET /chat/config`, so a single tag is enough (an explicit `data-enable-location` or `data-enable-handoff` attribute on the tag overrides the server setting):
 
 ```html
 <script src="https://chat.example.com/widget.js" defer></script>
