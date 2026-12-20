@@ -22,15 +22,15 @@ import { createChat } from "@n2ns/aidesk-core";
 import { webChannel } from "@n2ns/aidesk-web";
 
 const chat = createChat({ databasePath: "/var/lib/n2n-aidesk/chat.db", llm, turn, customers: [webChannel()] });
-const app = Fastify({ trustProxy: true });
+const app = Fastify({ trustProxy: "loopback" });
 await app.register(cors, { origin: ["https://www.example.com"] });
 await app.register(rateLimit, { global: false });
 await app.register(chat.fastify);
 ```
 
 - `webChannel({ maxStreamsPerSession })`: open SSE streams allowed per session (default 3); more get HTTP 429.
-- Register `@fastify/cors` so cross-origin browsers can call the routes and the SSE stream inherits the CORS headers, and `@fastify/rate-limit` so the per-route limit on `GET /chat/:sessionId/messages` (`30/min`) is enforced.
-- Set `trustProxy` behind a reverse proxy so `request.ip` is the visitor's address (rate limits and `chat_sessions.ip`).
+- Register `@fastify/cors` so cross-origin browsers can call the routes and the SSE stream inherits the CORS headers, and `@fastify/rate-limit` to enforce separate limits of 30 requests per minute per IP for `GET /chat/:sessionId/messages` and `GET /chat/:sessionId/events`. The event limit counts connection attempts across sessions, including reconnects.
+- Trust only your actual proxy addresses (the example assumes a local proxy) so `request.ip` is the visitor's address (rate limits and `chat_sessions.ip`).
 
 ## Routes
 

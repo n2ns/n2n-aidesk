@@ -17,13 +17,13 @@ export interface ChatDatabase {
 }
 
 export type OpenedDatabase = ChatDatabase & {
-  // applies the numbered SQL files newer than PRAGMA user_version (see migrate below); returns the files it applied
+  // applies missing numbered SQL files (see migrate below); returns the files it applied
   migrate(dirs: readonly URL[]): string[];
   close(): void;
 };
 
 // The core's numbered SQL files. All migration directories share one numbering (the files of aidesk-telegram continue
-// after the core's), and PRAGMA user_version records the number of the last file applied.
+// after the core's), and PRAGMA user_version records the highest number applied.
 export const CORE_MIGRATIONS = new URL("../migrations/", import.meta.url);
 
 function bind(params: SqlParam[]): SQLInputValue[] {
@@ -32,10 +32,9 @@ function bind(params: SqlParam[]): SQLInputValue[] {
 
 export function openDatabase(path: string): OpenedDatabase {
   if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
-  const sqlite = new DatabaseSync(path);
+  const sqlite = new DatabaseSync(path, { timeout: 5000 });
   sqlite.exec("PRAGMA journal_mode = WAL");
   sqlite.exec("PRAGMA foreign_keys = ON");
-  sqlite.exec("PRAGMA busy_timeout = 5000");
   const statements = new Map<string, StatementSync>();
   let depth = 0;
 
@@ -80,8 +79,27 @@ export function openDatabase(path: string): OpenedDatabase {
   };
 }
 
-// Applies the numbered SQL files (NNNN_name.sql) of the given directories that are newer than PRAGMA user_version,
-// in number order, each in its own transaction together with the new user_version.
+// Older databases only recorded a high-water mark, including any custom migrations
+// whose directories are temporarily absent during this upgrade.
+function initializeMigrations(sqlite: DatabaseSync, current: number, hasTable: StatementSync) {
+  if (hasTable.get("aidesk_migrations")) return;
+  sqlite.exec("BEGIN IMMEDIATE");
+  try {
+    sqlite.exec("CREATE TABLE aidesk_migrations (number INTEGER PRIMARY KEY, legacy_start INTEGER)");
+    if (current > 0) sqlite.prepare("INSERT INTO aidesk_migrations (legacy_start, number) VALUES (1, ?)").run(current);
+    sqlite.exec("COMMIT");
+  } catch (err) {
+    if (sqlite.isTransaction) sqlite.exec("ROLLBACK");
+    throw err;
+  }
+}
+
+const legacyTelegramTables = new Map([
+  ["0004_telegram.sql", "chat_telegram_customers"],
+  ["0005_telegram_inbound.sql", "chat_telegram_inbound"],
+]);
+
+// Each missing file and its record commit together, including channel files added after newer core files.
 function migrate(sqlite: DatabaseSync, dirs: readonly URL[]): string[] {
   const files: { number: number; name: string; url: URL }[] = [];
   for (const dir of new Set(dirs.map(String))) {
@@ -97,14 +115,23 @@ function migrate(sqlite: DatabaseSync, dirs: readonly URL[]): string[] {
     }
   }
   const current = Number((sqlite.prepare("PRAGMA user_version").get() as { user_version: number }).user_version);
+  const hasTable = sqlite.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?");
+  initializeMigrations(sqlite, current, hasTable);
+  const recorded = sqlite.prepare("SELECT legacy_start FROM aidesk_migrations WHERE ? BETWEEN coalesce(legacy_start, number) AND number");
+  const mark = sqlite.prepare("INSERT INTO aidesk_migrations (number) VALUES (?)");
   const applied: string[] = [];
   for (const file of files) {
-    if (file.number <= current) continue;
+    const entry = recorded.get(file.number);
+    const table = entry?.legacy_start != null ? legacyTelegramTables.get(file.name) : undefined;
+    if (entry && (!table || hasTable.get(table))) continue;
     const sql = readFileSync(file.url, "utf8");
+    // A custom migration may share even the filename of a historical Telegram migration.
+    if (table && !sql.includes(`CREATE TABLE ${table} (`)) continue;
     sqlite.exec("BEGIN IMMEDIATE");
     try {
       sqlite.exec(sql);
-      sqlite.exec(`PRAGMA user_version = ${file.number}`);
+      if (!entry) mark.run(file.number);
+      if (file.number > current) sqlite.exec(`PRAGMA user_version = ${file.number}`);
       sqlite.exec("COMMIT");
     } catch (err) {
       if (sqlite.isTransaction) sqlite.exec("ROLLBACK");

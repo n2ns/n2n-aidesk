@@ -43,8 +43,9 @@ export function createIdleHandback(ctx: ChatContext) {
         const rows = ctx.db.all<{ id: string; thread: string | null; channel: string }>(
           `UPDATE chat_sessions SET mode = 'ai', human_since = NULL, away_notice = NULL, pending_handoff = NULL
            WHERE mode = 'human' AND max(last_message_at, COALESCE(human_since, last_message_at)) <= ?
+             AND id NOT IN (SELECT value FROM json_each(?))
            RETURNING id, handoff_thread AS thread, channel`,
-          Date.now() - idleMinutes * 60_000,
+          Date.now() - idleMinutes * 60_000, JSON.stringify(ctx.queue.busySessions()),
         );
         for (const s of rows) {
           ctx.queue.bumpSessionEpoch(s.id);

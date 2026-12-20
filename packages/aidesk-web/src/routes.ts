@@ -214,6 +214,7 @@ export function createWebRoutes(chat: Chat, ctx: ChatContext, presence: WebPrese
     // "mode" (ai / human) on connect and on every change, "message" for each agent reply.
     // Agent replies carry their id, so a reconnect (Last-Event-ID, or ?after= on a fresh page) gets the ones it missed.
     app.get<{ Params: { sessionId: string }; Querystring: { after?: number } }>("/chat/:sessionId/events", {
+      config: { rateLimit: { max: 30, timeWindow: "1 minute" } },
       schema: {
         params: { type: "object", required: ["sessionId"], properties: { sessionId } },
         querystring: { type: "object", properties: { after: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER } } },

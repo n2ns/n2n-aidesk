@@ -305,6 +305,7 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
   const { outsideTransaction } = interceptDb(t, (sql, values) => beforeQueryHook?.(sql, values));
   let failChannelPost = false;
   let rejectChannelPost = false;
+  let timeoutAfterPost = false;
 
   const guardedChannel: AgentChannel = {
     ...channel,
@@ -312,6 +313,7 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
       if (failChannelPost) throw new Error("channel down");
       if (rejectChannelPost) throw Object.assign(new Error("channel rejected the message"), { notDelivered: true });
       await channel.post(thread, text);
+      if (timeoutAfterPost) throw new Error("timeout after delivery");
     },
   };
 
@@ -1180,6 +1182,44 @@ test("core routes harden ordering, mid-turn takeover, channel isolation, server 
       assert.equal(posts.length, count);
       assert.equal((await postUser(id, key)).statusCode, 200);
       assert.equal((await listMessages(id)).filter((m) => m.role === "user").length, 1);
+    });
+    await t.test("a rejected message outside the last 100 messages still needs forwarding", async () => {
+      const id = randomUUID();
+      const key = randomUUID();
+      await ensureSession(id, "en", "127.0.0.1");
+      await setCustomerContact(id, "+15550100123");
+      await setThread(id, "older-thread");
+      await setMode(id, "human");
+      rejectChannelPost = true;
+      assert.equal((await postUser(id, key)).statusCode, 502);
+      rejectChannelPost = false;
+      for (let i = 0; i < 100; i++) await addMessage(id, "agent", "later");
+      await closeHumanMode(id);
+      await handoff(id);
+      assert.doesNotMatch(posts.at(-1)!.text, /test message/);
+      const count = posts.length;
+      assert.equal((await postUser(id, key)).statusCode, 200);
+      assert.equal(posts.length, count + 1);
+      assert.match(posts.at(-1)!.text, /test message/);
+    });
+    await t.test("an uncertain retry supersedes a previous rejection", async () => {
+      const id = randomUUID();
+      const key = randomUUID();
+      await ensureSession(id, "en", "127.0.0.1");
+      await setThread(id, "retry-timeout-thread");
+      await setMode(id, "human");
+      const count = posts.length;
+      rejectChannelPost = true;
+      assert.equal((await postUser(id, key)).statusCode, 502);
+      rejectChannelPost = false;
+      timeoutAfterPost = true;
+      const retry = await postUser(id, key);
+      timeoutAfterPost = false;
+      assert.equal(retry.json().code, "chat_delivery_unknown");
+      const again = await postUser(id, key);
+      assert.equal(again.statusCode, 502);
+      assert.equal(again.json().code, "chat_delivery_unknown");
+      assert.equal(posts.length, count + 1);
     });
     await t.test("a keyed human message with an unknown delivery outcome answers chat_delivery_unknown", async () => {
       const id = randomUUID();

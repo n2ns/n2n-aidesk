@@ -27,6 +27,7 @@ export type RunAiTurnParams = {
   place?: Place;
   settings: CoreChatSettings;
   signal: AbortSignal;
+  lockSignal?: AbortSignal;
   log: ChatLogger;
 };
 
@@ -52,13 +53,13 @@ export function createTurns(ctx: ChatContext) {
     const live = await getSession(id);
     if (live?.mode === "human") {
       if (!live.handoff_thread) {
-        log.error(new Error(`Cannot forward message for externally taken over session ${id}: missing handoff_thread`));
+        log.error(new Error("Cannot forward message for externally taken over session: missing handoff_thread"));
         return { kind: "error", statusCode: 502, error: "The message could not be passed on" };
       }
       try {
         if (clientMessageId) {
           if (userMessageId === undefined) {
-            userMessageId = await addMessage(id, "user", stored, undefined, false, place, clientMessageId);
+            userMessageId = await addMessage(id, "user", stored, undefined, false, turn.placeCleared ? undefined : place, clientMessageId);
           } else {
             await bindForward(id, userMessageId, clientMessageId);
           }
@@ -128,7 +129,7 @@ export function createTurns(ctx: ChatContext) {
             pending.note,
             connecting,
             pending.label,
-            pending.source === "button" ? handoffPlugin.staff.source.button : handoffPlugin.staff.source.system,
+            pending.sourceOverride ?? (pending.source === "button" ? handoffPlugin.staff.source.button : handoffPlugin.staff.source.system),
           );
         } catch (err) {
           log.error(err);
@@ -171,9 +172,10 @@ export function createTurns(ctx: ChatContext) {
       session, store: ctx.store, llm: ctx.llm, siteLocale, language, messages,
       ...(clientPreviousReply !== undefined ? { clientPreviousReply } : {}),
       ...(sessionLocale !== undefined ? { sessionLocale } : {}),
-      lastContent, stored, place, previous, settings, signal, log,
+      lastContent, stored, place, previous, settings, signal, lockSignal: params.lockSignal, log,
     };
     const before = await plugin.beforeModel(turn);
+    params.lockSignal?.throwIfAborted();
     if ("result" in before) {
       if (before.result.kind === "reply") {
         const live = await getSession(id);
@@ -188,7 +190,7 @@ export function createTurns(ctx: ChatContext) {
     // the plugin gives this turn's reply itself (in finalize): only the customer message is stored before it
     if ("withoutModel" in before && before.withoutModel) {
       usageTotal.model = "server";
-      const userMessageId = await addMessage(id, "user", stored, undefined, !plugin.keepsPendingAction(turn, state), place);
+      const userMessageId = await addMessage(id, "user", stored, undefined, !plugin.keepsPendingAction(turn, state), turn.placeCleared ? undefined : place);
       const outcome = await relay(session, turn, state, (async function* (): AsyncGenerator<StreamEvent> {})(), userMessageId, startEpoch, usageTotal, clientMessageId, "server");
       return turnResult(outcome, turn, userMessageId, clientMessageId);
     }
@@ -201,6 +203,7 @@ export function createTurns(ctx: ChatContext) {
       raw = await llm.stream({ ...request, messages }, signal);
       filtered = selectTools(raw, (calls) => plugin.selectCalls(state, calls));
       first = await filtered.next();
+      params.lockSignal?.throwIfAborted();
       if (first.done) throw new Error("LLM returned nothing");
     } catch (err) {
       await raw?.return(undefined).catch(() => {});
@@ -212,7 +215,7 @@ export function createTurns(ctx: ChatContext) {
 
     let userMessageId: number;
     try {
-      userMessageId = await addMessage(id, "user", stored, undefined, !plugin.keepsPendingAction(turn, state), place);
+      userMessageId = await addMessage(id, "user", stored, undefined, !plugin.keepsPendingAction(turn, state), turn.placeCleared ? undefined : place);
     } catch (err) {
       await filtered.return(undefined).catch(() => {});
       throw err;
@@ -384,7 +387,7 @@ export function createTurns(ctx: ChatContext) {
         text = null;
         unavailable = true;
       } else if (!signal.aborted && !superseded) {
-        ctx.logger.warn(`Session ${id}: the model asked for a person, but this chat has no agent channel; replying without a handoff`);
+        ctx.logger.warn("The model asked for a person, but this chat has no agent channel. Replying without a handoff.");
       }
     }
 
@@ -457,6 +460,9 @@ export function createTurns(ctx: ChatContext) {
       completionTokens: usage?.completion,
       staffNote,
     };
+
+    // The queue has already released this turn. A late placeholder would supersede a newer reply.
+    if (turn.lockSignal?.aborted) return { kind: "error" };
 
     // Self-initiated handoff already switched mode to human: persist directly (skip dummy row if tool-only with no text).
     if (selfHandedOff) {

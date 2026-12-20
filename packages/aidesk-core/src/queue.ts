@@ -92,5 +92,10 @@ export function createSessionQueue(limit?: <T>(sessionId: string, fn: (signal: A
     return next;
   }
 
-  return { pinSessionEpoch, runSerially, sessionEpoch, bumpSessionEpoch };
+  // The tail of each session waits for all work queued before it.
+  async function drained() {
+    while (pending.size) await Promise.all(pending.values());
+  }
+
+  return { pinSessionEpoch, runSerially, sessionEpoch, bumpSessionEpoch, drained, busySessions: () => [...pending.keys()] };
 }

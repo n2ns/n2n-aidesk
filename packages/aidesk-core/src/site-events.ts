@@ -23,6 +23,11 @@ export type SiteEvents = ReturnType<typeof createSiteEvents>;
 // one after another in the order they happened, with the X-N2n-Signature header; a failure is retried from 2 s doubling
 // to 5 min, and an event still failing after 24 h is given up.
 export function createSiteEvents(db: ChatDatabase, options: SiteEventsOptions, logger: ChatLogger) {
+  const endpoint = new URL(options.url);
+  const local = endpoint.hostname === "localhost" || endpoint.hostname === "[::1]" || /^127\.\d+\.\d+\.\d+$/.test(endpoint.hostname);
+  if (endpoint.username || endpoint.password || (endpoint.protocol !== "https:" && !(local && endpoint.protocol === "http:"))) {
+    throw new Error("Site events require https without credentials (http is allowed on loopback)");
+  }
   let timer: NodeJS.Timeout | undefined;
   let running: Promise<void> | undefined;
   let again = false;
@@ -84,7 +89,8 @@ export function createSiteEvents(db: ChatDatabase, options: SiteEventsOptions, l
       db.run("UPDATE chat_site_events SET attempts = ? WHERE id = ?", attempts, row.id);
       let error: string | undefined;
       try {
-        const res = await fetch(options.url, {
+        const res = await fetch(endpoint.href, {
+          redirect: "error",
           method: "POST",
           headers: { "Content-Type": "application/json", "X-N2n-Signature": signSiteEvent(options.secret, row.payload) },
           body: row.payload,

@@ -293,9 +293,9 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
   const selectCalls = options.selectCalls ?? ((_state: unknown, calls: ToolCall[]) => calls);
   // the replies beforeTurn gave, given by finalize instead of the model's
   const siteReplies = new WeakMap<TurnInput, { reply: string } & TurnHints>();
-  // the turns whose beforeTurn asked to forget the shared location (done in finalize, once the customer message is stored)
-  const placesToClear = new WeakSet<TurnInput>();
   const clearPlace = async (turn: TurnInput) => {
+    turn.lockSignal?.throwIfAborted();
+    turn.placeCleared = true;
     await turn.store.clearSharedLocation(turn.session.id).catch((err) => turn.log.error(err));
   };
   const turnMeta = new WeakMap<
@@ -386,7 +386,7 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
     }
 
     const callSignal = AbortSignal.any([turn.signal, budgetSignal]);
-    const place = turn.place ?? turn.session.shared_location ?? undefined;
+    const place = turn.placeCleared ? undefined : turn.place ?? turn.session.shared_location ?? undefined;
     const context: ToolCallContext = {
       sessionId: turn.session.id,
       channel: turn.session.channel ?? "web",
@@ -457,17 +457,21 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
         let answer: ({ reply?: string; language?: string } & TurnHints) | undefined;
         try {
           answer = await options.beforeTurn(turn);
+          if (answer?.language !== undefined && !locales.includes(answer.language)) {
+            throw new Error("beforeTurn: language must be one of the configured locales");
+          }
         } catch (err) {
           if (!turn.signal.aborted) turn.log.error(err);
           answer = { reply: options.toolError?.(turn) ?? localeText("toolError", turn.language) };
         }
+        turn.lockSignal?.throwIfAborted();
         const { reply, language, clearPlace: clears, ...hints } = answer ?? {};
         if (language !== undefined) {
           turn.language = language;
           // the conversation's stored language follows (the next Telegram message starts from it; records show it)
           await turn.store.setSessionLocale(turn.session.id, language).catch((err) => turn.log.error(err));
         }
-        if (clears) placesToClear.add(turn);
+        if (clears) await clearPlace(turn);
         if (reply !== undefined) {
           siteReplies.set(turn, { reply, ...hints });
           return { state: null, withoutModel: true };
@@ -493,7 +497,6 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
     finalize:
       options.finalize ??
       (async (turn, state, draft) => {
-        if (placesToClear.has(turn)) await clearPlace(turn);
         const siteReply = siteReplies.get(turn);
         if (siteReply) {
           const { reply, ...hints } = siteReply;

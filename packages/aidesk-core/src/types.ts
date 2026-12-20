@@ -169,6 +169,10 @@ export type TurnInput = {
   // the customer's message as it is stored (with its shared location, see SitePlugin.formatStored)
   stored: string;
   place?: Place;
+  // A tool cleared the location. Keep the original message but do not share or store its place again.
+  placeCleared?: boolean;
+  // Independent of client cancellation: after the lock expires the next turn can already be running.
+  lockSignal?: AbortSignal;
   // the newest stored message if it is a complete assistant reply, else null
   previous: string | null;
   settings: CoreChatSettings;

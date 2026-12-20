@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { createHmac } from "node:crypto";
 import { createServer } from "node:http";
 import { test } from "node:test";
+import Fastify from "fastify";
+import { chatContext } from "../dist/internal.js";
 import { CORE_MIGRATIONS, openDatabase, type OpenedDatabase } from "../dist/db.js";
 import { createChat } from "../dist/index.js";
 import { createBasicTurnPlugin, createDefaultHandoffPlugin } from "../dist/helpers/index.js";
@@ -423,7 +425,12 @@ test("site events are stored, signed and sent in order, and a failed one is retr
       await chat.customerMessage({ channel: "app", sessionId, locale: "en", content: "Hi", rateKey: "e", signal: new AbortController().signal });
       await chat.requestHandoff({ channel: "app", sessionId, locale: "en", rateKey: "e" });
       await chat.closeHuman(posts[0].thread);
-      await waitFor(() => received.length === 3, 15_000);
+      // The receiver sees the request before the sender records the 204 response.
+      const statuses = () => db.all<{ status: string }>("SELECT status FROM chat_site_events ORDER BY id").map((r) => r.status);
+      await waitFor(() => {
+        const rows = statuses();
+        return rows.length === 3 && rows.every((status) => status === "sent");
+      });
       const bodies = received.map((r) => JSON.parse(r.body));
       assert.deepEqual(bodies.map((b) => b.type), ["session_started", "handoff_started", "handoff_closed"], "in order, the first after its retry");
       assert.ok(bodies.every((b) => b.sessionId === sessionId && b.channel === "app" && typeof b.id === "string" && typeof b.at === "string"));
@@ -436,7 +443,7 @@ test("site events are stored, signed and sent in order, and a failed one is retr
         assert.ok(Math.abs(Date.now() / 1000 - Number(match[1])) < 60, "the timestamp is current");
         assert.equal(match[2], createHmac("sha256", "site-secret").update(`${match[1]}.${body}`).digest("hex"));
       }
-      assert.deepEqual(db.all<{ status: string }>("SELECT status FROM chat_site_events ORDER BY id").map((r) => r.status), ["sent", "sent", "sent"]);
+      assert.deepEqual(statuses(), ["sent", "sent", "sent"]);
     } finally {
       await chat.stop();
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -560,4 +567,186 @@ test("createChat with createBasicTurnPlugin and createDefaultHandoffPlugin runs 
     await waitFor(() => delivered.includes("Hi, I can help!"));
     await chat.stop();
   });
+});
+
+test("handoff warnings omit the session credential", async () => {
+  const warnings: string[] = [];
+  const sessionId = randomUUID();
+  const chat = createChat({
+    databasePath: ":memory:", llm,
+    turn: turnPlugin({ finalize: async () => ({ text: "Help", status: "complete", handoff: true }) }),
+    customers: [() => ({
+      id: "web", capabilities: { presence: false, asksContactBeforeHandoff: false }, deliver: async () => {},
+    })],
+    logger: { error: () => {}, warn: (message) => warnings.push(message) },
+  });
+  try {
+    await chat.customerMessage({ channel: "web", sessionId, locale: "en", rateKey: "test", content: "Hi", signal: new AbortController().signal });
+    assert.ok(warnings.some((message) => message.includes("no agent channel")));
+    assert.ok(warnings.every((message) => !message.includes(sessionId)));
+  } finally {
+    await chat.stop();
+  }
+});
+
+function message(content: string) {
+  return { channel: "web", sessionId: randomUUID(), locale: "en", content, rateKey: "test", signal: new AbortController().signal };
+}
+
+test("Fastify closes channel routes before closing the chat database", async () => {
+  const chat = createChat({
+    databasePath: ":memory:", llm, turn: turnPlugin(), handoff: handoffPlugin,
+    agent: () => ({
+      ...memoryAgent([]),
+      routes: async (app) => {
+        app.addHook("onClose", async () => { await chat.store.getSession("check"); });
+      },
+    }),
+  });
+  const app = Fastify();
+  await app.register(chat.fastify);
+  await app.ready();
+  await app.close();
+});
+
+test("stop waits for running and queued work even without start", async () => {
+  const chat = createChat({ databasePath: ":memory:", llm, turn: turnPlugin() });
+  const first = message("first");
+  const running = chat.customerMessage(first);
+  const queued = chat.customerMessage({ ...first, content: "second" });
+  const [a, b] = await Promise.all([running, queued, chat.stop()]);
+  assert.deepEqual([a.kind, b.kind], ["reply", "reply"]);
+});
+
+for (const disconnect of [false, true]) {
+  test(`an expired finalize cannot supersede the next turn (disconnect: ${disconnect})`, async () => {
+    const client = new AbortController();
+    const release = Promise.withResolvers<void>();
+    const chat = createChat({
+      databasePath: ":memory:", llm, sessionLockTimeoutMs: 100, logger: { error() {}, warn() {} },
+      turn: turnPlugin({
+        async finalize(turn) {
+          if (turn.lastContent === "first") {
+            if (disconnect) client.abort();
+            await release.promise;
+          }
+          else {
+            release.resolve();
+            await settle();
+          }
+          return { status: "complete", text: "ok", handoff: false };
+        },
+      }),
+    });
+    const first = message("first");
+    try {
+      assert.equal((await chat.customerMessage({ ...first, signal: client.signal })).kind, "error");
+      assert.equal((await chat.customerMessage({ ...first, content: "second" })).kind, "reply");
+    } finally {
+      release.resolve();
+      await chat.stop();
+    }
+  });
+}
+
+test("idle sweep skips a human conversation while its message settings are loading", async () => {
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let hold = false;
+  const chat = createChat({
+    databasePath: ":memory:", llm, agent: () => memoryAgent([]), handoff: handoffPlugin,
+    turn: turnPlugin({ settings: async (context) => {
+      if (hold && context) {
+        started.resolve();
+        await release.promise;
+      }
+      return SETTINGS;
+    } }),
+  });
+  const input = message("hi");
+  try {
+    await chat.requestHandoff(input);
+    const ctx = chatContext(chat);
+    ctx.db.run("UPDATE chat_sessions SET human_since = 1, last_message_at = 1");
+    hold = true;
+    const pending = chat.customerMessage(input);
+    await started.promise;
+    await ctx.idle.returnIdle();
+    release.resolve();
+    assert.equal((await pending).kind, "forwarded");
+    assert.equal((await chat.store.getSession(input.sessionId))?.mode, "human");
+  } finally {
+    release.resolve();
+    await chat.stop();
+  }
+});
+
+test("contact deferral keeps the handoff source and note", async () => {
+  const posts: { thread: string; text: string }[] = [];
+  const chat = createChat({
+    databasePath: ":memory:", llm, agent: () => memoryAgent(posts), handoff: handoffPlugin, turn: turnPlugin(),
+    customers: [() => ({ id: "web", capabilities: { presence: false, asksContactBeforeHandoff: true }, deliver: async () => {} })],
+  });
+  const input = message("no phone");
+  try {
+    assert.equal((await chat.requestHandoff({ ...input, source: "Billing", note: "Invoice" })).kind, "ask-contact");
+    await chat.customerMessage(input);
+    assert.match(posts[0].text, /Billing/);
+    assert.match(posts[0].text, /Invoice/);
+  } finally {
+    await chat.stop();
+  }
+});
+
+test("beforeTurn rejects a language outside the configured locales", async () => {
+  const chat = createChat({
+    databasePath: ":memory:", llm, logger: { error() {}, warn() {} },
+    turn: createBasicTurnPlugin({ system: "test", locales: ["en"], beforeTurn: async () => ({ language: "xx", reply: "wrong" }), toolError: () => "invalid" }),
+  });
+  const input = message("hi");
+  try {
+    const result = await chat.customerMessage(input);
+    assert.equal((await chat.store.getSession(input.sessionId))?.locale, "en");
+    assert.equal(result.kind === "reply" && result.text, "invalid");
+  } finally {
+    await chat.stop();
+  }
+});
+
+test("stop waits for staff replies still resolving their thread", async () => {
+  const posts: { thread: string; text: string }[] = [];
+  const chat = createChat({ databasePath: ":memory:", llm, turn: turnPlugin(), agent: () => memoryAgent(posts), handoff: handoffPlugin });
+  await chat.start();
+  await chat.requestHandoff(message("help"));
+  const replies = Array.from({ length: 4 }, (_, i) => chat.agentReply(posts[0].thread, String(i)));
+  const [stored] = await Promise.all([Promise.all(replies), chat.stop()]);
+  assert.ok(stored.every(r => r.kind === "stored"));
+});
+
+test("an expired beforeTurn cannot change the next turn's language", async () => {
+  const release = Promise.withResolvers<void>();
+  const chat = createChat({
+    databasePath: ":memory:", llm, sessionLockTimeoutMs: 100, logger: { error() {}, warn() {} },
+    turn: createBasicTurnPlugin({
+      system: "test", locales: ["en", "zh"],
+      beforeTurn: async (turn) => {
+        if (turn.lastContent === "first") {
+          await release.promise;
+          return { language: "zh", reply: "late" };
+        }
+        return { language: "en", reply: "ok" };
+      },
+    }),
+  });
+  const first = message("first");
+  try {
+    assert.equal((await chat.customerMessage(first)).kind, "error");
+    assert.equal((await chat.customerMessage({ ...first, content: "second" })).kind, "reply");
+    release.resolve();
+    await settle();
+    assert.equal((await chat.store.getSession(first.sessionId))?.locale, "en");
+  } finally {
+    release.resolve();
+    await chat.stop();
+  }
 });

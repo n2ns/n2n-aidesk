@@ -56,3 +56,71 @@ test("a transaction rolls back every statement when it throws and refuses async 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a core-only database can add Telegram later without replaying existing migrations", () => {
+  const core = new URL("../migrations/", import.meta.url);
+  const telegram = new URL("../../aidesk-telegram/migrations/", import.meta.url);
+  const db = openDatabase(":memory:");
+  try {
+    db.migrate([core]);
+    assert.deepEqual(db.migrate([core, telegram]), ["0004_telegram.sql", "0005_telegram_inbound.sql"]);
+    assert.equal(db.get("PRAGMA user_version")!.user_version, 6);
+    assert.deepEqual(db.migrate([core, telegram]), []);
+  } finally {
+    db.close();
+  }
+});
+
+test("legacy version 6 databases recover Telegram migrations from their tables", () => {
+  const core = new URL("../migrations/", import.meta.url);
+  const telegram = new URL("../../aidesk-telegram/migrations/", import.meta.url);
+  for (const installed of [true, false]) {
+    const db = openDatabase(":memory:");
+    try {
+      db.migrate(installed ? [core, telegram] : [core]);
+      db.run("DROP TABLE aidesk_migrations");
+      assert.deepEqual(db.migrate([core]), []);
+      assert.deepEqual(db.migrate([core, telegram]), installed ? [] : ["0004_telegram.sql", "0005_telegram_inbound.sql"]);
+      assert.equal(db.get("PRAGMA user_version")!.user_version, 6);
+    } finally {
+      db.close();
+    }
+  }
+});
+
+test("a legacy custom migration stays applied when its directory is temporarily absent", () => {
+  const dir = mkdtempSync(join(tmpdir(), "aidesk-migrations-"));
+  const db = openDatabase(":memory:");
+  try {
+    const core = new URL("../migrations/", import.meta.url);
+    const custom = pathToFileURL(dir + "/");
+    writeFileSync(join(dir, "0007_custom.sql"), "CREATE TABLE custom_history (id INTEGER);");
+    db.migrate([core, custom]);
+    db.run("DROP TABLE aidesk_migrations");
+    db.migrate([core]);
+    assert.deepEqual(db.migrate([core, custom]), []);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+for (const sameNames of [false, true]) {
+  test(`legacy custom migrations 4 and 5 are not replayed when Telegram tables are absent (same filenames: ${sameNames})`, () => {
+    const dir = mkdtempSync(join(tmpdir(), "aidesk-migrations-"));
+    const db = openDatabase(":memory:");
+    try {
+      const core = new URL("../migrations/", import.meta.url);
+      const custom = pathToFileURL(dir + "/");
+      writeFileSync(join(dir, sameNames ? "0004_telegram.sql" : "0004_custom.sql"), "CREATE TABLE custom_orders (id INTEGER);");
+      writeFileSync(join(dir, sameNames ? "0005_telegram_inbound.sql" : "0005_custom.sql"), "CREATE TABLE custom_returns (id INTEGER);");
+      db.migrate([core, custom]);
+      db.run("DROP TABLE aidesk_migrations");
+      assert.deepEqual(db.migrate([core]), []);
+      assert.deepEqual(db.migrate([core, custom]), []);
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}

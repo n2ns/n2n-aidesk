@@ -153,7 +153,7 @@ export function createWebPresence(ctx: ChatContext, channelId: string) {
           return;
         }
         // the notices of a session are queued, so none is posted twice; a post that hangs is given up after 30 seconds
-        await withTimeLimit(`The notice of session ${sessionId}`, NOTICE_TIMEOUT_MS, async () => {
+        await withTimeLimit("The session notice", NOTICE_TIMEOUT_MS, async () => {
           const { db } = ctx;
           const channel = agentOf(ctx);
           const selectGuard = humanSinceClause(expectedHumanSince);

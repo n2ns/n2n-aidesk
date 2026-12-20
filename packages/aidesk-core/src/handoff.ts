@@ -86,7 +86,7 @@ export function createHandoffs(ctx: ChatContext) {
     pendingUserMessage?: string,
   ): Promise<boolean> {
     const session = await getSession(sessionId);
-    if (!session) throw new Error(`Unknown chat session ${sessionId}`);
+    if (!session) throw new Error("Unknown chat session");
     if (session.mode === "human") return false;
 
     const channel = agentOf(ctx);
@@ -127,7 +127,11 @@ export function createHandoffs(ctx: ChatContext) {
     if (pendingReply) lines.push(staff.historyLine("assistant", pendingReply));
     const source = sourceOverride ?? (pendingReply ? staff.source.system : staff.source.button);
     await channel.post(thread, formatHandoffBody(session.locale, source, label, note, lines, session.channel, contact));
-    recordHandoffSummaryUpTo(sessionId, history.at(-1)?.id ?? 0);
+    if (history.length) {
+      const last = history.at(-1)!.id;
+      recordHandoffSummaryUpTo(sessionId, last);
+      await ctx.store.confirmSummary(sessionId, history[0].id, last);
+    }
     await setMode(sessionId, "human");
     publish(sessionId, { type: "mode", mode: "human" });
     presenceOf(ctx, session.channel)?.handedOver(sessionId);
@@ -193,7 +197,7 @@ export function createHandoffs(ctx: ChatContext) {
     if (!saved) return null;
     if (saved.duplicate) return { duplicate: true };
     if (!saved.hasThread || saved.id === null) {
-      throw new Error(`Cannot record agent reply: session ${id} has no handoff thread`);
+      throw new Error("Cannot record agent reply: session has no handoff thread");
     }
     const presence = presenceOf(ctx, saved.channel);
     if (saved.reopened) {
@@ -215,7 +219,7 @@ export function createHandoffs(ctx: ChatContext) {
     const result = await closeHumanSession(id);
     if (!result) return false;
     if (!result.hasThread) {
-      throw new Error(`Cannot close human mode: session ${id} has no handoff thread`);
+      throw new Error("Cannot close human mode: session has no handoff thread");
     }
     if (result.closed) {
       // the channel's pending notices end; nothing here waits for notices already being posted

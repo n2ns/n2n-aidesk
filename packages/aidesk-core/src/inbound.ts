@@ -127,6 +127,7 @@ export function createInbound(ctx: ChatContext) {
       const settings = await turn.settings(
         { sessionId: id, channel: input.channel, locale: language, ...(sharedPlace ? { place: sharedPlace } : {}) }, signal,
       );
+      lockSignal?.throwIfAborted();
       const countDaily = session?.mode !== "human" && !isPendingHandoffActive(session, settings.idleMinutes, asksContact) &&
         (turn.countsTowardDailyLimit?.({ channel: input.channel, content, place, language }) ?? true);
       const limited = await limitedBy({ ...input, sessionId: id }, "message", countDaily, language, settings);
@@ -170,6 +171,7 @@ export function createInbound(ctx: ChatContext) {
         stored,
         place,
         settings,
+        lockSignal,
         signal,
         log,
       });
@@ -202,10 +204,10 @@ export function createInbound(ctx: ChatContext) {
       return { kind: "error", statusCode: 502, error: NOT_PASSED_ON };
     }
     try {
-      // a rejected message that a later handoff summary already showed staff is not posted again
-      if (rejectedId === undefined || rejectedId > ctx.handoffs.handoffSummaryMaxMessageId(id)) {
-        await ctx.handoffs.forwardToAgent(session.handoff_thread, place ? { place } : { text: content });
+      if (rejectedId !== undefined && !await store.beginForwardRetry(rejectedId)) {
+        return { kind: "error", statusCode: 502, error: NOT_PASSED_ON, code: DELIVERY_UNKNOWN };
       }
+      await ctx.handoffs.forwardToAgent(session.handoff_thread, place ? { place } : { text: content });
     } catch (err) {
       log.error(err);
       if (isNotDelivered(err)) {
@@ -243,6 +245,7 @@ export function createInbound(ctx: ChatContext) {
       const settings = await turn.settings(
         { sessionId: id, channel: input.channel, locale: lang, ...(sharedPlace ? { place: sharedPlace } : {}) }, lockSignal,
       );
+      lockSignal?.throwIfAborted();
       const limited = await limitedBy({ ...input, sessionId: id }, "handoff", false, lang, settings);
       if (limited) return limited;
       const session = await store.ensureSession(id, lang, input.ip ?? null, input.channel);
@@ -259,7 +262,9 @@ export function createInbound(ctx: ChatContext) {
         } else {
           const lastUser = userMessages.at(-1);
           const askLang = lastUser ? turn.languageOf(lastUser, lang) : lang;
-          const claimed = await store.claimPendingHandoff(id, { locale: askLang, source: "button", createdAt: Date.now() }, settings.idleMinutes);
+          const claimed = await store.claimPendingHandoff(id, {
+            locale: askLang, source: "button", sourceOverride: input.source, note: input.note, createdAt: Date.now(),
+          }, settings.idleMinutes);
           if (claimed) {
             await store.addMessage(id, "assistant", turn.text.askContact[askLang], { status: "complete", model: "server" });
             return { kind: "ask-contact", prompt: turn.text.askContact[askLang] };
@@ -277,7 +282,7 @@ export function createInbound(ctx: ChatContext) {
           input.note ?? activePending?.note,
           undefined,
           activePending?.label,
-          input.source ?? ctx.handoff.staff.source.button,
+          input.source ?? activePending?.sourceOverride ?? ctx.handoff.staff.source.button,
         );
       } catch (err) {
         log.error(err);

@@ -101,12 +101,12 @@ export function createChat(options: ChatOptions): Chat {
   const db = openDatabase(options.databasePath);
   try {
     db.migrate([CORE_MIGRATIONS, ...(options.migrations ?? [])]);
+    if (options.siteEvents) siteEvents = createSiteEvents(db, options.siteEvents, logger);
   } catch (err) {
     db.close();
     throw err;
   }
-  if (options.siteEvents) siteEvents = createSiteEvents(db, options.siteEvents, logger);
-  const queue = createSessionQueue((sessionId, fn) => withTimeLimit(`The work on session ${sessionId}`, lockTimeout, fn));
+  const queue = createSessionQueue((_sessionId, fn) => withTimeLimit("The session work", lockTimeout, fn));
   const ctx = {
     db: db as ChatDatabase,
     llm: limitModelRequests(options.llm, maxModelRequests),
@@ -141,17 +141,29 @@ export function createChat(options: ChatOptions): Chat {
     return purging;
   };
 
+  // Staff calls look up a thread before they enter the session queue.
+  const staffCalls = new Set<Promise<unknown>>();
+  async function trackStaff<T>(call: Promise<T>) {
+    staffCalls.add(call);
+    try {
+      return await call;
+    } finally {
+      staffCalls.delete(call);
+    }
+  }
+
   const chat: Chat = {
     store: ctx.store,
     customerMessage: (input) => ctx.inbound.customerMessage(input),
     requestHandoff: (input) => ctx.inbound.requestHandoff(input),
-    agentReply: (thread, text, idempotencyKey) => ctx.inbound.agentReply(thread, text, idempotencyKey),
-    closeHuman: (thread) => ctx.inbound.closeHuman(thread),
+    agentReply: (thread, text, idempotencyKey) => trackStaff(ctx.inbound.agentReply(thread, text, idempotencyKey)),
+    closeHuman: (thread) => trackStaff(ctx.inbound.closeHuman(thread)),
     fastify: Object.assign(async (app: any) => {
+      // Fastify runs close hooks in reverse order. Channel sweeps need the database until they stop.
+      app.addHook("onClose", async () => { await chat.stop(); });
       for (const customer of ctx.customers.values()) if (customer.routes) await app.register(customer.routes);
       if (ctx.agent?.routes) await app.register(ctx.agent.routes);
       app.addHook("onReady", async () => { await chat.start(); });
-      app.addHook("onClose", async () => { await chat.stop(); });
     }, { [Symbol.for("skip-override")]: true }),
     async start() {
       if (started) return;
@@ -165,6 +177,8 @@ export function createChat(options: ChatOptions): Chat {
       purgeTimer.unref?.();
     },
     async stop() {
+      await Promise.allSettled(staffCalls);
+      await queue.drained();
       if (!started) {
         for (const customer of ctx.customers.values()) await customer.stop?.();
         db.close();

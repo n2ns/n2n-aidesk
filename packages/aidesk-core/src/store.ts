@@ -8,6 +8,7 @@ export type Mode = "ai" | "human";
 export type PendingHandoff = {
   locale: string;
   source: "ai" | "button";
+  sourceOverride?: string;
   note?: string;
   label?: string;
   leadReply?: string;
@@ -337,6 +338,23 @@ export function createStore(db: ChatDatabase, hooks: { bumpSessionEpoch(sessionI
     db.run("UPDATE chat_messages SET forward_rejected_at = ? WHERE id = ? AND forwarded_at IS NULL", Date.now(), id);
   }
 
+  // Before attempting delivery again, an interrupted send must be treated as uncertain.
+  async function beginForwardRetry(id: number) {
+    const { changes } = db.run(
+      "UPDATE chat_messages SET forward_rejected_at = NULL WHERE id = ? AND forward_rejected_at IS NOT NULL AND forwarded_at IS NULL", id,
+    );
+    return changes === 1;
+  }
+
+  // Only rejected messages in the history actually posted to staff are now delivered.
+  async function confirmSummary(sessionId: string, first: number, last: number) {
+    db.run(
+      `UPDATE chat_messages SET forwarded_at = ?, forward_rejected_at = NULL
+       WHERE session_id = ? AND id BETWEEN ? AND ? AND forward_rejected_at IS NOT NULL AND client_message_id IS NOT NULL`,
+      Date.now(), sessionId, first, last,
+    );
+  }
+
   // A rejected keyed message whose session left human mode stays stored; its key is freed for a new turn.
   async function releaseForwardKey(id: number) {
     db.run("UPDATE chat_messages SET client_message_id = NULL WHERE id = ?", id);
@@ -523,5 +541,5 @@ export function createStore(db: ChatDatabase, hooks: { bumpSessionEpoch(sessionI
     };
   }
 
-  return { listConversations, conversationRecord, ensureSession, sessionIdByThread, getSession, invalidateDraft, setMode, closeHumanSession, addAgentReply, addAssistantMessageIfAi, hasSessionMovedPast, setPendingHandoff, clearExpiredPendingHandoff, claimPendingHandoff, setCustomerContact, setThread, addMessage, priorForward, rejectForward, releaseForwardKey, bindForward, confirmForward, listHandoffMessages, listMessages, listRecentMessages, listPublicMessages, lastCompletedReply, clearSharedLocation, setSessionLocale, agentMessagesAfter, deliveredAgentMessagesAfter, purge };
+  return { listConversations, conversationRecord, ensureSession, sessionIdByThread, getSession, invalidateDraft, setMode, closeHumanSession, addAgentReply, addAssistantMessageIfAi, hasSessionMovedPast, setPendingHandoff, clearExpiredPendingHandoff, claimPendingHandoff, setCustomerContact, setThread, addMessage, priorForward, rejectForward, beginForwardRetry, confirmSummary, releaseForwardKey, bindForward, confirmForward, listHandoffMessages, listMessages, listRecentMessages, listPublicMessages, lastCompletedReply, clearSharedLocation, setSessionLocale, agentMessagesAfter, deliveredAgentMessagesAfter, purge };
 }
