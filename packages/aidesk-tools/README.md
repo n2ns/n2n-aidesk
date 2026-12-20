@@ -21,6 +21,7 @@ For an object schema with `properties` whose names do not overlap path, query or
 - Endpoints must use `https:`; `http:` is allowed only for loopback addresses (`localhost`, `127.0.0.0/8`, `::1`).
 - Requests are pinned to the configured `url` / `baseUrl` origin (`protocol + host + port`). Cross-origin OpenAPI servers during discovery, absolute URLs in paths, external `$ref` pointers, and cross-origin redirects are rejected.
 - Every request enforces a timeout (`timeoutMs`, default 15 s) and a streaming response byte cap (`maxResponseBytes`, default 1 MiB).
+- Non-2xx OpenAPI responses fail with the HTTP status only, without including the upstream response body in the error message.
 
 ## Testing
 

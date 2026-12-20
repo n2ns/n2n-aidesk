@@ -449,8 +449,15 @@ test("createOpenApiToolProvider parses OpenAPI 3.x, calls endpoints with Bearer 
     await assert.rejects(() => provider.call("slowOp", {}, TEST_CTX, signal), /abort|timeout/i);
     await assert.rejects(() => provider.call("hugeStream", {}, TEST_CTX, signal), /maxResponseBytes/i);
 
-    // Non-2xx returns clear error.
-    await assert.rejects(() => provider.call("serverError", {}, TEST_CTX, signal), /HTTP 500.*database unavailable/);
+    // Non-2xx reports the HTTP status without leaking upstream error response bodies.
+    await assert.rejects(
+      () => provider.call("serverError", {}, TEST_CTX, signal),
+      (err: Error) => {
+        assert.match(err.message, /HTTP 500/);
+        assert.doesNotMatch(err.message, /database unavailable/);
+        return true;
+      },
+    );
   } finally {
     await srv.close();
     await otherOrigin.close();
@@ -1132,4 +1139,43 @@ test("multiline tool hints accept CRLF and normalize it to LF", async () => {
   assert.deepEqual(await provider.call("read", {}, TEST_CTX, AbortSignal.timeout(1000)), {
     text: "ok", staffNote: "a\nb", connecting: "c\nd",
   });
+});
+
+test("OpenAPI non-2xx error keeps the HTTP status and omits the upstream response body", async () => {
+  const provider = createOpenApiToolProvider({
+    baseUrl: "https://example.org", secret: "s",
+    document: { paths: { "/fail": { get: { operationId: "failOp" } } } },
+    fetch: async () => new Response("SQLSTATE[HY000] password=super-secret-db-pass", { status: 500 }),
+  });
+  await assert.rejects(
+    () => provider.call("failOp", {}, TEST_CTX, AbortSignal.timeout(1000)),
+    (err: Error) => {
+      assert.match(err.message, /HTTP 500/);
+      assert.doesNotMatch(err.message, /super-secret-db-pass|SQLSTATE/);
+      return true;
+    },
+  );
+});
+
+test("OpenAPI list returns stable parameter schemas so 1000 turns do not grow Ajv's cache", async () => {
+  const AjvModule = await import("ajv");
+  const AjvCtor = ((AjvModule as unknown as { default?: new (opts?: Record<string, unknown>) => any }).default ?? AjvModule) as new (opts?: Record<string, unknown>) => any;
+  const ajv = new AjvCtor({ allErrors: true, strict: false, validateFormats: false });
+  const validators = new WeakMap<Record<string, unknown>, unknown>();
+  const provider = createOpenApiToolProvider({
+    baseUrl: "https://example.org", secret: "s",
+    document: { paths: { "/order/{id}": { get: {
+      operationId: "getOrder",
+      parameters: [{ in: "path", name: "id", required: true, schema: { type: "string" } }],
+    } } } },
+    fetch: async () => new Response("ok"),
+  });
+  const signal = AbortSignal.timeout(5000);
+  for (let i = 0; i < 1000; i++) {
+    const [tool] = await provider.list(signal);
+    if (!validators.has(tool.parameters)) {
+      validators.set(tool.parameters, ajv.compile({ ...tool.parameters }));
+    }
+  }
+  assert.ok(ajv._cache.size <= 2, `expected bounded Ajv cache, got ${ajv._cache.size}`);
 });

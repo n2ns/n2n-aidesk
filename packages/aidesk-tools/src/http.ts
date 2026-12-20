@@ -112,6 +112,7 @@ const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 type AjvCtor = new (opts?: Record<string, unknown>) => {
   compile(schema: Record<string, unknown>): ValidateFunction;
+  removeSchema(schemaKeyRef?: Record<string, unknown>): unknown;
   errorsText(errors?: ValidateFunction["errors"]): string;
 };
 
@@ -156,10 +157,13 @@ function getValidator(schema: Record<string, unknown>): { ajv: typeof ajvDraft7;
   let validate: ValidateFunction;
   try {
     validate = ajv.compile(cleaned);
+    ajv.removeSchema(cleaned);
   } catch {
+    ajv.removeSchema(cleaned);
     const fallback = { ...cleaned };
     delete fallback.$schema;
     validate = ajvDraft7.compile(fallback);
+    ajvDraft7.removeSchema(fallback);
   }
 
   const entry = { ajv, validate };

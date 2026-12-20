@@ -8,7 +8,6 @@ import {
   parseToolHints,
   sanitizeHeaderContextValue,
   type ToolLogger,
-  truncateErrorMessage,
   validateOriginUrl,
   validatePositiveInt,
   validateSecret,
@@ -67,6 +66,16 @@ type CompiledOperation = {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function deepFreeze<T>(value: T): T {
+  if (value === null || typeof value !== "object" || Object.isFrozen(value)) return value;
+  if (Array.isArray(value)) {
+    for (const item of value) deepFreeze(item);
+  } else {
+    for (const entry of Object.values(value as Record<string, unknown>)) deepFreeze(entry);
+  }
+  return Object.freeze(value);
 }
 
 function resolvePointer(root: Record<string, unknown>, ref: string): unknown {
@@ -247,7 +256,7 @@ function compileDocument(doc: Record<string, unknown>): Map<string, CompiledOper
                 for (const [key, propSchema] of Object.entries(bodyProps)) {
                   properties[key] = propSchema;
                 }
-                body = { mediaType, required: bodyRequired, flattened: true, paramNames, schema: bodySchema };
+                body = { mediaType, required: bodyRequired, flattened: true, paramNames, schema: deepFreeze(bodySchema) };
               } else {
                 if (Object.hasOwn(properties, "body")) {
                   throw new Error(`Conflicting parameter name "body" in OpenAPI operation "${name}"`);
@@ -265,12 +274,12 @@ function compileDocument(doc: Record<string, unknown>): Map<string, CompiledOper
         }
       }
 
-      const parametersSchema: Record<string, unknown> = {
+      const parametersSchema: Record<string, unknown> = deepFreeze({
         type: "object",
         properties,
         additionalProperties,
         ...(required.length > 0 ? { required } : {}),
-      };
+      });
 
       operations.set(name, {
         spec: { name, description, parameters: parametersSchema },
@@ -353,7 +362,7 @@ export function createOpenApiToolProvider(options: OpenApiToolProviderOptions): 
       return [...operations.values()].map((op) => ({
         name: op.spec.name,
         description: op.spec.description,
-        parameters: structuredClone(op.spec.parameters),
+        parameters: op.spec.parameters,
       }));
     },
 
@@ -426,12 +435,11 @@ export function createOpenApiToolProvider(options: OpenApiToolProviderOptions): 
         signal,
       });
 
-      const text = await response.text();
       if (!response.ok) {
-        const prefix = `OpenAPI tool "${name}" failed with HTTP ${response.status}`;
-        const detail = text.trim();
-        throw new Error(truncateErrorMessage(detail ? `${prefix}: ${detail}` : prefix));
+        await response.body?.cancel().catch(() => {});
+        throw new Error(`OpenAPI tool "${name}" failed with HTTP ${response.status}`);
       }
+      const text = await response.text();
 
       // the text hints are percent-encoded UTF-8 (a header carries ASCII only); a value that does not decode is dropped
       const textHint = (header: string, hint: string): string | undefined => {

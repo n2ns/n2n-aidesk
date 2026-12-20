@@ -256,6 +256,21 @@ function attachMessageAction(msg: Msg, actionKey: string, actions?: Record<strin
   return flag ? ({ ...msg, action: actionKey, [flag]: true } as Msg) : { ...msg, action: actionKey };
 }
 
+function matchesServerMessage(serverMsg: Msg, localMsg: Msg): boolean {
+  if (serverMsg.role !== localMsg.role) return false;
+  const sentContent = localMsg.content.slice(0, MAX_CHARS);
+  return (
+    serverMsg.content === localMsg.content ||
+    serverMsg.content === sentContent ||
+    Boolean(
+      localMsg.isLocation &&
+      localMsg.role === "user" &&
+      (serverMsg.content.startsWith(localMsg.content) || serverMsg.content.startsWith(sentContent)) &&
+      serverMsg.content.includes("https://www.google.com/maps?q="),
+    )
+  );
+}
+
 // Whether this tab is the one in front (always so on the server).
 function onVisibility(change: () => void) {
   document.addEventListener("visibilitychange", change);
@@ -508,7 +523,10 @@ function ChatSession({
         if (onlyIfHumanOrUnread && (concurrentMutation || (serverMode !== "human" && serverNewest <= baselineSeen))) return;
         const lastSaved = saved.msgs.at(-1);
         const lastServer = serverMsgs.at(-1);
-        const lastSavedAction = lastSaved?.role === "assistant" ? resolveMessageAction(lastSaved, actionsRef.current) : undefined;
+        const lastSavedAction = lastSaved?.role === "assistant"
+          ? resolveMessageAction(lastSaved, actionsRef.current)
+            ?? (typeof lastSaved.action === "string" && lastSaved.action.trim() ? lastSaved.action.trim() : undefined)
+          : undefined;
         if (lastSaved && lastSavedAction && lastServer?.role === "assistant" && lastServer.content === lastSaved.content) {
           serverMsgs[serverMsgs.length - 1] = attachMessageAction(
             {
@@ -526,9 +544,6 @@ function ChatSession({
           // Match each saved message against at most one server slot via a consumed-index set so both
           // duplicate identical questions and saveReply's splice(question+1, 0, assistant) reordering reconcile cleanly.
           const consumed = new Set<number>();
-          const matchesServer = (s: Msg, m: Msg) =>
-            s.role === m.role &&
-            (s.content === m.content || Boolean(m.isLocation && m.role === "user" && s.content.startsWith(m.content) && s.content.includes("https://www.google.com/maps?q=")));
           for (const m of saved.msgs) {
             if (m.role === "notice") continue;
             if (m.role === "agent") {
@@ -545,7 +560,7 @@ function ChatSession({
                 continue;
               }
             }
-            const idx = serverMsgs.findIndex((s, i) => !consumed.has(i) && !s.turnId && matchesServer(s, m));
+            const idx = serverMsgs.findIndex((s, i) => !consumed.has(i) && !s.turnId && matchesServerMessage(s, m));
             if (idx >= 0) {
               if (m.turnId) serverMsgs[idx] = { ...serverMsgs[idx], turnId: m.turnId };
               consumed.add(idx);
@@ -587,7 +602,7 @@ function ChatSession({
       if (!memoryOnly.current) {
         try { sessionStorage.removeItem(storageKey); } catch {}
       }
-      if (active?.started) void syncFromServer(active.sessionId, false);
+      if (active?.sessionId) void syncFromServer(active.sessionId, false);
     });
   };
 
@@ -826,9 +841,15 @@ function ChatSession({
     const saveReply = () => remember(activeSessionId, (saved) => {
       const question = saved.msgs.findIndex((message) => message.turnId === mine.turnId);
       if (question < 0) return saved;
-      // Another tab may have sent its question before this answer finished streaming.
+      // Another tab may have sent its question before this answer finished streaming, or a reopen sync
+      // may already have loaded this server reply right after the question.
       const updatedMsgs = saved.msgs.slice();
-      updatedMsgs.splice(question + 1, 0, { ...assistant, content: reply });
+      const next = updatedMsgs[question + 1];
+      if (next && !next.turnId && next.role === "assistant" && next.content === reply) {
+        updatedMsgs[question + 1] = { ...next, ...assistant, content: reply };
+      } else {
+        updatedMsgs.splice(question + 1, 0, { ...assistant, content: reply });
+      }
       return { ...saved, msgs: updatedMsgs };
     });
     try {
@@ -863,8 +884,26 @@ function ChatSession({
         throw new Error(`HTTP ${res.status}`);
       }
       await remember(activeSessionId, (saved) => {
-        // A handoff event can arrive before the HTTP response that confirms this question.
+        // A handoff event can arrive before the HTTP response that confirms this question,
+        // or a reopen sync while POST /chat was in flight may already have fetched this user message.
         const updatedMsgs = saved.msgs.slice();
+        let syncedIdx = updatedMsgs.findIndex((m, i) => i >= current.msgs.length && !m.turnId && matchesServerMessage(m, mine));
+        if (syncedIdx < 0 && (saved.syncedMaxId ?? 0) > (current.syncedMaxId ?? 0)) {
+          for (let i = updatedMsgs.length - 1; i >= 0; i--) {
+            if (updatedMsgs[i].role === "user") {
+              if (!updatedMsgs[i].turnId && matchesServerMessage(updatedMsgs[i], mine)) syncedIdx = i;
+              break;
+            }
+          }
+        }
+        if (syncedIdx >= 0) {
+          updatedMsgs[syncedIdx] = {
+            ...updatedMsgs[syncedIdx],
+            turnId: mine.turnId,
+            ...(mine.isLocation ? { isLocation: true } : {}),
+          };
+          return { ...saved, started: true, msgs: updatedMsgs };
+        }
         const joined = current.mode === "ai" ? updatedMsgs.findIndex((m, i) => i >= current.msgs.length && m.role === "notice") : -1;
         updatedMsgs.splice(joined < 0 ? updatedMsgs.length : joined, 0, mine);
         return { ...saved, started: true, msgs: updatedMsgs };

@@ -666,3 +666,174 @@ test("a slow config stops delaying the first message but still updates later req
   await settle();
   assert.equal(chatPosts()[1]?.body?.locale, "en");
 });
+
+test("reopening the window while a send is in flight does not duplicate the question or reply", async () => {
+  let resolvePost!: (response: Response) => void;
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = (url, init = {}) => {
+    const method = init.method ?? "GET";
+    const path = new URL(String(url), API).pathname;
+    if (method === "POST" && path === "/chat") {
+      requests.push({ method, path, body: typeof init.body === "string" ? JSON.parse(init.body) : undefined });
+      return new Promise<Response>((resolve) => { resolvePost = resolve; });
+    }
+    return baseFetch(url, init);
+  };
+
+  localStorage.setItem(KEY, JSON.stringify({
+    apiUrl: API,
+    sessionId: "00000000-0000-4000-8000-000000000055",
+    mode: "ai",
+    started: true,
+    msgs: [
+      { role: "user", content: "Hello", at: Date.now() - 1000, turnId: "t0" },
+      { role: "assistant", content: "Hi there!", at: Date.now() - 500, turnId: "t0" },
+    ],
+  }));
+
+  reply("GET", "/chat/:id/messages", () =>
+    json({
+      mode: "ai",
+      hasEverHuman: false,
+      messages: [
+        { id: 1, role: "user", content: "Hello", at: Date.now() - 1000 },
+        { id: 2, role: "assistant", content: "Hi there!", at: Date.now() - 500 },
+      ],
+    }),
+  );
+  reply("GET", "/chat/:id/messages", () =>
+    json({
+      mode: "ai",
+      hasEverHuman: false,
+      messages: [
+        { id: 1, role: "user", content: "Hello", at: Date.now() - 1000 },
+        { id: 2, role: "assistant", content: "Hi there!", at: Date.now() - 500 },
+        { id: 3, role: "user", content: "Is my order shipped?", at: Date.now() },
+        { id: 4, role: "assistant", content: "Yes, it shipped today.", at: Date.now() },
+      ],
+    }),
+  );
+
+  await mount();
+  await openChat();
+  await type("Is my order shipped?");
+  const form = container.querySelector<HTMLFormElement>(".chat-form");
+  assert.ok(form);
+  await act(async () => {
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  });
+  await settle();
+
+  // Close and reopen while POST /chat is still in flight; GET /messages returns the stored turn.
+  const closeBtn = container.querySelector<HTMLButtonElement>(".chat-x");
+  assert.ok(closeBtn);
+  await act(async () => closeBtn.click());
+  await openChat();
+
+  await act(async () => resolvePost(text("Yes, it shipped today.")));
+  await settle();
+
+  assert.deepEqual(
+    saved().msgs.map((m) => [m.role, m.content]),
+    [
+      ["user", "Hello"],
+      ["assistant", "Hi there!"],
+      ["user", "Is my order shipped?"],
+      ["assistant", "Yes, it shipped today."],
+    ],
+  );
+  assert.equal(shown().filter((line) => line === "Is my order shipped?").length, 1);
+  assert.equal(shown().filter((line) => line === "Yes, it shipped today.").length, 1);
+});
+
+test("reopening after a lost first response loads the server history", async () => {
+  reply("POST", "/chat", () => { throw new TypeError("network down"); });
+  reply("GET", "/chat/:id/messages", () =>
+    json({
+      mode: "ai",
+      hasEverHuman: false,
+      messages: [
+        { id: 1, role: "user", content: "First question", at: Date.now() },
+        { id: 2, role: "assistant", content: "First answer", at: Date.now() },
+      ],
+    }),
+  );
+
+  await mount();
+  await openChat();
+  await submit("First question");
+  assert.equal(saved().started, false);
+
+  // Remount as if the page was reopened, then open the chat window.
+  await act(async () => root.unmount());
+  root = createRoot(container);
+  await mount();
+  await openChat();
+
+  assert.ok(requests.some((r) => r.method === "GET" && r.path.endsWith("/messages")));
+  assert.equal(saved().started, true);
+  assert.deepEqual(
+    saved().msgs.map((m) => [m.role, m.content]),
+    [
+      ["user", "First question"],
+      ["assistant", "First answer"],
+    ],
+  );
+  assert.ok(shown().includes("First question"));
+  assert.ok(shown().includes("First answer"));
+});
+
+test("a late /chat/config still shows the action button after reopening syncs history", async () => {
+  let resolveConfig!: (response: Response) => void;
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = (url, init = {}) => {
+    if (String(url).endsWith("/chat/config")) {
+      return new Promise<Response>((resolve, reject) => {
+        resolveConfig = resolve;
+        init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+      });
+    }
+    return baseFetch(url, init);
+  };
+
+  localStorage.setItem(KEY, JSON.stringify({
+    apiUrl: API,
+    sessionId: "00000000-0000-4000-8000-000000000099",
+    mode: "ai",
+    started: true,
+    msgs: [
+      { role: "user", content: "Check ORD-1001", at: Date.now(), turnId: "t1" },
+      { role: "assistant", content: "Order ORD-1001 shipped.", at: Date.now(), turnId: "t1", action: "confirm-delivery" },
+    ],
+  }));
+
+  reply("GET", "/chat/:id/messages", () =>
+    json({
+      mode: "ai",
+      hasEverHuman: false,
+      messages: [
+        { id: 1, role: "user", content: "Check ORD-1001", at: Date.now() },
+        { id: 2, role: "assistant", content: "Order ORD-1001 shipped.", at: Date.now() },
+      ],
+    }),
+  );
+
+  await mount();
+  await openChat();
+
+  // /chat/config arrives after /messages has synced.
+  await act(async () =>
+    resolveConfig(json({
+      enableHandoff: false,
+      locales: ["en"],
+      actions: [
+        { name: "confirm-delivery", label: { en: "Confirm delivery" }, message: { en: "Confirmed" } },
+      ],
+    })),
+  );
+  await settle();
+
+  const btn = container.querySelector<HTMLButtonElement>(".chat-confirm");
+  assert.ok(btn, "action button must still render when /chat/config arrives after sync");
+  assert.equal(btn.textContent, "Confirm delivery");
+});
