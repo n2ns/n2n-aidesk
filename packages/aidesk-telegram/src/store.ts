@@ -132,7 +132,7 @@ export function createTelegramStore(db: ChatDatabase, hooks: { bumpSessionEpoch(
 
   async function saveCustomerTelegramReply(updateId: number, reply: string, userMessageId?: number | null) {
     db.run(
-      `UPDATE chat_telegram_customer_updates SET reply = ?, user_message_id = COALESCE(user_message_id, ?)
+      `UPDATE chat_telegram_customer_updates SET reply = ?, sent_parts = 0, user_message_id = COALESCE(user_message_id, ?)
        WHERE telegram_update_id = ? AND status = 'processing'`,
       reply, userMessageId ?? null, updateId,
     );

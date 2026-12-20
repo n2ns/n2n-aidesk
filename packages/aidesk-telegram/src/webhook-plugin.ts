@@ -246,7 +246,10 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
       const session = previous && snapshot.value?.mode === "ai"
         ? await sessionByThread(thread)
         : snapshot.value;
-      if (!session) return;
+      if (!session) {
+        if (text) ctx.logger.warn("Ignoring a Telegram staff message in an unmapped topic");
+        return;
+      }
 
       const msgNotices = supportNotices();
       if (text && /^\/close(@\w+)?$/.test(text)) {
@@ -420,13 +423,26 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
 
       const forwardAndComplete = async (payload: { text: string } | { place: Place }, storedText: string) => {
         const thread = await resolveHandoffThread();
-        if (!thread) throw new Error("Cannot forward message: session has no handoff thread");
+        if (!ctx.agent || !thread || ctx.agent.acceptsThread?.(thread) === false) {
+          sentParts = 0;
+          await sendReplyAndComplete(botTexts.unavailable[language]);
+          return;
+        }
         // Atomically store the user message and bind user_message_id before forwarding so a storage failure
         // never forwards twice and never leaves an unbound duplicate row on retry.
         if (userMessageId === null) {
           userMessageId = await addCustomerTelegramUserMessage(session.id, updateId, storedText);
         }
-        await forwardPayloadToStaff(payload, thread);
+        try {
+          await forwardPayloadToStaff(payload, thread);
+        } catch (err) {
+          if (!(err instanceof TelegramApiError && err.errorCode === 400 && /message thread not found/i.test(err.description ?? ""))) throw err;
+          const result = await ctx.store.closeHumanSession(session.id, "unreachable", thread);
+          if (result?.closed) publish(session.id, { type: "mode", mode: "ai" });
+          sentParts = 0;
+          await sendReplyAndComplete(botTexts.unavailable[language]);
+          return;
+        }
         await completeCustomerTelegramUpdate(updateId);
       };
 

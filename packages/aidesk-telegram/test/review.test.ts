@@ -83,7 +83,8 @@ async function setup(t: TestContext, options: SetupOptions = {}) {
     return new Response(JSON.stringify({ ok: true, result: { message_id: 1, message_thread_id: 700 + sent.length } }), { status: 200 });
   });
   const errors: unknown[] = [];
-  const logger = { error: (e: unknown) => { errors.push(e); }, warn: () => {}, info: () => {} };
+  const warnings: string[] = [];
+  const logger = { error: (e: unknown) => { errors.push(e); }, warn: (message: string) => { warnings.push(message); }, info: () => {} };
   const llm: LlmClient = options.llm ?? {
     model: "fake",
     async stream(request) {
@@ -95,12 +96,12 @@ async function setup(t: TestContext, options: SetupOptions = {}) {
   const locales = options.locales ?? ["en"];
   const apps: FastifyInstance[] = [];
   // a chat and its app
-  const start = async (support = SUPPORT) => {
+  const start = async (support = SUPPORT, agent = options.agent !== false) => {
     const bot = createTelegramBot({ token: "t", chatId: String(support) });
     const webhook = telegramWebhook({ bot, secret: SECRET });
     const chat = createChat({
       databasePath, migrations: [TELEGRAM_MIGRATIONS], llm, turn: turnPlugin(locales), logger,
-      ...(options.agent === false ? {} : { handoff: handoffPlugin, agent: telegramAgent({ bot, supportChatId: options.supportChatId ?? String(support), webhook }) }),
+      ...(!agent ? {} : { handoff: handoffPlugin, agent: telegramAgent({ bot, supportChatId: options.supportChatId ?? String(support), webhook }) }),
       customers: options.customer === false ? [] : [telegramCustomer({ bot, webhook, ...(options.customerTexts ? { texts: options.customerTexts } : {}) })],
       ...options.chatOptions,
     });
@@ -159,7 +160,7 @@ async function setup(t: TestContext, options: SetupOptions = {}) {
     });
     return { held: held.promise, release: async () => { release.resolve(); await done; } };
   };
-  return { ...first, start, db, apps, sent, errors, privateMessage, topicMessage, humanSession, modeOf, holdSession };
+  return { ...first, start, db, apps, sent, errors, warnings, privateMessage, topicMessage, humanSession, modeOf, holdSession };
 }
 
 test("item 1: NUL characters outside message.text are stored and the update is handled", async (t) => {
@@ -616,7 +617,7 @@ test("a group change isolates both directions even when the new group reuses a t
   const rows = s.db.all("SELECT session_id FROM chat_messages WHERE role = 'agent'");
   assert.equal(rows.length, 1);
   assert.notEqual(rows[0].session_id, old.id);
-  assert.deepEqual(s.db.get("SELECT id, mode, handoff_thread FROM chat_sessions WHERE id = ?", old.id), old);
+  assert.deepEqual(s.db.get("SELECT id, mode, handoff_thread FROM chat_sessions WHERE id = ?", old.id), { ...old, mode: "ai" });
 });
 
 test("a legacy topic number without a group cannot route a reply or customer message", async (t) => {
@@ -660,4 +661,104 @@ test("a bot targeting a different support group cannot send through the agent or
   } finally {
     await app.close();
   }
+});
+
+test("the first Telegram agent start binds numeric topics once and restores replies and close", async (t) => {
+  const s = await setup(t, { agent: false });
+  const id = await s.humanSession(44, 101);
+  s.db.run("UPDATE chat_sessions SET handoff_thread = '44' WHERE id = ?", id);
+  await s.app.close();
+  const upgraded = await s.start(SUPPORT, true);
+  await upgraded.post(s.topicMessage(8101, 44, { text: "Reply" }));
+  await upgraded.post(s.topicMessage(8102, 44, { text: "/close" }));
+  assert.equal(s.db.get("SELECT content FROM chat_messages WHERE session_id = ? AND role = 'agent'", id)?.content, "Reply");
+  assert.equal(await s.modeOf(id), "ai");
+  await upgraded.post(s.privateMessage(8103, 101, { text: "/human" }));
+  assert.equal(await s.modeOf(id), "human");
+  assert.equal(s.db.get("SELECT handoff_thread FROM chat_sessions WHERE id = ?", id)?.handoff_thread, `${SUPPORT}:44`);
+  const later = await s.humanSession(45);
+  s.db.run("UPDATE chat_sessions SET handoff_thread = '45' WHERE id = ?", later);
+  await upgraded.app.close();
+  await s.start(SUPPORT, true);
+  assert.equal(s.db.get("SELECT handoff_thread FROM chat_sessions WHERE id = ?", later)?.handoff_thread, "45");
+  assert.equal(await s.modeOf(later), "ai");
+});
+
+test("switching groups hands old sessions back to AI and opens fresh web and private topics", async (t) => {
+  const s = await setup(t, { chatOptions: { siteEvents: { url: "https://site.invalid/events", secret: "test" } } });
+  const id = await s.humanSession(44, 101);
+  const web = randomUUID();
+  s.db.run("INSERT INTO chat_sessions(id, channel, locale, mode, handoff_thread) VALUES (?, 'web', 'en', 'ai', 'invalid')", web);
+  await s.app.close();
+  const group = -100900;
+  const next = await s.start(group);
+  assert.equal(await s.modeOf(id), "ai");
+  assert.equal(s.db.get("SELECT payload ->> 'reason' AS reason FROM chat_site_events WHERE type = 'handoff_closed'")?.reason, "unreachable");
+  await next.post(s.privateMessage(8201, 101, { text: "New question" }));
+  assert.ok(s.sent.some(m => m.chatId === 101 && m.text === "AI(New question)"));
+  await next.post(s.privateMessage(8202, 101, { text: "/human" }));
+  assert.equal((await next.chat.requestHandoff({ channel: "web", sessionId: web, locale: "en", rateKey: "test" })).kind, "human");
+  for (const session of [id, web]) {
+    assert.equal(await s.modeOf(session), "human");
+    assert.match(s.db.get("SELECT handoff_thread FROM chat_sessions WHERE id = ?", session)!.handoff_thread, /^-100900:\d+$/);
+  }
+});
+
+test("an unreachable private forward finishes with unavailable instead of retrying or crossing groups", async (t) => {
+  const s = await setup(t);
+  const id = await s.humanSession(44, 101);
+  s.db.run("INSERT INTO chat_telegram_customer_updates (telegram_update_id, session_id, kind, sent_parts) VALUES (8301, ?, 'forward', 1)", id);
+  await s.app.close();
+  const next = await s.start(-100900);
+  await next.post(s.privateMessage(8302, 101, { text: "/human" }));
+  s.sent.length = 0;
+  await next.post(s.privateMessage(8301, 101, { text: "Old question" }));
+  assert.deepEqual(s.sent.map(m => [m.chatId, m.text]), [[101, TELEGRAM_BOT_TEXTS.unavailable.en]]);
+  assert.equal(s.db.get("SELECT status FROM chat_telegram_inbound WHERE telegram_update_id = 8301")?.status, "done");
+});
+
+test("unmapped staff replies and close warn without identifiers", async (t) => {
+  const s = await setup(t);
+  await s.post(s.topicMessage(8401, 44, { text: "Reply" }));
+  await s.post(s.topicMessage(8402, 44, { text: "/close" }));
+  assert.deepEqual(s.warnings, Array(2).fill("Ignoring a Telegram staff message in an unmapped topic"));
+  assert.deepEqual(s.sent, []);
+});
+
+test("retired group threads cannot reopen or close sessions through the chat API", async (t) => {
+  const s = await setup(t);
+  const id = await s.humanSession(44);
+  await s.app.close();
+  const next = await s.start(-100900);
+  const thread = `${SUPPORT}:44`;
+  assert.equal((await next.chat.agentReply(thread, "Reply")).kind, "unknown-thread");
+  assert.equal((await next.chat.closeHuman(thread)).kind, "unknown-thread");
+  assert.equal(await s.modeOf(id), "ai");
+});
+
+test("binding a mixed database preserves the existing owner of a topic", async (t) => {
+  const s = await setup(t, { agent: false });
+  const owner = await s.humanSession(44);
+  const duplicate = await s.humanSession(45);
+  s.db.run("UPDATE chat_sessions SET handoff_thread = '44' WHERE id = ?", duplicate);
+  await s.app.close();
+  const next = await s.start(SUPPORT, true);
+  assert.equal(await next.chat.store.sessionIdByThread(`${SUPPORT}:44`), owner);
+  assert.equal(await s.modeOf(duplicate), "ai");
+});
+
+test("a deleted Telegram topic ends the private forward and permits a fresh handoff", async (t) => {
+  const s = await setup(t, {
+    respond: (method, body) => method === "sendMessage" && body.message_thread_id === 44
+      ? Response.json({ ok: false, error_code: 400, description: "Bad Request: message thread not found" }, { status: 400 })
+      : undefined,
+  });
+  const id = await s.humanSession(44, 101);
+  await s.post(s.privateMessage(8501, 101, { text: "Help" }));
+  assert.equal(s.db.get("SELECT status FROM chat_telegram_inbound WHERE telegram_update_id = 8501")?.status, "done");
+  assert.deepEqual(s.sent.map(m => m.text), [TELEGRAM_BOT_TEXTS.unavailable.en]);
+  assert.equal(await s.modeOf(id), "ai");
+  await s.post(s.privateMessage(8502, 101, { text: "/human" }));
+  assert.equal(await s.modeOf(id), "human");
+  assert.notEqual((await s.chat.store.getSession(id))?.handoff_thread, `${SUPPORT}:44`);
 });

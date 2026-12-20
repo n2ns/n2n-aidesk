@@ -169,10 +169,14 @@ export function createChat(options: ChatOptions): Chat {
     }, { [Symbol.for("skip-override")]: true }),
     async start() {
       if (started) return;
-      if (!ctx.agent) {
-        // A previous run may have had a staff desk. Keep its threads for a later restart.
-        for (const { id } of db.all<{ id: string }>("SELECT id FROM chat_sessions WHERE mode = 'human'")) {
-          await ctx.store.closeHumanSession(id, "disabled");
+      ctx.agent?.prepareThreads?.();
+      if (!ctx.agent || ctx.agent.acceptsThread) {
+        const sessions = db.all<{ id: string; thread: string | null }>(
+          "SELECT id, handoff_thread AS thread FROM chat_sessions WHERE mode = 'human'",
+        );
+        for (const { id, thread } of sessions) {
+          if (thread && ctx.agent?.acceptsThread?.(thread)) continue;
+          await ctx.store.closeHumanSession(id, ctx.agent ? "unreachable" : "disabled");
         }
       }
       started = true;

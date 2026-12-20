@@ -102,7 +102,7 @@ export type ChatEvent =
     latencyMs: number;
   }
   | { type: "handoff_started"; sessionId: string; channel: string; thread: string; source: string }
-  | { type: "handoff_closed"; sessionId: string; reason?: "disabled" }
+  | { type: "handoff_closed"; sessionId: string; reason?: "disabled" | "unreachable" }
   | { type: "handback_idle"; sessionId: string; idleMinutes: number }
   | { type: "agent_reply_delivered"; sessionId: string; channel: string; messageId: number }
   | { type: "delivery_failed"; sessionId: string; channel: string; messageId: number; error: string }
@@ -361,6 +361,9 @@ export interface CustomerChannel {
 // API error response that rejected the request) throws an error with notDelivered: true. Any other error (timeout,
 // network failure, or a failure after part of the content was posted) means the outcome is unknown.
 export interface AgentChannel {
+  // Bind legacy thread IDs before the first sweep, then test whether a thread is still routable.
+  prepareThreads?(): void;
+  acceptsThread?(thread: string): boolean;
   readonly maxTitleLength: number;
   openThread(title: string): Promise<string>;
   renameThread(thread: string, title: string): Promise<void>;

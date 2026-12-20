@@ -37,6 +37,8 @@ A website does not install or assemble the packages: it runs the n2n-aidesk serv
 
 With `telegram` configured, the conversation is handed to staff in the support group's forum topics: staff answer in the topic the handoff opens and send `/close` to give it back to the AI; point the bot's webhook at `https://chat.example.com/telegram/webhook` with the configured secret. `telegram.privateChats: true` also lets visitors chat with the bot privately, with the same AI, tools and handoff. Without `telegram` the site is AI only: the chat window has no handoff button and contact details are never asked for.
 
+**Upgrading an existing Telegram installation and changing groups:** Start the upgraded service once with the **original** `telegram.supportChatId` and wait for startup to complete. Only then change the group and restart. The first Telegram agent startup permanently associates old numeric topic IDs with the configured group. Using the new group first could send messages to unrelated topics with the same number. After a group change, conversations with unreachable topics return to AI and the next handoff opens a topic in the new group.
+
 For a runnable local demo of the chat window with a fake model (no API keys required), built directly on `@n2ns/aidesk-core`, `@n2ns/aidesk-web` and `@n2ns/aidesk-embed`, see [`examples/`](../examples).
 
 ## Steps

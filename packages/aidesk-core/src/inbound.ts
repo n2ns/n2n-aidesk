@@ -294,10 +294,12 @@ export function createInbound(ctx: ChatContext) {
 
   // Staff replied in a thread. idempotencyKey makes a redelivered reply a no-op (stored once per session).
   async function agentReply(thread: string, text: string, idempotencyKey?: string): Promise<AgentReplyResult> {
+    if (ctx.agent?.acceptsThread?.(thread) === false) return { kind: "unknown-thread" };
     const sessionId = await store.sessionIdByThread(thread);
     if (!sessionId) return { kind: "unknown-thread" as const };
     let notifyChannel: string | undefined;
     const result = await runSerially<AgentReplyResult>(sessionId, async () => {
+      if (await store.sessionIdByThread(thread) !== sessionId) return { kind: "unknown-thread" };
       const saved = await ctx.handoffs.recordAgentReply(sessionId, text, idempotencyKey, { notifyPresence: false });
       if (!saved) return { kind: "unknown-thread" as const };
       if (saved.duplicate) return { kind: "duplicate" as const, sessionId };
@@ -310,12 +312,13 @@ export function createInbound(ctx: ChatContext) {
 
   // Staff ended human support in a thread.
   async function closeHuman(thread: string): Promise<CloseHumanResult> {
+    if (ctx.agent?.acceptsThread?.(thread) === false) return { kind: "unknown-thread" };
     const sessionId = await store.sessionIdByThread(thread);
     if (!sessionId) return { kind: "unknown-thread" as const };
-    return runSerially<CloseHumanResult>(sessionId, async () => ({
-      kind: (await ctx.handoffs.closeHumanMode(sessionId)) ? "closed" as const : "not-human" as const,
-      sessionId,
-    }), { kind: "busy" as const, sessionId });
+    return runSerially<CloseHumanResult>(sessionId, async () => {
+      if (await store.sessionIdByThread(thread) !== sessionId) return { kind: "unknown-thread" };
+      return { kind: (await ctx.handoffs.closeHumanMode(sessionId)) ? "closed" : "not-human", sessionId };
+    }, { kind: "busy" as const, sessionId });
   }
 
   return { customerMessage, requestHandoff, agentReply, closeHuman };

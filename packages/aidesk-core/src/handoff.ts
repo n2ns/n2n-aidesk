@@ -113,7 +113,7 @@ export function createHandoffs(ctx: ChatContext) {
     const title = formatTopicTitle(session.locale, sessionId, label, session.channel);
 
     let thread = session.handoff_thread;
-    if (thread === null) {
+    if (thread === null || channel.acceptsThread?.(thread) === false) {
       thread = await channel.openThread(title);
       await setThread(sessionId, thread);
     } else if (label) {

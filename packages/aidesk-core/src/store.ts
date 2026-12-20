@@ -140,15 +140,20 @@ export function createStore(db: ChatDatabase, hooks: { bumpSessionEpoch(sessionI
     bumpSessionEpoch(id);
   }
 
-  // Atomically ends human mode if the session is currently in human mode and has a handoff thread.
+  // Staff closes require a thread. Startup also recovers sessions with a missing thread.
+  // A late delivery failure can retire only the thread it actually tried.
   // Returns null if the session does not exist, or { closed, hasThread } otherwise.
-  async function closeHumanSession(id: string, reason?: "disabled"): Promise<{ closed: boolean; hasThread: boolean; channel: Channel } | null> {
+  async function closeHumanSession(id: string, reason?: "disabled" | "unreachable", deletedThread?: string): Promise<{ closed: boolean; hasThread: boolean; channel: Channel } | null> {
     const row = db.transaction(() => {
       const target = db.get<{ mode: Mode; handoff_thread: string | null; channel: Channel }>(
         "SELECT mode, handoff_thread, channel FROM chat_sessions WHERE id = ?", id,
       );
       if (!target) return null;
-      const closed = target.mode === "human" && target.handoff_thread !== null;
+      if (deletedThread !== undefined) {
+        if (target.handoff_thread !== deletedThread) return null;
+        db.run("UPDATE chat_sessions SET handoff_thread = NULL WHERE id = ?", id);
+      }
+      const closed = target.mode === "human" && (target.handoff_thread !== null || reason !== undefined);
       if (closed) {
         db.run(
           `UPDATE chat_sessions SET mode = 'ai', shared_location = NULL, pending_action = NULL, pending_handoff = NULL,
