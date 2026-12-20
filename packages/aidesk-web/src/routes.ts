@@ -21,9 +21,34 @@ function markAction(reply: FastifyReply, action: string) {
   reply.header("Access-Control-Expose-Headers", "X-Chat-Action");
 }
 
+function normalizeOrigin(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.endsWith("/")) return null;
+  const url = URL.parse(trimmed);
+  if (!url || (url.protocol !== "http:" && url.protocol !== "https:")) return null;
+  if (url.username || url.password || url.pathname !== "/" || url.search || url.hash) return null;
+  return url.origin;
+}
+
+// Fastify onRequest hook that rejects requests carrying an Origin header outside the configured list with HTTP 403.
+// Requests without an Origin header are left untouched.
+export function createOriginGuard(origins: readonly string[]) {
+  const allowed = new Set(origins.map((origin) => normalizeOrigin(origin)).filter((o): o is string => o !== null));
+  return async (request: { headers: { origin?: string | string[] } }, reply: FastifyReply) => {
+    const raw = request.headers.origin;
+    if (raw === undefined) return;
+    const normalized = typeof raw === "string" ? normalizeOrigin(raw) : null;
+    if (!normalized || !allowed.has(normalized)) {
+      return reply.code(403).send({ error: "Origin not allowed" });
+    }
+  };
+}
+
 export type WebRoutesOptions = {
   // open GET /chat/:sessionId/events streams allowed per session; more get HTTP 429 (default 3)
   maxStreamsPerSession?: number;
+  // allowed browser origins; requests carrying an Origin header outside this list receive HTTP 403
+  origins?: readonly string[];
 };
 
 export type WebRoutes = ReturnType<typeof createWebRoutes>;
@@ -45,6 +70,9 @@ export function createWebRoutes(chat: Chat, ctx: ChatContext, presence: WebPrese
 
 
   async function chatRoutes(app: FastifyInstance, options: WebRoutesOptions = {}) {
+    if (options.origins !== undefined) {
+      app.addHook("onRequest", createOriginGuard(options.origins));
+    }
     const maxStreams = options.maxStreamsPerSession ?? DEFAULT_MAX_STREAMS;
     const locale = { enum: [...ctx.turn.locales] };
     let closing = false;

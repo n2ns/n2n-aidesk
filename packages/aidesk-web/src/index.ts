@@ -1,8 +1,9 @@
 import type { Chat, CustomerChannel } from "@n2ns/aidesk-core";
 import { chatContext } from "@n2ns/aidesk-core/internal";
 import { createWebPresence, type WebPresence } from "./presence.js";
-import { createWebRoutes, type WebRoutes, type WebRoutesOptions } from "./routes.js";
+import { createOriginGuard, createWebRoutes, type WebRoutes, type WebRoutesOptions } from "./routes.js";
 
+export { createOriginGuard };
 export type WebChannelOptions = WebRoutesOptions;
 
 // For this package's tests only: the presence and routes objects behind a web channel, under

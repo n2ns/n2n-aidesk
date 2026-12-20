@@ -29,6 +29,7 @@ await app.register(chat.fastify);
 ```
 
 - `webChannel({ maxStreamsPerSession })`: open SSE streams allowed per session (default 3); more get HTTP 429.
+- `webChannel({ origins })`: the allowed browser origins. With it, every route of the channel answers HTTP 403 `{"error": "Origin not allowed"}` to a request whose `Origin` header is not in the list; a request without an `Origin` header is not checked. Without it, no origin is refused (CORS alone decides what a browser may read). `createOriginGuard(origins)` is the same check as a Fastify `onRequest` hook, for a host's own routes.
 - Register `@fastify/cors` so cross-origin browsers can call the routes and the SSE stream inherits the CORS headers, and `@fastify/rate-limit` to enforce separate limits of 30 requests per minute per IP for `GET /chat/:sessionId/messages` and `GET /chat/:sessionId/events`. The event limit counts connection attempts across sessions, including reconnects.
 - Trust only your actual proxy addresses (the example assumes a local proxy) so `request.ip` is the visitor's address (rate limits and `chat_sessions.ip`).
 

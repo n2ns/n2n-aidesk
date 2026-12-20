@@ -2014,3 +2014,109 @@ test("idle handback remembers each session's own settings across restarts", asyn
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("web chat endpoints reject disallowed Origin headers with 403 while leaving no-Origin requests, widget.js, Telegram webhook, and records API unaffected", async () => {
+  const dir = tempDir();
+  const service = await createService(loadConfig(writeConfig(dir, {
+    origins: ["https://www.example.com"],
+    adminToken: "admin-secret",
+    telegram: { botToken: "123:test", supportChatId: "-1001", webhookSecret: "hook-secret" },
+  })), { llm: fakeLlm, toolProvider: null, logger: false });
+  try {
+    const sessionId = randomUUID();
+    // Allowed origin succeeds and establishes a web session.
+    const okChat = await service.app.inject({
+      method: "POST",
+      url: "/chat",
+      headers: { origin: "https://www.example.com" },
+      payload: { sessionId, locale: "en", messages: [{ role: "user", content: "Hello" }] },
+    });
+    assert.equal(okChat.statusCode, 200);
+
+    // Case-variant allowed origin also passes.
+    const okConfig = await service.app.inject({
+      method: "GET",
+      url: "/chat/config",
+      headers: { origin: "HTTPS://WWW.EXAMPLE.COM" },
+    });
+    assert.equal(okConfig.statusCode, 200);
+
+    // Disallowed Origin (including "null") is rejected with 403 on all 5 web chat endpoints.
+    for (const badOrigin of ["https://evil.example", "null"]) {
+      const chatRes = await service.app.inject({
+        method: "POST",
+        url: "/chat",
+        headers: { origin: badOrigin },
+        payload: { sessionId, locale: "en", messages: [{ role: "user", content: "Blocked" }] },
+      });
+      assert.equal(chatRes.statusCode, 403, `POST /chat should reject ${badOrigin}`);
+
+      const handoffRes = await service.app.inject({
+        method: "POST",
+        url: "/chat/handoff",
+        headers: { origin: badOrigin },
+        payload: { sessionId, locale: "en" },
+      });
+      assert.equal(handoffRes.statusCode, 403, `POST /chat/handoff should reject ${badOrigin}`);
+
+      const messagesRes = await service.app.inject({
+        method: "GET",
+        url: `/chat/${sessionId}/messages`,
+        headers: { origin: badOrigin },
+      });
+      assert.equal(messagesRes.statusCode, 403, `GET /messages should reject ${badOrigin}`);
+
+      const eventsRes = await service.app.inject({
+        method: "GET",
+        url: `/chat/${sessionId}/events`,
+        headers: { origin: badOrigin },
+      });
+      assert.equal(eventsRes.statusCode, 403, `GET /events should reject ${badOrigin}`);
+
+      const configRes = await service.app.inject({
+        method: "GET",
+        url: "/chat/config",
+        headers: { origin: badOrigin },
+      });
+      assert.equal(configRes.statusCode, 403, `GET /chat/config should reject ${badOrigin}`);
+    }
+
+    // Requests without an Origin header keep working unchanged.
+    assert.equal((await service.app.inject({
+      method: "POST",
+      url: "/chat",
+      payload: { sessionId, locale: "en", messages: [{ role: "user", content: "No origin" }] },
+    })).statusCode, 200);
+    assert.equal((await service.app.inject({ method: "GET", url: `/chat/${sessionId}/messages` })).statusCode, 200);
+    assert.equal((await service.app.inject({ method: "GET", url: "/chat/config" })).statusCode, 200);
+
+    // /widget.js, Telegram webhook, and records API are unaffected even with an unrelated Origin header.
+    assert.equal((await service.app.inject({
+      method: "GET",
+      url: "/widget.js",
+      headers: { origin: "https://evil.example" },
+    })).statusCode, 200);
+
+    assert.equal((await service.app.inject({
+      method: "POST",
+      url: "/telegram/webhook",
+      headers: { origin: "https://evil.example", "x-telegram-bot-api-secret-token": "hook-secret" },
+      payload: { update_id: 1 },
+    })).statusCode, 200);
+
+    assert.equal((await service.app.inject({
+      method: "GET",
+      url: "/admin/sessions",
+      headers: { origin: "https://evil.example", authorization: "Bearer admin-secret" },
+    })).statusCode, 200);
+
+    assert.equal((await service.app.inject({
+      method: "GET",
+      url: `/admin/sessions/${sessionId}`,
+      headers: { origin: "https://evil.example", authorization: "Bearer admin-secret" },
+    })).statusCode, 200);
+  } finally {
+    await service.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

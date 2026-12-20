@@ -4,6 +4,8 @@ The HTTP and Server-Sent Events protocol between the browser (`@n2ns/aidesk-widg
 
 All routes are under the host's prefix (the widget's `apiUrl`). A session is identified by a random UUIDv4 `sessionId` the browser creates; possession of it is the only authorization, so hosts should keep it out of access logs. IDs are matched case-insensitively. Every route answers `404 {"error": "Unknown chat session"}` for a session that exists on another channel (for example Telegram).
 
+A request whose `Origin` header is not one of the service's configured origins gets `403 {"error": "Origin not allowed"}` on every route below; a request without an `Origin` header is not checked.
+
 Errors are JSON objects with an `error` string. Requests that fail Fastify's schema validation get Fastify's standard `400` body (`statusCode`, `code`, `error`, `message`).
 
 ## `GET /chat/config`

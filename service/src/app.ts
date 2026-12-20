@@ -12,7 +12,7 @@ import { telegramCustomer } from "@n2ns/aidesk-telegram/customer";
 import { TELEGRAM_MIGRATIONS } from "@n2ns/aidesk-telegram/migrations";
 import { telegramWebhook } from "@n2ns/aidesk-telegram/webhook";
 import { createMcpToolProvider, loadOpenApiToolProvider, type McpToolProvider } from "@n2ns/aidesk-tools";
-import { webChannel } from "@n2ns/aidesk-web";
+import { createOriginGuard, webChannel } from "@n2ns/aidesk-web";
 import type { ServiceConfig } from "./config.js";
 import { recordsRoutes } from "./records.js";
 import { knowledgeQuery, siteKnowledge } from "./site-knowledge.js";
@@ -121,7 +121,9 @@ export async function createService(config: ServiceConfig, overrides: ServiceOve
     failureNote: (input) => siteText(input.settings, input.language, "failureNote") ?? basic.failureNote(input),
   };
 
-  const customers: ((chat: Chat) => CustomerChannel)[] = [webChannel({ maxStreamsPerSession: config.web.maxStreamsPerSession })];
+  const customers: ((chat: Chat) => CustomerChannel)[] = [
+    webChannel({ maxStreamsPerSession: config.web.maxStreamsPerSession, origins: config.origins }),
+  ];
   let agent: Parameters<typeof createChat>[0]["agent"];
   let handoff: Parameters<typeof createChat>[0]["handoff"];
   // model API refusals (key, balance) are told to the alerts chat once a day per reason
@@ -179,7 +181,7 @@ export async function createService(config: ServiceConfig, overrides: ServiceOve
     locales,
     actions: config.actions,
   };
-  app.get("/chat/config", async () => windowConfig);
+  app.get("/chat/config", { onRequest: createOriginGuard(config.origins) }, async () => windowConfig);
   // the records API exists only with an admin token
   if (config.adminToken) await app.register(recordsRoutes(chat, config.adminToken));
 

@@ -29,7 +29,7 @@ This document lists the decided design. The goal is stated in the [README](../RE
 - The service serves the chat window itself. A site adds one tag: `<script src="https://<service>/widget.js" defer></script>`. The window runs inside a Shadow DOM, so it works on any page and the page's styles do not affect it.
 - React sites may also use the React component of the chat window.
 - Action buttons are defined in the service configuration (name, label and the message sent when pressed, per language). A tool result that names an action shows that button under the reply.
-- The service accepts requests only from the site origins listed in its configuration.
+- The service refuses, with HTTP 403, a chat request whose `Origin` header is not one of the site origins listed in its configuration; a request without an `Origin` header is not checked.
 
 ## Site business logic
 
