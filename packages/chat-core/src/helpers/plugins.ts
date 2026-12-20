@@ -180,7 +180,7 @@ export type BasicTurnPluginOptions = {
   text?: {
     connecting?: Record<string, string>;
     askContact?: Record<string, string>;
-    withoutHandoffAnnouncement?: (text: string, locale: string) => string;
+    withoutHandoffAnnouncement?: (text: string, locale: string, extra?: readonly string[]) => string;
     // the reply when a tool round failed and the model gave no text
     toolError?: Record<string, string>;
     // the rate-limit notices (used by the default limitNotice)
@@ -355,12 +355,13 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
     };
     try {
       const result = await provider.call(call.name, parsedArgs, context, callSignal);
-      const { text, action, staffNote, handoffLabel, handoff } = result;
+      const { text, action, staffNote, handoffLabel, handoff, connecting } = result;
       const hints: Omit<ToolResult, "text"> = {
         ...(action !== undefined ? { action } : {}),
         ...(staffNote !== undefined ? { staffNote } : {}),
         ...(handoffLabel !== undefined ? { handoffLabel } : {}),
         ...(handoff ? { handoff: true } : {}),
+        ...(connecting !== undefined ? { connecting } : {}),
       };
       return { text, hints };
     } catch (err) {
@@ -388,7 +389,7 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
       askContact,
       withoutHandoffAnnouncement:
         options.text?.withoutHandoffAnnouncement ??
-        ((text, locale) => stripHandoffAnnouncement(text, locale, [connecting[locale] ?? ""], options.handoffPhrases)),
+        ((text, locale, extra = []) => stripHandoffAnnouncement(text, locale, [connecting[locale] ?? "", ...extra], options.handoffPhrases)),
     },
     rateLimit: {
       prefix: options.rateLimit?.prefix ?? "n2n-chat:limit:",
@@ -424,6 +425,7 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
         let mergedAction: string | undefined;
         let mergedStaffNote: string | undefined;
         let mergedHandoffLabel: string | undefined;
+        let mergedConnecting: string | undefined;
         let hintHandoff = false;
 
         if (provider && !currentDraft.handoff && currentDraft.calls.length > 0) {
@@ -466,6 +468,7 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
                     if (outcome.hints.action !== undefined) mergedAction = outcome.hints.action;
                     if (outcome.hints.staffNote !== undefined) mergedStaffNote = outcome.hints.staffNote;
                     if (outcome.hints.handoffLabel !== undefined) mergedHandoffLabel = outcome.hints.handoffLabel;
+                    if (outcome.hints.connecting !== undefined) mergedConnecting = outcome.hints.connecting;
                     if (outcome.hints.handoff) hintHandoff = true;
                   }
                 }
@@ -571,6 +574,7 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
           ...(mergedAction ? { action: mergedAction } : {}),
           ...(mergedStaffNote ? { staffNote: mergedStaffNote } : {}),
           ...(mergedHandoffLabel ? { label: mergedHandoffLabel } : {}),
+          ...(mergedConnecting ? { connecting: mergedConnecting } : {}),
           ...(handoff && mergedStaffNote ? { note: mergedStaffNote } : {}),
           ...(extraPrompt > 0 || extraCompletion > 0
             ? { usage: { prompt: extraPrompt, completion: extraCompletion } }

@@ -879,3 +879,61 @@ test("a site with an OpenAPI document gives its settings through the named opera
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a tool's connecting hint waits for the handoff: it is taken out of the reply that asks for contact details and told once the handoff starts", async (t) => {
+  const dir = tempDir();
+  fakeTelegram(t);
+  const NOTED = "We have noted your details, and our staff will contact you to arrange installation.";
+  let round = 0;
+  const llm: LlmClient = {
+    model: "fake-connecting",
+    async stream(request) {
+      const call = round++;
+      return (async function* () {
+        if (call === 0) {
+          yield { type: "tools" as const, calls: [
+            { id: "c1", name: "price", args: '{"building":"A"}' },
+            { id: "c2", name: "price", args: '{"building":"B"}' },
+          ] };
+        } else if (call === 1) {
+          yield { type: "text" as const, text: `Harbor Residence is handled by its property office. ${NOTED}` };
+        } else {
+          yield { type: "text" as const, text: `Noted: ${request.messages.at(-1)?.content}` };
+        }
+      })();
+    },
+    async json() {
+      return { content: "{}", promptTokens: 0, completionTokens: 0 };
+    },
+  };
+  const toolProvider = {
+    async list() {
+      return [{ name: "price", description: "Price", parameters: { type: "object", properties: { building: { type: "string" } } } }];
+    },
+    async call(_name: string, args: unknown) {
+      // the last hint of the turn wins
+      const last = (args as { building: string }).building === "B";
+      return { text: "property-managed", handoff: true, connecting: last ? NOTED : "An earlier sentence." };
+    },
+  };
+  const service = await createService(loadConfig(writeConfig(dir, { telegram: TELEGRAM })), { llm, toolProvider, logger: false });
+  try {
+    await service.chat.start();
+    const sessionId = randomUUID();
+    const send = (content: string) => service.app.inject({
+      method: "POST", url: "/chat", payload: { sessionId, locale: "en", messages: [{ role: "user", content }] },
+    });
+    const first = await send("How much is Harbor Residence?");
+    assert.equal(first.statusCode, 200);
+    assert.match(first.body, /Harbor Residence is handled by its property office\./);
+    assert.match(first.body, /phone number/, "the visitor is asked for contact details");
+    assert.doesNotMatch(first.body, /noted your details/, "the reply does not claim the details were noted");
+    const second = await send("012 345 678");
+    assert.equal(second.statusCode, 200);
+    assert.equal(second.body, NOTED, "the handoff starts with the tool's sentence");
+    assert.equal((await service.chat.store.getSession(sessionId))?.mode, "human");
+  } finally {
+    await service.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

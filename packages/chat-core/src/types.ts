@@ -29,7 +29,9 @@ export type ToolSpec = { name: string; description: string; parameters: Record<s
 export type ToolCallContext = { sessionId: string; channel: string; locale: string; place?: Place };
 
 // Result returned by a site tool call: text for the model plus optional hints for the service.
-export type ToolResult = { text: string; action?: string; staffNote?: string; handoffLabel?: string; handoff?: boolean };
+// connecting: told to the customer when the handoff this turn asks for starts after contact details were asked for
+// (FinalReply.connecting), and kept out of this turn's reply
+export type ToolResult = { text: string; action?: string; staffNote?: string; handoffLabel?: string; handoff?: boolean; connecting?: string };
 
 // The site's tools (from its MCP server or OpenAPI document), offered to the model.
 export interface ToolProvider {
@@ -230,8 +232,9 @@ export interface TurnPlugin {
   text: {
     connecting: Record<string, string>;
     askContact: Record<string, string>;
-    // the reply without its announcement of the handoff (kept as the lead of the contact question)
-    withoutHandoffAnnouncement(text: string, locale: string): string;
+    // the reply without its announcement of the handoff (kept as the lead of the contact question); extra: more
+    // sentences to take out (the turn's FinalReply.connecting)
+    withoutHandoffAnnouncement(text: string, locale: string, extra?: readonly string[]): string;
   };
   rateLimit: RateLimitOptions;
   limitNotice(locale: string, rejection: RateLimitRejection, settings: CoreChatSettings): LimitNotice;

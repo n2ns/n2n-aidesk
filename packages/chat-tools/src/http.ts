@@ -11,6 +11,7 @@ export const MAX_ERROR_CHARS = 300;
 export const MAX_ACTION_CHARS = 64;
 export const MAX_STAFF_NOTE_CHARS = 2000;
 export const MAX_HANDOFF_LABEL_CHARS = 128;
+export const MAX_CONNECTING_CHARS = 2000;
 
 const ACTION_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 const SINGLE_LINE_CTRL_RE = /[\x00-\x1f\x7f]/;
@@ -25,6 +26,7 @@ export type RawToolHints = {
   staffNote?: unknown;
   handoffLabel?: unknown;
   handoff?: unknown;
+  connecting?: unknown;
 };
 
 // Validates optional service hints returned by a tool (from MCP _meta or OpenAPI headers).
@@ -84,6 +86,19 @@ export function parseToolHints(
       else if (normalized !== "false") logger.warn(`${source}: dropped invalid handoff hint`);
     } else {
       logger.warn(`${source}: dropped invalid handoff hint`);
+    }
+  }
+
+  if (raw.connecting !== undefined && raw.connecting !== null) {
+    if (typeof raw.connecting === "string") {
+      const trimmed = raw.connecting.trim();
+      if (trimmed.length > 0 && trimmed.length <= MAX_CONNECTING_CHARS && !MULTILINE_CTRL_RE.test(trimmed)) {
+        hints.connecting = trimmed;
+      } else {
+        logger.warn(`${source}: dropped invalid connecting hint`);
+      }
+    } else {
+      logger.warn(`${source}: dropped non-string connecting hint`);
     }
   }
 

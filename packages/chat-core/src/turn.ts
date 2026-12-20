@@ -387,7 +387,7 @@ export function createTurns(ctx: ChatContext) {
             await setCustomerContact(id, contact).catch((e) => log.error(e));
           }
         } else {
-          const lead = plugin.text.withoutHandoffAnnouncement(text ?? "", replyLang);
+          const lead = plugin.text.withoutHandoffAnnouncement(text ?? "", replyLang, connecting ? [connecting] : []);
           const askText = lead ? `${lead}\n${plugin.text.askContact[replyLang]}` : plugin.text.askContact[replyLang];
           const savedPending = await setPendingHandoff(id, {
             locale: replyLang as Session["locale"],

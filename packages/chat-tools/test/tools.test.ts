@@ -775,6 +775,7 @@ test("MCP and OpenAPI pass ToolCallContext and parse/validate ToolResult hints",
                   "n2n-chat/staffNote": "Building: Harbor Tower\nNeeds verification",
                   "n2n-chat/handoffLabel": "Harbor Tower",
                   "n2n-chat/handoff": true,
+                  "n2n-chat/connecting": "Noted. Our staff will contact you\nto arrange installation.",
                 },
               },
             }),
@@ -794,6 +795,7 @@ test("MCP and OpenAPI pass ToolCallContext and parse/validate ToolResult hints",
                   "n2n-chat/staffNote": "x".repeat(2001),
                   "n2n-chat/handoffLabel": "line1\nline2",
                   "n2n-chat/handoff": "true",
+                  "n2n-chat/connecting": "x".repeat(2001),
                 },
               },
             }),
@@ -828,6 +830,7 @@ test("MCP and OpenAPI pass ToolCallContext and parse/validate ToolResult hints",
         "X-N2n-Staff-Note": "VIP customer needs callback",
         "X-N2n-Handoff-Label": "Order-1001",
         "X-N2n-Handoff": "true",
+        "X-N2n-Connecting": "Noted, our staff will call you.",
       });
       res.end("Order ready");
       return;
@@ -840,6 +843,7 @@ test("MCP and OpenAPI pass ToolCallContext and parse/validate ToolResult hints",
         "X-N2n-Staff-Note": "   ",
         "X-N2n-Handoff-Label": "b".repeat(129),
         "X-N2n-Handoff": "yes",
+        "X-N2n-Connecting": "   ",
       });
       res.end("Still succeeds");
       return;
@@ -891,13 +895,14 @@ test("MCP and OpenAPI pass ToolCallContext and parse/validate ToolResult hints",
       staffNote: "Building: Harbor Tower\nNeeds verification",
       handoffLabel: "Harbor Tower",
       handoff: true,
+      connecting: "Noted. Our staff will contact you\nto arrange installation.",
     });
     assert.equal(warnings.length, 0);
 
     // 2. MCP drops invalid hints and logs warnings.
     const mcpInvalid = await mcpProvider.call("invalid_hints", {}, ctx, signal);
     assert.deepEqual(mcpInvalid, { text: "Fallback text" });
-    assert.equal(warnings.length, 4);
+    assert.equal(warnings.length, 5);
 
     // 3. OpenAPI strips forbidden X-N2n-* header params from schema, sends real context headers, and parses valid hints.
     const openApiSpecs = await openApiProvider.list(signal);
@@ -916,13 +921,14 @@ test("MCP and OpenAPI pass ToolCallContext and parse/validate ToolResult hints",
       staffNote: "VIP customer needs callback",
       handoffLabel: "Order-1001",
       handoff: true,
+      connecting: "Noted, our staff will call you.",
     });
 
     // 4. OpenAPI drops invalid response hint headers and logs warnings.
     const warnBefore = warnings.length;
     const openApiInvalid = await openApiProvider.call("invalidHints", {}, ctx, signal);
     assert.deepEqual(openApiInvalid, { text: "Still succeeds" });
-    assert.equal(warnings.length - warnBefore, 4);
+    assert.equal(warnings.length - warnBefore, 5);
   } finally {
     await mcpProvider.close();
     await srv.close();

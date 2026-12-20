@@ -423,6 +423,7 @@ export function createOpenApiToolProvider(options: OpenApiToolProviderOptions): 
           staffNote: response.headers.get("x-n2n-staff-note") ?? undefined,
           handoffLabel: response.headers.get("x-n2n-handoff-label") ?? undefined,
           handoff: response.headers.get("x-n2n-handoff") ?? undefined,
+          connecting: response.headers.get("x-n2n-connecting") ?? undefined,
         },
         { allowStringBoolean: true, source: `OpenAPI tool "${name}"`, logger },
       );
