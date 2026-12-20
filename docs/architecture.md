@@ -39,6 +39,7 @@ This document lists the decided design. The goal is stated in the [README](../RE
 - Requests from the service to the site are authenticated with a shared secret set in both configurations.
 - Every tool call carries the conversation context: conversation id, channel, current language and, when the visitor shared one, the location. MCP calls send it in the request's `_meta` (`n2n-chat/session`, `n2n-chat/channel`, `n2n-chat/locale`, `n2n-chat/place`); OpenAPI calls send it in the headers `X-N2n-Session`, `X-N2n-Channel`, `X-N2n-Locale`, `X-N2n-Place` (JSON).
 - A tool result may carry hints for the service: an action button for the chat window, a note and a topic label for staff when the conversation is handed over, and a request to hand the conversation over. MCP results carry them in the result's `_meta` (`n2n-chat/action`, `n2n-chat/staffNote`, `n2n-chat/handoffLabel`, `n2n-chat/handoff`); OpenAPI responses in the headers `X-N2n-Action`, `X-N2n-Staff-Note`, `X-N2n-Handoff-Label`, `X-N2n-Handoff`.
+- A site may name one of its tools as its settings tool (service configuration `site.settingsTool`). The service reads it once per message, before the rate limits, with the same context, and never offers it to the AI; its result can add instructions to the turn's system prompt and replace the limits and the rate-limit and tool texts of that turn (see "Site settings" in the service README).
 
 ## Human handoff
 

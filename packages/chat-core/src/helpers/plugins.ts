@@ -156,7 +156,8 @@ export type BasicTurnPluginOptions = {
   // System prompt string or dynamic builder per turn.
   system: string | ((turn: TurnInput, state: unknown) => string | Promise<string>);
   locales?: readonly string[];
-  settings?: Partial<CoreChatSettings> | (() => Promise<CoreChatSettings> | CoreChatSettings);
+  // fixed settings, or the settings of each turn (see TurnPlugin.settings; called without a context outside a turn)
+  settings?: Partial<CoreChatSettings> | ((context?: ToolCallContext, signal?: AbortSignal) => Promise<CoreChatSettings> | CoreChatSettings);
   rateLimit?: Partial<RateLimitOptions>;
   contact?: ContactRules;
   // Additional tools offered alongside transfer_to_human.
@@ -202,6 +203,8 @@ export type BasicTurnPluginOptions = {
   selectCalls?: (state: unknown, calls: ToolCall[]) => ToolCall[];
   finalize?: (turn: TurnInput, state: unknown, draft: ModelDraft, userMessageId: number) => Promise<FinalReply>;
   failureNote?: (turn: TurnInput) => string;
+  // the reply of this turn when a tool round failed and the model gave no text; undefined: text.toolError
+  toolError?: (turn: TurnInput) => string | undefined;
 };
 
 // Creates a ready-to-use TurnPlugin with built-in en/zh texts so a site can start with just a system prompt.
@@ -260,8 +263,8 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
     { baseReq: Omit<ModelRequest, "messages">; providerTools: Map<string, ToolSpec> }
   >();
 
-  const resolveSettings = async (): Promise<CoreChatSettings> => {
-    if (typeof options.settings === "function") return await options.settings();
+  const resolveSettings = async (context?: ToolCallContext, signal?: AbortSignal): Promise<CoreChatSettings> => {
+    if (typeof options.settings === "function") return await options.settings(context, signal);
     return { ...DEFAULT_CHAT_SETTINGS, ...options.settings };
   };
 
@@ -514,7 +517,7 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
         }
 
         const fallbackConnecting = connecting[turn.language] ?? connecting[locales[0]] ?? BASIC_TURN_TEXTS.en.connecting;
-        const toolFallback = localeText("toolError", turn.language);
+        const toolFallback = options.toolError?.(turn) ?? localeText("toolError", turn.language);
 
         let finalText = currentDraft.text.trim();
         let translationFallbackHandoff = false;

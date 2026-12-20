@@ -67,6 +67,7 @@ One JSON file, given with `--config`. Relative file paths in it are read relativ
 | `actions` | Action buttons: `[{ "name": "book", "label": { "en": "Book now" }, "message": { "en": "I want to book" } }]`, with a label and a message for every language. A tool result that names an action shows its button under the reply. |
 | `site.mcpUrl` or `site.openApiUrl`, `site.secret` | The site's MCP server (Streamable HTTP), or the URL of its OpenAPI document (fetched at start; operations are called on its first `servers` URL, or on the document's origin), and the shared secret sent as `Authorization: Bearer <secret>`. Both URLs must use https (http only for `localhost` and `127.0.0.1`). Without `site`, the AI has no site tools. |
 | `site.eventsUrl` | Where the service sends its events (see Events), signed with `site.secret`. |
+| `site.settingsTool` | The name of a site tool the service reads once per turn for that turn's settings: added instructions, limits and rate-limit and tool texts (see Site settings). It needs `site.mcpUrl` or `site.openApiUrl`, and is not offered to the AI. |
 | `adminToken` | The token of the records API (see Records API); without it the API is off. |
 | `alerts.telegramChatId` | A Telegram chat (for example an operations group) the bot tells when the model API refuses the key (HTTP 401, 403) or the balance (402), at most once a day per reason, in `telegram.staffLanguage`. Needs `telegram`. |
 | `telegram.botToken`, `telegram.supportChatId`, `telegram.webhookSecret` | The Telegram bot, the support supergroup (forum topics) and the webhook secret. Without `telegram` there is no handoff: the chat window has no handoff button and contact details are never asked for. |
@@ -125,6 +126,18 @@ With `adminToken` in the configuration, the site's admin pages can read conversa
 
 - `GET /admin/sessions?locale=&mode=ai|human&q=&limit=50&offset=0`: `{ total, items }`, newest activity first; each item has `id`, `channel`, `locale`, `mode`, `createdAt`, `lastMessageAt`, `messageCount`, `firstUserMessage` (the visitor's first message, or null) and `tokens: { prompt, completion }`. `q` matches any message text literally; `limit` is at most 200.
 - `GET /admin/sessions/:id`: the conversation with all its messages (`role`, `content`, `status`, `model`, token counts, `staffNote`, `createdAt`) `tokens: { prompt, completion }`, `ip` (the visitor's address when the conversation started, or null) and `models` (the models that answered, in order of first use); 404 for an unknown id.
+
+## Site settings
+
+With `site.settingsTool` in the configuration, settings the site changes take effect at the next message, without a restart:
+
+- The service calls the tool once per visitor message (web and Telegram) and per handoff request, before the rate limits are checked, with the arguments `{}` and the same context as every tool call (conversation id, channel, language, location; see "Site business logic" in `docs/architecture.md`). With an OpenAPI document, the tool is the operation with that `operationId`.
+- The tool's text is a JSON object; each field may be left out, and a field left out keeps the configuration's value:
+  - `instructions`: a string added to the system prompt of this turn, after `assistant.instructions` and before the knowledge files;
+  - `limits`: any of `ipDaily`, `sessionDaily`, `messageMinute`, `handoffMinute`, `idleMinutes` (positive integers), replacing the configured ones;
+  - `texts`: `{ "<locale>": { … } }` for languages of `languages`, each with any of four texts only: `minuteLimit`, `dayLimit`, `toolError` and `failureNote` (non-empty strings). They replace the language's configured texts for this turn.
+- When the call fails, or the result is not a JSON object, has a key not listed above, or has a value that is not valid, the whole result is ignored: the turn uses the configuration's values, and the service logs one warning naming the tool and the reason (key names only, never values).
+- The idle handback runs outside any message: it uses the `idleMinutes` of the last result that could be used (the configured value until there is one).
 
 ## Events
 

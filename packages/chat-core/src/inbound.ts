@@ -3,7 +3,7 @@ import { capabilitiesOf, presenceOf, type ChatContext } from "./context.js";
 import { isNotDelivered } from "./handoff.js";
 import { TimeLimitExceeded } from "./time-limit.js";
 import { isPendingHandoffActive, type Mode, type Place, type Session } from "./store.js";
-import type { ChatLogger, ChatMessage, LimitNotice, RateLimitRejection } from "./types.js";
+import type { ChatLogger, ChatMessage, CoreChatSettings, LimitNotice, RateLimitRejection } from "./types.js";
 
 const MAX_HISTORY = 19;
 const MAX_CHARS = 1000;
@@ -94,20 +94,20 @@ export function createInbound(ctx: ChatContext) {
   };
   const BUSY = { kind: "error" as const, statusCode: 502 as const, error: "The session is busy" };
 
-  async function admitted(
+  // the rate limits of one message or handoff request, with the settings read for it
+  async function limitedBy(
     input: { channel: string; sessionId: string; rateKey: string },
     action: "message" | "handoff",
     countDaily: boolean,
     language: string,
-    log: ChatLogger,
+    settings: CoreChatSettings,
   ) {
-    const settings = await ctx.turn.settings();
     const rejection = await ctx.rateLimit.admit(
       { ip: input.rateKey, session: input.sessionId, action, countDaily }, settings, ctx.turn.rateLimit,
     );
-    if (!rejection) return { settings };
+    if (!rejection) return undefined;
     ctx.emit({ type: "rate_limited", sessionId: input.sessionId, channel: input.channel, window: rejection.window });
-    return { settings, limited: { kind: "limited" as const, rejection, notice: ctx.turn.limitNotice(language, rejection, settings) } };
+    return { kind: "limited" as const, rejection, notice: ctx.turn.limitNotice(language, rejection, settings) };
   }
 
   // A customer wrote: rate limits, storage, forwarding to staff in human mode, or one AI turn.
@@ -123,10 +123,13 @@ export function createInbound(ctx: ChatContext) {
       const { content, place } = input;
       const language = turn.languageOf(content, input.locale);
       const asksContact = capabilitiesOf(ctx, input.channel).asksContactBeforeHandoff;
-      const settings = await turn.settings();
+      const sharedPlace = place ?? session?.shared_location ?? undefined;
+      const settings = await turn.settings(
+        { sessionId: id, channel: input.channel, locale: language, ...(sharedPlace ? { place: sharedPlace } : {}) }, signal,
+      );
       const countDaily = session?.mode !== "human" && !isPendingHandoffActive(session, settings.idleMinutes, asksContact) &&
         (turn.countsTowardDailyLimit?.({ channel: input.channel, content, place, language }) ?? true);
-      const { limited } = await admitted({ ...input, sessionId: id }, "message", countDaily, language, log);
+      const limited = await limitedBy({ ...input, sessionId: id }, "message", countDaily, language, settings);
       if (limited) return limited;
       if (!session || session.locale !== input.locale) {
         session = await store.ensureSession(id, input.locale, input.ip ?? null, input.channel);
@@ -232,11 +235,15 @@ export function createInbound(ctx: ChatContext) {
     const log = input.log ?? ctx.logger;
     const { turn } = ctx;
     const lang = input.locale;
-    return runSerially(id, async (): Promise<HandoffRequestResult> => {
+    return runSerially(id, async (lockSignal): Promise<HandoffRequestResult> => {
       const existing = await store.getSession(id);
       if (existing && existing.channel !== input.channel) return { kind: "error", statusCode: 404, error: "Unknown chat session" };
       if (!ctx.agent) return { kind: "unavailable" };
-      const { settings, limited } = await admitted({ ...input, sessionId: id }, "handoff", false, lang, log);
+      const sharedPlace = existing?.shared_location ?? undefined;
+      const settings = await turn.settings(
+        { sessionId: id, channel: input.channel, locale: lang, ...(sharedPlace ? { place: sharedPlace } : {}) }, lockSignal,
+      );
+      const limited = await limitedBy({ ...input, sessionId: id }, "handoff", false, lang, settings);
       if (limited) return limited;
       const session = await store.ensureSession(id, lang, input.ip ?? null, input.channel);
       if (!session) return { kind: "error", statusCode: 404, error: "Unknown chat session" };

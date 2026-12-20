@@ -209,7 +209,11 @@ export type FinalReply = {
 // A hook that answers a turn itself stores the customer's and its own messages through turn.store.
 export interface TurnPlugin {
   readonly locales: readonly string[];
-  settings(): Promise<CoreChatSettings>;
+  // The settings of one turn: read once per customer message and per handoff request, before the rate limits, with its
+  // context (the context site tools get). Without a context (the idle handback, outside any turn) it returns the
+  // settings that hold between turns. The object may carry more than CoreChatSettings: the same object reaches the turn's
+  // hooks (TurnInput.settings, limitNotice).
+  settings(context?: ToolCallContext, signal?: AbortSignal): Promise<CoreChatSettings>;
   languageOf(text: string, siteLocale: string): string;
   // true if this reply asked for a place, so a Latin-script answer keeps the session's language
   askedForPlace(reply: string | null): boolean;

@@ -27,8 +27,9 @@ export type ServiceConfig = {
   locationCountsTowardDailyLimit: boolean;
   // action buttons: label and the message sent when pressed, per language
   actions: { name: string; label: Record<string, string>; message: Record<string, string> }[];
-  // the site: its MCP server or OpenAPI document (one of them), the shared secret, and the URL events are sent to
-  site?: { mcpUrl?: string; openApiUrl?: string; secret: string; eventsUrl?: string };
+  // the site: its MCP server or OpenAPI document (one of them), the shared secret, and the URL events are sent to.
+  // settingsTool: the site tool read once per turn for that turn's settings (see site-settings.ts); not offered to the model
+  site?: { mcpUrl?: string; openApiUrl?: string; secret: string; eventsUrl?: string; settingsTool?: string };
   // the token of the records API (Authorization: Bearer <adminToken>); without it the API is off
   adminToken?: string;
   // the Telegram chat that gets operations alerts (the model API refusing the key or the balance), sent by the bot
@@ -304,15 +305,18 @@ export function parseConfig(raw: unknown, baseDir: string): ServiceConfig {
   let site: ServiceConfig["site"];
   if (raw.site !== undefined) {
     const s = object(raw, "site", "");
-    knownKeys(s, ["mcpUrl", "openApiUrl", "secret", "eventsUrl"], "site.");
+    knownKeys(s, ["mcpUrl", "openApiUrl", "secret", "eventsUrl", "settingsTool"], "site.");
     const mcpUrlRaw = str(s, "mcpUrl", "site.", true);
     const openApiUrlRaw = str(s, "openApiUrl", "site.", true);
     const mcpUrl = mcpUrlRaw && siteUrl(mcpUrlRaw, "site.mcpUrl");
     const openApiUrl = openApiUrlRaw && siteUrl(openApiUrlRaw, "site.openApiUrl");
     if (mcpUrl && openApiUrl) throw new ConfigError("site: give mcpUrl or openApiUrl, not both");
     const eventsUrl = str(s, "eventsUrl", "site.", true);
+    const settingsTool = str(s, "settingsTool", "site.", true);
+    if (settingsTool && !mcpUrl && !openApiUrl) throw new ConfigError("site.settingsTool needs site.mcpUrl or site.openApiUrl");
     site = {
       ...(mcpUrl ? { mcpUrl } : {}), ...(openApiUrl ? { openApiUrl } : {}), ...(eventsUrl ? { eventsUrl } : {}),
+      ...(settingsTool ? { settingsTool } : {}),
       secret: str(s, "secret", "site."),
     };
   }

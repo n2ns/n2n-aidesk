@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { Agent, request as httpRequest } from "node:http";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { Agent, createServer as createHttpServer, request as httpRequest } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import type { LlmClient } from "@n2ns/chat-core";
+import type { LlmClient, ToolCallContext } from "@n2ns/chat-core";
 import { chatContext } from "@n2ns/chat-core/internal";
 import { createService } from "../dist/app.js";
 import { loadConfig, parseConfig } from "../dist/config.js";
@@ -637,6 +637,243 @@ test("a model API refusal of the key or the balance is told to the alerts chat o
     assert.deepEqual(alerts, ["n2n-chat 调用模型接口：余额不足（HTTP 402）。", "n2n-chat 调用模型接口：鉴权失败（HTTP 401）。"]);
   } finally {
     await service.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---- the site's settings tool -----------------------------------------------------------------------------------
+
+test("site.settingsTool is a tool name and needs the site's MCP server or OpenAPI document", () => {
+  const dir = tempDir();
+  try {
+    const base = JSON.parse(readFileSync(writeConfig(dir), "utf8"));
+    const site = (s: Record<string, unknown>) => parseConfig({ ...base, site: { secret: "s", ...s } }, dir);
+    assert.equal(site({ mcpUrl: "http://127.0.0.1:8000/mcp", settingsTool: "chat_settings" }).site?.settingsTool, "chat_settings");
+    assert.equal(site({ openApiUrl: "https://api.example.com/openapi.json", settingsTool: "chat_settings" }).site?.settingsTool, "chat_settings");
+    assert.equal(site({ mcpUrl: "http://127.0.0.1:8000/mcp" }).site?.settingsTool, undefined);
+    assert.throws(() => site({ mcpUrl: "http://127.0.0.1:8000/mcp", settingsTool: "" }), /site.settingsTool must be a non-empty string/);
+    assert.throws(() => site({ eventsUrl: "http://127.0.0.1:8000/events", settingsTool: "chat_settings" }), /site.settingsTool needs site.mcpUrl or site.openApiUrl/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+type ModelRequestSeen = Parameters<LlmClient["stream"]>[0];
+
+// A model that answers every message, except "lookup": it then calls order_status and gives no text after the result.
+function recordingLlm(requests: ModelRequestSeen[], order: string[]): LlmClient {
+  return {
+    model: "fake",
+    async stream(request) {
+      requests.push(request);
+      order.push("model");
+      const last = request.messages.at(-1);
+      return (async function* () {
+        if (last?.role === "tool") return;
+        if (last?.content === "lookup") yield { type: "tools" as const, calls: [{ id: "c1", name: "order_status", args: "{}" }] };
+        else yield { type: "text" as const, text: `You said: ${last?.content}` };
+      })();
+    },
+    async json() {
+      return { content: "{}", promptTokens: 0, completionTokens: 0 };
+    },
+  };
+}
+
+const BASE_SYSTEM = "You are the support assistant of Example Ltd.\n\nWe open at 9.";
+
+test("the settings tool is read once per message before the limits; its instructions, limits and texts hold for that turn", async (t) => {
+  const dir = tempDir();
+  const requests: ModelRequestSeen[] = [];
+  const order: string[] = [];
+  const settingsCalls: { args: unknown; context: ToolCallContext }[] = [];
+  let answer: () => string = () => "{}";
+  const toolProvider = {
+    async list() {
+      return [
+        { name: "chat_settings", description: "Settings", parameters: { type: "object", properties: {} } },
+        { name: "order_status", description: "Order status", parameters: { type: "object", properties: {} } },
+      ];
+    },
+    async call(name: string, args: unknown, context: ToolCallContext) {
+      if (name === "order_status") throw new Error("the order system is down");
+      order.push("settings");
+      settingsCalls.push({ args, context });
+      return { text: answer() };
+    },
+  };
+  const service = await createService(loadConfig(writeConfig(dir, {
+    site: { mcpUrl: "http://127.0.0.1:9/mcp", secret: "site-secret", settingsTool: "chat_settings" },
+    limits: { messageMinute: 30, idleMinutes: 30 },
+  })), { llm: recordingLlm(requests, order), toolProvider, logger: false });
+  const warnings: string[] = [];
+  t.mock.method(service.app.log, "warn", (message: unknown) => { warnings.push(String(message)); });
+  const send = (sessionId: string, content: string, location?: { latitude: number; longitude: number }) => service.app.inject({
+    method: "POST", url: "/chat", payload: { sessionId, locale: "en", messages: [{ role: "user", content, ...(location ? { location } : {}) }] },
+  });
+  try {
+    answer = () => JSON.stringify({
+      instructions: "Our plans: Gold and Silver.",
+      limits: { messageMinute: 2, idleMinutes: 9 },
+      texts: { en: { minuteLimit: "Slow down, says the site.", toolError: "The site could not look that up." } },
+    });
+    const sessionId = randomUUID();
+    const place = { latitude: 11.5, longitude: 104.9 };
+    const first = await send(sessionId, "Hello", place);
+    assert.equal(first.statusCode, 200);
+    assert.deepEqual(order, ["settings", "model"], "the settings are read before the turn");
+    assert.deepEqual(settingsCalls[0].args, {});
+    assert.equal(settingsCalls[0].context.sessionId, sessionId);
+    assert.equal(settingsCalls[0].context.channel, "web");
+    assert.equal(settingsCalls[0].context.locale, "en");
+    assert.equal(settingsCalls[0].context.place?.latitude, place.latitude);
+    assert.equal(settingsCalls[0].context.place?.longitude, place.longitude);
+    assert.equal(requests[0].system, "You are the support assistant of Example Ltd.\n\nOur plans: Gold and Silver.\n\nWe open at 9.",
+      "the site's instructions follow assistant.instructions");
+    assert.deepEqual(requests[0].tools?.map((tool) => tool.name), ["order_status"], "the settings tool is not offered to the model");
+
+    // the site's limit: two messages a minute, then its notice
+    assert.equal((await send(sessionId, "lookup")).body, "The site could not look that up.", "the site's toolError");
+    const limited = await send(sessionId, "Third");
+    assert.equal(limited.statusCode, 429);
+    assert.equal(limited.json().message, "Slow down, says the site.");
+    assert.equal(settingsCalls.length, 3, "one read per message, the limited one too");
+
+    // the idle handback, outside any turn, uses the idle minutes read last; the other limits are the file's
+    const { turn } = chatContext(service.chat);
+    assert.deepEqual(await turn.settings(), { ipDaily: 100, sessionDaily: 100, messageMinute: 30, handoffMinute: 5, idleMinutes: 9 });
+    // the failure note of the turn comes from the turn's settings
+    answer = () => JSON.stringify({ texts: { en: { failureNote: "Site failure note", dayLimit: "Site day limit" } } });
+    const read = await turn.settings({ sessionId, channel: "web", locale: "en" }, AbortSignal.timeout(5_000));
+    assert.equal(turn.failureNote({ language: "en", settings: read } as never), "Site failure note");
+    assert.equal(turn.limitNotice("en", { window: "day", retryAfter: 1 }, read).message, "Site day limit");
+    assert.match(turn.limitNotice("zh", { window: "day", retryAfter: 1 }, read).message, /今天/, "a language the site leaves out keeps its text");
+    assert.equal(read.idleMinutes, 30, "a read without idleMinutes uses the file's");
+    assert.equal((await turn.settings()).idleMinutes, 30);
+    assert.equal(warnings.length, 0, warnings.join("\n"));
+
+    // a result that cannot be used: the turn uses the file's settings, and one warning says why (no values)
+    answer = () => JSON.stringify({ limits: { idleMinutes: 9 } });
+    await turn.settings({ sessionId, channel: "web", locale: "en" }, AbortSignal.timeout(5_000));
+    const bad: [string, RegExp][] = [
+      ["not json at all", /not a JSON object/],
+      ["[1, 2]", /not a JSON object/],
+      [JSON.stringify({ limits: { ipDaily: 0 } }), /limits\.ipDaily must be a positive integer/],
+      [JSON.stringify({ limits: { utcOffsetMinutes: 60 } }), /unknown key limits\.utcOffsetMinutes/],
+      [JSON.stringify({ texts: { en: { connecting: "secret-ish value" } } }), /unknown key texts\.en\.connecting/],
+      [JSON.stringify({ texts: { fr: { minuteLimit: "x" } } }), /unknown key texts\.fr/],
+      [JSON.stringify({ texts: { en: { minuteLimit: "" } } }), /texts\.en\.minuteLimit must be a non-empty string/],
+      [JSON.stringify({ instructions: 5, limits: { messageMinute: 1 } }), /instructions must be a string/],
+      [JSON.stringify({ model: "other" }), /unknown key model/],
+    ];
+    for (const [text, reason] of bad) {
+      warnings.length = 0;
+      requests.length = 0;
+      answer = () => text;
+      const reply = await send(randomUUID(), "Hello");
+      assert.equal(reply.statusCode, 200, text);
+      assert.equal(requests[0].system, BASE_SYSTEM, text);
+      assert.equal(warnings.length, 1, `${text}: ${warnings.join("\n")}`);
+      assert.match(warnings[0], /chat_settings/);
+      assert.match(warnings[0], reason);
+      assert.doesNotMatch(warnings[0], /secret-ish value|site-secret/);
+    }
+    answer = () => { throw new Error("the site is down"); };
+    warnings.length = 0;
+    assert.equal((await send(randomUUID(), "Hello")).statusCode, 200, "a failed read does not fail the turn");
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /chat_settings.*the site is down/);
+    assert.equal((await turn.settings()).idleMinutes, 9, "results that could not be used leave the idle minutes read last");
+  } finally {
+    await service.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a Telegram private chat reads the settings tool with its own context and gets the site's limit notice", async (t) => {
+  const dir = tempDir();
+  const telegramCalls = fakeTelegram(t);
+  const contexts: ToolCallContext[] = [];
+  const toolProvider = {
+    async list() {
+      return [{ name: "chat_settings", description: "Settings", parameters: { type: "object", properties: {} } }];
+    },
+    async call(_name: string, _args: unknown, context: ToolCallContext) {
+      contexts.push(context);
+      return { text: JSON.stringify({ limits: { messageMinute: 1 }, texts: { en: { minuteLimit: "Site minute limit (Telegram)" } } }) };
+    },
+  };
+  const service = await createService(loadConfig(writeConfig(dir, {
+    site: { mcpUrl: "http://127.0.0.1:9/mcp", secret: "site-secret", settingsTool: "chat_settings" },
+    telegram: { ...TELEGRAM, privateChats: true },
+  })), { llm: fakeLlm, toolProvider, logger: false });
+  try {
+    await service.chat.start();
+    const webhook = (updateId: number, text: string) => service.app.inject({
+      method: "POST", url: "/telegram/webhook", headers: { "x-telegram-bot-api-secret-token": TELEGRAM.webhookSecret },
+      payload: { update_id: updateId, message: { message_id: updateId, chat: { id: 555, type: "private" }, from: { id: 555, is_bot: false, language_code: "en" }, text } },
+    });
+    await webhook(1, "Hello");
+    await webhook(2, "Hello again");
+    const deadline = Date.now() + 5_000;
+    while (!telegramCalls.some((c) => c.body.text === "Site minute limit (Telegram)") && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+    assert.ok(telegramCalls.some((c) => c.method === "sendMessage" && c.body.chat_id === 555 && c.body.text === "Site minute limit (Telegram)"),
+      JSON.stringify(telegramCalls.map((c) => [c.method, c.body.text])));
+    assert.equal(contexts[0].channel, "telegram");
+    assert.equal(contexts[0].locale, "en");
+    assert.ok(contexts[0].sessionId);
+  } finally {
+    await service.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a site with an OpenAPI document gives its settings through the named operation", async () => {
+  const dir = tempDir();
+  const seen: { path: string; headers: Record<string, string | string[] | undefined> }[] = [];
+  const document = {
+    openapi: "3.0.3",
+    info: { title: "Site", version: "1" },
+    paths: {
+      "/chat-settings": { get: { operationId: "chat_settings", responses: { "200": { description: "ok" } } } },
+      "/orders": { get: { operationId: "order_status", responses: { "200": { description: "ok" } } } },
+    },
+  };
+  const site = createHttpServer((req, res) => {
+    seen.push({ path: req.url ?? "", headers: req.headers });
+    res.setHeader("Content-Type", "application/json");
+    if (req.url === "/openapi.json") return res.end(JSON.stringify(document));
+    if (req.url === "/chat-settings") {
+      return res.end(JSON.stringify({ instructions: "From the OpenAPI site.", limits: { messageMinute: 1 }, texts: { en: { minuteLimit: "Too fast (OpenAPI)" } } }));
+    }
+    res.end("{}");
+  });
+  await new Promise<void>((resolve) => site.listen(0, "127.0.0.1", resolve));
+  const { port } = site.address() as { port: number };
+  const requests: ModelRequestSeen[] = [];
+  const service = await createService(loadConfig(writeConfig(dir, {
+    site: { openApiUrl: `http://127.0.0.1:${port}/openapi.json`, secret: "site-secret", settingsTool: "chat_settings" },
+  })), { llm: recordingLlm(requests, []), logger: false });
+  try {
+    const sessionId = randomUUID();
+    const send = (content: string) => service.app.inject({
+      method: "POST", url: "/chat", payload: { sessionId, locale: "en", messages: [{ role: "user", content }] },
+    });
+    assert.equal((await send("Hello")).statusCode, 200);
+    assert.equal(requests[0].system, "You are the support assistant of Example Ltd.\n\nFrom the OpenAPI site.\n\nWe open at 9.");
+    assert.deepEqual(requests[0].tools?.map((tool) => tool.name), ["order_status"]);
+    const read = seen.find((s) => s.path === "/chat-settings");
+    assert.ok(read, JSON.stringify(seen.map((s) => s.path)));
+    assert.equal(read.headers.authorization, "Bearer site-secret");
+    assert.equal(read.headers["x-n2n-session"], sessionId);
+    assert.equal(read.headers["x-n2n-channel"], "web");
+    assert.equal(read.headers["x-n2n-locale"], "en");
+    const limited = await send("Again");
+    assert.equal(limited.statusCode, 429);
+    assert.equal(limited.json().message, "Too fast (OpenAPI)");
+  } finally {
+    await service.close();
+    await new Promise<void>((resolve) => site.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });
   }
 });

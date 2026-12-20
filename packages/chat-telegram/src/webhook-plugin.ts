@@ -495,7 +495,10 @@ function createTelegramHandlers(chat: object, telegramSettings: TelegramChatSett
         return;
       }
 
-      const limits = await turnPlugin.settings();
+      const sharedPlace = place ?? session.shared_location ?? undefined;
+      const limits = await turnPlugin.settings(
+        { sessionId: session.id, channel: "telegram", locale: language, ...(sharedPlace ? { place: sharedPlace } : {}) }, lockSignal,
+      );
       const limitMessage = (rejection: Parameters<typeof turnPlugin.limitNotice>[1]) =>
         turnPlugin.limitNotice(language, rejection, limits).message;
 

@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import cors from "@fastify/cors";
 import rateLimit from "@fastify/rate-limit";
 import Fastify, { type FastifyInstance } from "fastify";
-import { createChat, createOpenAiClient, createPhoneRules, type Chat, type ChatLogger, type CustomerChannel, type LlmClient, type ToolProvider } from "@n2ns/chat-core";
+import { createChat, createOpenAiClient, createPhoneRules, type Chat, type ChatLogger, type CustomerChannel, type LlmClient, type ToolProvider, type TurnPlugin } from "@n2ns/chat-core";
 import { createBasicTurnPlugin, createCooldownAlert, createDefaultHandoffPlugin } from "@n2ns/chat-core/helpers";
 import { telegramAlert } from "@n2ns/chat-telegram/alert";
 import { telegramAgent } from "@n2ns/chat-telegram/agent";
@@ -15,6 +15,7 @@ import { createMcpToolProvider, createOpenApiToolProvider } from "@n2ns/chat-too
 import { webChannel } from "@n2ns/chat-web";
 import type { ServiceConfig } from "./config.js";
 import { recordsRoutes } from "./records.js";
+import { siteSettings, siteText, type TurnSettings } from "./site-settings.js";
 import { botTexts, modelAlert, perLocale, staffOverrides } from "./texts.js";
 
 export type Service = {
@@ -27,12 +28,12 @@ export type Service = {
 // What tests replace: the model client and the site's tools.
 export type ServiceOverrides = { llm?: LlmClient; toolProvider?: ToolProvider | null; logger?: boolean };
 
-// The system prompt: the instructions, then each knowledge file.
+// The system prompt: the instructions, the site's instructions of the turn (from its settings tool), then each knowledge file.
 function systemPrompt(config: ServiceConfig) {
-  return [config.assistant.instructions, ...config.assistant.knowledge]
-    .map((path) => readFileSync(path, "utf8").trim())
-    .filter(Boolean)
-    .join("\n\n");
+  const read = (path: string) => readFileSync(path, "utf8").trim();
+  const instructions = read(config.assistant.instructions);
+  const knowledge = config.assistant.knowledge.map(read);
+  return (siteInstructions?: string) => [instructions, siteInstructions, ...knowledge].filter(Boolean).join("\n\n");
 }
 
 // The site's tools: its MCP server, or the operations of its OpenAPI document (fetched at start with the secret).
@@ -56,6 +57,11 @@ export async function createService(config: ServiceConfig, overrides: ServiceOve
   const system = systemPrompt(config);
   const tools: (ToolProvider & { close?(): Promise<void> }) | undefined =
     overrides.toolProvider === null ? undefined : overrides.toolProvider ?? await siteTools(config);
+  // the settings tool is read by the service, never offered to the model
+  const settingsTool = tools ? config.site?.settingsTool : undefined;
+  const modelTools: ToolProvider | undefined = tools && settingsTool
+    ? { list: async (signal) => (await tools.list(signal)).filter((tool) => tool.name !== settingsTool), call: (...args) => tools.call(...args) }
+    : tools;
   const app = Fastify({ trustProxy: config.trustProxy, logger: overrides.logger ?? true });
   const logger: ChatLogger = { error: (e) => app.log.error(e), warn: (m) => app.log.warn(m) };
   const locales = config.languages.map((l) => l.locale);
@@ -70,23 +76,35 @@ export async function createService(config: ServiceConfig, overrides: ServiceOve
     ...(locationAccuracy ? { locationAccuracy } : {}),
   };
 
-  const { utcOffsetMinutes, ...settings } = config.limits;
-  const turn = createBasicTurnPlugin({
-    system,
+  const { utcOffsetMinutes, ...limits } = config.limits;
+  const basic = createBasicTurnPlugin({
+    system: (input) => system((input.settings as TurnSettings).instructions),
     locales,
-    settings,
+    settings: tools && settingsTool
+      ? siteSettings({ tool: settingsTool, provider: tools, limits, locales, warn: (m) => logger.warn(m) })
+      : limits,
     // daily counts restart at the configured midnight
     rateLimit: { timezoneOffsetMs: utcOffsetMinutes * 60_000 },
     text,
     // without a support group there is no handoff: the model gets no handoff tool
     ...(telegram ? {} : { handoffTool: false as const }),
-    ...(tools ? { toolProvider: tools } : {}),
+    ...(modelTools ? { toolProvider: modelTools } : {}),
+    // the texts the site's settings tool gave for the turn replace the configured ones
+    toolError: (input) => siteText(input.settings, input.language, "toolError"),
     ...(config.phone ? { contact: createPhoneRules(config.phone) } : {}),
     // the configured phrases that announce a handoff, per language
     handoffPhrases: Object.fromEntries(config.languages.filter((l) => l.handoffPhrases.length).map((l) => [l.locale, l.handoffPhrases])),
     // a message that shares a location counts toward the daily limit unless the configuration says otherwise
     ...(config.locationCountsTowardDailyLimit ? {} : { countsTowardDailyLimit: ({ place }: { place?: unknown }) => !place }),
   });
+  const turn: TurnPlugin = {
+    ...basic,
+    limitNotice: (locale, rejection, settings) => {
+      const message = siteText(settings, locale, rejection.window === "day" ? "dayLimit" : "minuteLimit");
+      return message ? { code: "chat_rate_limit", message } : basic.limitNotice(locale, rejection, settings);
+    },
+    failureNote: (input) => siteText(input.settings, input.language, "failureNote") ?? basic.failureNote(input),
+  };
 
   const customers: ((chat: Chat) => CustomerChannel)[] = [webChannel({ maxStreamsPerSession: config.web.maxStreamsPerSession })];
   let agent: Parameters<typeof createChat>[0]["agent"];
