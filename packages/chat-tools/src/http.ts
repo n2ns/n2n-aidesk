@@ -132,7 +132,11 @@ export function truncateError(err: unknown, maxChars = MAX_ERROR_CHARS): Error {
   const raw = err instanceof Error ? err.message : String(err);
   const truncated = truncateErrorMessage(raw, maxChars);
   if (err instanceof Error && err.message === truncated) return err;
-  return new Error(truncated);
+  const out = new Error(truncated);
+  // the HTTP status of a transport error (StreamableHTTPError's numeric code) is kept for the caller's log
+  const code = err instanceof Error ? (err as { code?: unknown }).code : undefined;
+  if (typeof code === "number") Object.assign(out, { code });
+  return out;
 }
 
 function getValidator(schema: Record<string, unknown>): { ajv: typeof ajvDraft7; validate: ValidateFunction } {

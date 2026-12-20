@@ -993,7 +993,8 @@ async function mcpSite(tools: string[], answer: (call: SiteCall) => SiteAnswer, 
     }
     if (resources && body.method.startsWith("resources/")) {
       if (resources.fail) {
-        res.writeHead(500).end("resource store down: leak-value");
+        // an error page: long and on several lines
+        res.writeHead(500).end(`<html>\n<body>resource store down: leak-value</body>\n${"x".repeat(400)}</html>`);
         return;
       }
       if (body.method === "resources/list") {
@@ -1715,9 +1716,11 @@ test("the site's resources are read again every refreshMinutes; a failed read ke
 test("the knowledge section: a resource's text is cut at 20,000 characters, the section at 24,000, the lowest-ranked found ones dropped first", async () => {
   const { siteKnowledge } = await import("../dist/site-knowledge.js");
   const read = async (resources: { uri: string; name: string; text: string; meta?: Record<string, unknown> }[]) => {
-    const knowledge = siteKnowledge({ read: async () => resources, refreshMinutes: 60, results: 5, warn: () => {} });
+    let done = false;
+    const knowledge = siteKnowledge({ read: async () => { done = true; return resources; }, refreshMinutes: 60, results: 5, warn: () => {} });
     knowledge.start();
-    await until(() => knowledge.section("anything at all") !== "", "the read");
+    await until(() => done, "the read");
+    await settle();
     knowledge.stop();
     return knowledge;
   };
@@ -1736,6 +1739,18 @@ test("the knowledge section: a resource's text is cut at 20,000 characters, the 
   assert.match(section, /### p\n/);
   assert.match(section, /### f1\n/);
   assert.doesNotMatch(section, /### f[23]\n/);
+
+  // a Latin word written next to Chinese is still a word
+  const mixed = await read([{ uri: "w", name: "w", text: "WiFi password is 1234" }, { uri: "o", name: "o", text: "Other" }]);
+  assert.match(mixed.section("WiFi密码是多少"), /### w\n/);
+
+  // a long refreshMinutes waits that long
+  let reads = 0;
+  const slow = siteKnowledge({ read: async () => { reads++; return []; }, refreshMinutes: 40_000, results: 5, warn: () => {} });
+  slow.start();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  slow.stop();
+  assert.equal(reads, 1);
 
   const huge = await read([
     { uri: "a", name: "a", text: "a".repeat(20_000), meta: pinned },

@@ -15,8 +15,10 @@ const B = 0.75;
 type Entry = { heading: string; text: string; pinned: boolean; terms: Map<string, number>; length: number };
 
 // Scripts written without spaces between words: matched as overlapping pairs of characters.
-const UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Khmer}\p{Script=Thai}\p{Script=Lao}\p{Script=Myanmar}]+/u;
-const TOKEN = new RegExp(`${UNSPACED.source}|[\\p{L}\\p{N}\\p{M}]+`, "gu");
+const UNSPACED_CHAR = "[\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}\\p{Script=Khmer}\\p{Script=Thai}\\p{Script=Lao}\\p{Script=Myanmar}]";
+const UNSPACED = new RegExp(`^${UNSPACED_CHAR}`, "u");
+// a run of an unspaced script, or a word of the other letters and digits (a Latin word next to Chinese stays a word)
+const TOKEN = new RegExp(`${UNSPACED_CHAR}+|(?:(?!${UNSPACED_CHAR})[\\p{L}\\p{N}\\p{M}])+`, "gu");
 
 // The search terms of a text: lowercase words, and pairs of characters of the unspaced scripts (a single character alone).
 export function terms(text: string): string[] {
@@ -66,6 +68,7 @@ export function siteKnowledge(options: {
   let averageLength = 0;
   let last: string | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
+  let minutes = 0;
   let running: Promise<void> | undefined;
   const controller = new AbortController();
 
@@ -125,7 +128,12 @@ export function siteKnowledge(options: {
   return {
     start() {
       refreshOnce();
-      timer = setInterval(refreshOnce, refreshMinutes * 60_000);
+      // counted in minutes: a timer longer than about 24 days would fire at once
+      timer = setInterval(() => {
+        if (++minutes < refreshMinutes) return;
+        minutes = 0;
+        refreshOnce();
+      }, 60_000);
       timer.unref?.();
     },
     stop() {
