@@ -28,6 +28,13 @@ function apiUrlFromScript(script: HTMLScriptElement): string | null {
   }
 }
 
+function nonceFromScript(script: HTMLScriptElement): string | undefined {
+  const explicit = script.getAttribute("data-nonce")?.trim();
+  if (explicit) return explicit;
+  const scriptNonce = (script.nonce || script.getAttribute("nonce"))?.trim();
+  return scriptNonce || undefined;
+}
+
 function optionsFromScript(script: HTMLScriptElement): ChatEmbedOptions | null {
   const apiUrl = apiUrlFromScript(script);
   if (!apiUrl) return null;
@@ -40,6 +47,7 @@ function optionsFromScript(script: HTMLScriptElement): ChatEmbedOptions | null {
   const rawEnableHandoff = script.getAttribute("data-enable-handoff");
   const enableHandoff = rawEnableHandoff === null ? undefined : parseBoolAttr(rawEnableHandoff, true);
   const hidden = parseBoolAttr(script.getAttribute("data-hidden"), false);
+  const nonce = nonceFromScript(script);
   return {
     apiUrl,
     locale,
@@ -48,6 +56,7 @@ function optionsFromScript(script: HTMLScriptElement): ChatEmbedOptions | null {
     ...(phone ? { contact: { phone } } : {}),
     ...(enableLocation !== undefined ? { enableLocation } : {}),
     ...(enableHandoff !== undefined ? { enableHandoff } : {}),
+    ...(nonce ? { nonce } : {}),
     hidden,
   };
 }

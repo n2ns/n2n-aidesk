@@ -96,7 +96,7 @@ One JSON file, given with `--config`. Relative file paths in it are read relativ
 | `listen.host`, `listen.port` (required) | The address the service listens on (port 1–65535), for example `127.0.0.1` and `3000` behind a reverse proxy. |
 | `trustProxy` | Default `false` uses the direct peer. A positive integer trusts that many proxy hops, starting at the service. Use it only with a fixed path that clients cannot shorten. `true` trusts the entire forwarded chain and requires a proxy that overwrites incoming forwarding headers. |
 | `databasePath` (required) | The SQLite file; it and its directory are created when missing. |
-| `origins` (required) | The site origins allowed to call the chat API from a browser, for example `["https://www.example.com"]` (scheme, host and port only). |
+| `origins` (required) | The site origins allowed to call the chat API from a browser, for example `["https://www.example.com"]` (scheme, host and port only). They are the CORS allow-list, and the chat routes (`POST /chat`, `POST /chat/handoff`, `GET /chat/:sessionId/messages`, `GET /chat/:sessionId/events`, `GET /chat/config`) answer HTTP 403 to a request whose `Origin` header is not in the list. A request without an `Origin` header is not checked; `/widget.js`, the Telegram webhook and the records API are not affected. |
 | `model.baseUrl`, `model.apiKey`, `model.model` (required), `model.maxTokens`, `model.extraBody` | An OpenAI-compatible chat completions API (HTTP or HTTPS URL without embedded credentials), its key, the model, the longest reply in tokens (default 800), and fields merged into every request as they are (for example `{ "thinking": { "type": "disabled" } }` for DeepSeek). |
 | `maxConcurrentModelRequests` | The most model requests running at once; the others wait their turn (default 4). |
 | `limits` | `ipDaily` and `sessionDaily` (messages per day per visitor address and per conversation, default 100), `messageMinute` (default 10), `handoffMinute` (default 5), `idleMinutes` (a conversation with staff where nobody wrote for that long goes back to the AI, default 30), and `utcOffsetMinutes`: daily counts restart at midnight of that offset from UTC (for example `420` for UTC+7; default 0). Counters are kept in memory. |
@@ -145,6 +145,8 @@ A complete example:
 ## Adding the chat to a website
 
 Every site adds the chat window with one tag and puts its origin into `origins`; the window reads its settings (`GET /chat/config`) from the service.
+
+A site with a strict Content Security Policy needs the service's host in `script-src` and `connect-src`. The window's styles are attached as a constructed style sheet, which `style-src` without `'unsafe-inline'` allows. In a browser without constructed style sheets the window falls back to a `<style>` element that carries the nonce of the script tag (`<script nonce="…" src="…/widget.js">`, or `data-nonce="…"` on the tag), so give the tag the page's nonce.
 
 - **Laravel**: add the tag to the main Blade layout (for example `resources/views/layouts/app.blade.php`), before `</body>`:
 

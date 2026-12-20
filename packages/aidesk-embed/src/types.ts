@@ -55,6 +55,7 @@ export type ChatEmbedOptions = {
   target?: HTMLElement;
   theme?: Record<string, string>;
   css?: string;
+  nonce?: string;
 };
 
 export type MountedChat = {

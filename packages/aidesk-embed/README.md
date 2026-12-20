@@ -81,6 +81,8 @@ const chat = mount(options);
 
 All widget styles live inside the open Shadow DOM (`[data-n2n-aidesk-host]`) with a fixed `16px` typography base (no `rem` units referencing the host document's `<html>` font-size), so host page CSS does not break the widget and widget styles never leak into the host page.
 
+The styles are attached to the shadow root as a constructed style sheet (`adoptedStyleSheets`), which a Content Security Policy without `'unsafe-inline'` in `style-src` allows. Where the browser has no constructed style sheets, a `<style>` element inside the shadow root is used instead and carries a nonce: the `data-nonce` attribute of the script tag, else the script tag's own `nonce`, or the `nonce` option of `mount(options)` and `update(options)`.
+
 ## Building and Testing
 
 Run from the root of the [n2n-aidesk repository](https://github.com/n2ns/n2n-aidesk) after `npm ci`:

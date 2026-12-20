@@ -18,6 +18,14 @@ async function settle() {
   }
 }
 
+// The shadow root's CSS, however it was attached: an adopted style sheet (the default) or the fallback <style>.
+// Whitespace is removed, so the text reads the same from either source.
+function shadowCss(root: ShadowRoot): string {
+  const inline = root.querySelector("style")?.textContent;
+  const text = inline ?? root.adoptedStyleSheets.flatMap((sheet) => [...sheet.cssRules].map((rule) => rule.cssText)).join("\n");
+  return text.replace(/\s+/g, "");
+}
+
 function executeBundle() {
   vm.runInThisContext(bundleCode, { filename: "aidesk-embed.js" });
 }
@@ -65,9 +73,9 @@ test("auto-mounts from script data-api-url and data-locale inside an isolated Sh
   // Verify styles live strictly inside Shadow DOM and never leak into the host page.
   assert.equal(document.head.querySelectorAll("style").length, 0, "no <style> should be added to document.head");
   assert.equal(document.body.querySelectorAll("style").length, 0, "no <style> should be added to document.body");
-  const shadowStyle = host.shadowRoot.querySelector("style");
-  assert.ok(shadowStyle?.textContent?.includes(".chat-panel"), "widget CSS should live inside Shadow DOM");
-  assert.ok(shadowStyle?.textContent?.includes(":host{all:initial"), "shadow host should isolate inherited styles");
+  const shadowStyle = shadowCss(host.shadowRoot);
+  assert.ok(shadowStyle.includes(".chat-panel"), "widget CSS should live inside Shadow DOM");
+  assert.ok(shadowStyle.includes(":host{all:initial"), "shadow host should isolate inherited styles");
 
   // Verify rendered widget inside Shadow DOM uses data-* attributes.
   assert.equal(host.shadowRoot.querySelector("#chat-title")?.textContent, "嵌入客服");
@@ -97,7 +105,7 @@ test("manual window.N2nAidesk.mount supports theme, update, interaction, and cle
 
   assert.equal(handle.host.parentElement, customTarget);
   assert.equal(document.head.querySelectorAll("style").length, 0);
-  const styleText = handle.shadowRoot.querySelector("style")?.textContent ?? "";
+  const styleText = shadowCss(handle.shadowRoot);
   assert.ok(styleText.includes("--chat-accent:#2563eb;"), "theme variables should be scoped to :host inside Shadow DOM");
   assert.equal(handle.shadowRoot.querySelector("#chat-title")?.textContent, "Manual Bot");
 
@@ -136,7 +144,7 @@ test("rejects CSS injection in theme keys/values and ships self-contained declar
   });
   await settle();
 
-  const styleText = handle.shadowRoot.querySelector("style")?.textContent ?? "";
+  const styleText = shadowCss(handle.shadowRoot);
   assert.ok(styleText.includes("--chat-accent:#0f766e;"));
   assert.ok(!styleText.includes("display:none!important"), "malicious theme key must be dropped");
   assert.ok(!styleText.includes("/* comment"), "theme value with CSS comment must be dropped");
@@ -268,7 +276,7 @@ test("isolates typography from host html root font-size by avoiding rem units in
   });
   await settle();
 
-  const styleText = handle.shadowRoot.querySelector("style")?.textContent ?? "";
+  const styleText = shadowCss(handle.shadowRoot);
   assert.ok(styleText.includes("font-size:16px"), "shadow :host should declare a fixed 16px base font-size");
   assert.doesNotMatch(styleText, /(?:^|[^\w-])\d*\.?\d+rem\b/i, "shadow stylesheet must not rely on host root rem units");
   handle.unmount();
@@ -537,4 +545,88 @@ test("data-enable-location follows /chat/config when omitted and overrides it wh
   assert.equal(await runAuto({}, false), false, "omitted data-enable-location follows server false");
   assert.equal(await runAuto({ "data-enable-location": "false" }, true), false, "explicit false overrides server true");
   assert.equal(await runAuto({ "data-enable-location": "true" }, false), true, "explicit true overrides server false");
+});
+
+test("mounts styles through adoptedStyleSheets without injecting an inline <style> when supported", async () => {
+  executeBundle();
+  await settle();
+
+  const handle = window.N2nAidesk!.mount({
+    apiUrl: "https://api.example.com",
+    locale: "en",
+    theme: { "--chat-accent": "#2563eb" },
+  });
+  await settle();
+
+  try {
+    assert.equal(handle.shadowRoot.querySelectorAll("style").length, 0, "must not inject inline <style> when adoptedStyleSheets is supported");
+    assert.equal(handle.shadowRoot.adoptedStyleSheets.length, 1);
+    const initialRules = [...handle.shadowRoot.adoptedStyleSheets[0].cssRules].map((r) => r.cssText).join("\n");
+    assert.ok(initialRules.includes(".chat-panel"));
+    assert.ok(initialRules.includes("#2563eb"));
+
+    handle.update({ theme: { "--chat-accent": "#dc2626" } });
+    await settle();
+    assert.equal(handle.shadowRoot.querySelectorAll("style").length, 0);
+    assert.equal(handle.shadowRoot.adoptedStyleSheets.length, 1);
+    const updatedRules = [...handle.shadowRoot.adoptedStyleSheets[0].cssRules].map((r) => r.cssText).join("\n");
+    assert.ok(updatedRules.includes("#dc2626"));
+  } finally {
+    handle.unmount();
+  }
+});
+
+test("falls back to a <style> element carrying the script or explicit nonce when adoptedStyleSheets is unavailable", async () => {
+  const originalCSSStyleSheet = globalThis.CSSStyleSheet;
+  (globalThis as Record<string, unknown>).CSSStyleSheet = undefined;
+  try {
+    // 1. Auto-mount inherits the <script nonce="..."> value.
+    const script1 = document.createElement("script");
+    script1.setAttribute("data-api-url", "https://api.example.com");
+    script1.setAttribute("nonce", "script-nonce-1");
+    document.body.append(script1);
+    executeBundle();
+    await settle();
+
+    const host1 = document.body.querySelector("[data-n2n-aidesk-host]");
+    const style1 = host1?.shadowRoot?.querySelector("style");
+    assert.ok(style1, "must fall back to <style> when CSSStyleSheet is unavailable");
+    assert.equal(style1.getAttribute("nonce"), "script-nonce-1");
+    window.N2nAidesk?.auto?.unmount();
+
+    // 2. Explicit data-nonce overrides script nonce.
+    document.body.innerHTML = "";
+    Reflect.deleteProperty(window, "N2nAidesk");
+    delete (globalThis as Record<PropertyKey, unknown>)[stateSym];
+    const script2 = document.createElement("script");
+    script2.setAttribute("data-api-url", "https://api.example.com");
+    script2.setAttribute("nonce", "script-nonce-1");
+    script2.setAttribute("data-nonce", "explicit-data-nonce");
+    document.body.append(script2);
+    executeBundle();
+    await settle();
+
+    const host2 = document.body.querySelector("[data-n2n-aidesk-host]");
+    const style2 = host2?.shadowRoot?.querySelector("style");
+    assert.ok(style2);
+    assert.equal(style2.getAttribute("nonce"), "explicit-data-nonce");
+    window.N2nAidesk?.auto?.unmount();
+
+    // 3. Manual mount({ nonce }) sets and updates the fallback <style> nonce.
+    const handle = window.N2nAidesk!.mount({
+      apiUrl: "https://api.example.com",
+      nonce: "mount-nonce-2",
+    } as ChatEmbedOptions);
+    await settle();
+    const style3 = handle.shadowRoot.querySelector("style");
+    assert.ok(style3);
+    assert.equal(style3.getAttribute("nonce"), "mount-nonce-2");
+    handle.update({ theme: { "--chat-accent": "#16a34a" }, nonce: "mount-nonce-3" } as Partial<ChatEmbedOptions>);
+    await settle();
+    assert.equal(style3.getAttribute("nonce"), "mount-nonce-3");
+    assert.ok(style3.textContent?.includes("#16a34a"));
+    handle.unmount();
+  } finally {
+    (globalThis as Record<string, unknown>).CSSStyleSheet = originalCSSStyleSheet;
+  }
 });

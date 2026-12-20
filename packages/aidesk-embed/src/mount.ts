@@ -22,8 +22,37 @@ function buildThemeCss(theme?: Record<string, string>): string {
 }
 
 function toWidgetProps(options: ChatEmbedOptions): ChatWidgetProps {
-  const { target: _target, theme: _theme, css: _css, ...widgetProps } = options;
+  const { target: _target, theme: _theme, css: _css, nonce: _nonce, ...widgetProps } = options;
   return widgetProps;
+}
+
+function normalizeNonce(nonce?: string): string | undefined {
+  const trimmed = nonce?.trim();
+  return trimmed || undefined;
+}
+
+function applyNonce(styleEl: HTMLStyleElement, nonce?: string) {
+  const normalized = normalizeNonce(nonce);
+  if (normalized) {
+    styleEl.nonce = normalized;
+    styleEl.setAttribute("nonce", normalized);
+  } else {
+    styleEl.nonce = "";
+    styleEl.removeAttribute("nonce");
+  }
+}
+
+function attachAdoptedSheet(shadowRoot: ShadowRoot, cssText: string): CSSStyleSheet | null {
+  if (typeof CSSStyleSheet === "undefined" || !("adoptedStyleSheets" in shadowRoot)) return null;
+  try {
+    const sheet = new CSSStyleSheet();
+    if (typeof sheet.replaceSync !== "function") return null;
+    sheet.replaceSync(cssText);
+    shadowRoot.adoptedStyleSheets = [...shadowRoot.adoptedStyleSheets, sheet];
+    return sheet;
+  } catch {
+    return null;
+  }
 }
 
 function composeShadowCss(theme?: Record<string, string>, extraCss?: string): string {
@@ -64,11 +93,19 @@ export function mount(options: ChatEmbedOptions): MountedChat {
   host.setAttribute("data-n2n-aidesk-host", "");
   const shadowRoot = host.attachShadow({ mode: "open" });
 
-  const styleEl = document.createElement("style");
-  styleEl.textContent = composeShadowCss(currentOptions.theme, currentOptions.css);
+  const initialCss = composeShadowCss(currentOptions.theme, currentOptions.css);
+  const adoptedSheet = attachAdoptedSheet(shadowRoot, initialCss);
+  let styleEl: HTMLStyleElement | null = null;
   const mountNode = document.createElement("div");
   mountNode.className = "n2n-aidesk-root";
-  shadowRoot.append(styleEl, mountNode);
+  if (adoptedSheet) {
+    shadowRoot.append(mountNode);
+  } else {
+    styleEl = document.createElement("style");
+    applyNonce(styleEl, currentOptions.nonce);
+    styleEl.textContent = initialCss;
+    shadowRoot.append(styleEl, mountNode);
+  }
   let root: Root | null = null;
   state.activeStorageKeys.add(activeKey);
   try {
@@ -102,7 +139,13 @@ export function mount(options: ChatEmbedOptions): MountedChat {
         activeKey = nextKey;
       }
       currentOptions = updated;
-      styleEl.textContent = composeShadowCss(currentOptions.theme, currentOptions.css);
+      const nextCss = composeShadowCss(currentOptions.theme, currentOptions.css);
+      if (adoptedSheet) {
+        adoptedSheet.replaceSync(nextCss);
+      } else if (styleEl) {
+        applyNonce(styleEl, currentOptions.nonce);
+        styleEl.textContent = nextCss;
+      }
       root.render(createElement(ChatWidget, toWidgetProps(currentOptions)));
     },
     unmount() {
