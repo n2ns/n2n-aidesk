@@ -6,9 +6,8 @@ The standalone n2n-aidesk service: one Node.js process per website, started with
 
 A website does not install or assemble the packages: it runs the n2n-aidesk service, the application in [`service/`](../service), next to it, and adds one script tag to its pages. The site's own backend can be any framework or language; it talks to the service only over HTTP. The sections below describe every step and every configuration field.
 
-1. **Build the release** on a machine with this repository and Node.js 24 or later: `npm ci && npm run package -w service` writes `release/n2n-aidesk-service-<version>.tar.gz`, the compiled service with its production dependencies.
-2. **Install it on the server**: unpack it (for example under `/opt`); the server needs Node.js 24 or later and nothing else (no `npm install`, no build, no database server).
-3. **Write its configuration**, one JSON file: the address to listen on, the SQLite file, the site's origins, the model API, the assistant's instructions and knowledge files, the site's languages, and optionally the site's tools (`site`) and the Telegram support group (`telegram`):
+1. **Install it on the server** from npm, by version: `npm install @n2ns/aidesk-service@<version>` in a directory of its own. The server needs Node.js 24 or later and nothing else (no build, no database server).
+2. **Write its configuration**, one JSON file: the address to listen on, the SQLite file, the site's origins, the model API, the assistant's instructions and knowledge files, the site's languages, and optionally the site's tools (`site`) and the Telegram support group (`telegram`):
 
    ```json
    {
@@ -25,9 +24,9 @@ A website does not install or assemble the packages: it runs the n2n-aidesk serv
    ```
 
    The file holds secrets: make it readable by the service user only.
-4. **Start it** with the system's process manager: `node /opt/n2n-aidesk/service/dist/main.js --config /etc/n2n-aidesk/config.json`. The database and its schema are created on the first start. Run one process per site.
-5. **Put it behind HTTPS** with a reverse proxy, for example as `chat.example.com` (response buffering off for the SSE path `GET /chat/:sessionId/events`). Keep session IDs out of proxy logs.
-6. **Add the chat window** to every page of the site, whatever its framework, with one tag before `</body>`:
+3. **Start it** with the system's process manager: `node /opt/n2n-aidesk/node_modules/@n2ns/aidesk-service/dist/main.js --config /etc/n2n-aidesk/config.json`. The database and its schema are created on the first start. Run one process per site.
+4. **Put it behind HTTPS** with a reverse proxy, for example as `chat.example.com` (response buffering off for the SSE path `GET /chat/:sessionId/events`). Keep session IDs out of proxy logs.
+5. **Add the chat window** to every page of the site, whatever its framework, with one tag before `</body>`:
 
    ```html
    <script src="https://chat.example.com/widget.js" defer></script>
@@ -45,47 +44,41 @@ For a runnable local demo of the chat window with a fake model (no API keys requ
 
 ## Steps
 
-1. **Build the release** on a build machine with this repository (Node.js 24 or later, access to the npm registry):
+1. **Install it on the server** from npm (Node.js 24 or later), for example under `/opt/n2n-aidesk`, pinned to one version:
 
    ```bash
-   npm ci
-   npm run package -w service   # release/n2n-aidesk-service-<version>.tar.gz
+   mkdir -p /opt/n2n-aidesk && cd /opt/n2n-aidesk
+   echo '{"private": true}' > package.json
+   npm install --omit=dev --save-exact @n2ns/aidesk-service@<version>
    ```
 
-   The package includes the compiled code, production dependencies installed with `npm ci` from the repository lock, the local archives in `.packs/` referenced by its own lock file, and this document and the [Site integration](./integration.md) one (their links to the rest of the repository go to GitHub); the server needs Node.js 24 or later and nothing else (no `npm install`, no build).
+   This installs the service and the `@n2ns/aidesk-*` packages of the same release. Keep `package.json` and `package-lock.json`: `npm ci` there installs exactly the same again. To upgrade, change the version and install again. Every release of the packages and the service has the same version number and is published from the repository's `v<version>` tag by GitHub Actions, with provenance.
 
-2. **Install it on the server**, for example under `/opt/n2n-aidesk`, as a user of its own:
+2. **Write the configuration** (see [Configuration](#configuration)), for example `/etc/n2n-aidesk/config.json` with the instructions and knowledge files next to it. The file holds secrets (the model key, the site secret, the admin token, the bot token): make it readable by the service user only, for example `chown n2n-aidesk /etc/n2n-aidesk/config.json && chmod 600 /etc/n2n-aidesk/config.json`.
 
-   ```bash
-   tar -xzf n2n-aidesk-service-<version>.tar.gz -C /opt
-   ln -sfn /opt/n2n-aidesk-service-<version> /opt/n2n-aidesk
-   ```
-
-3. **Write the configuration** (see [Configuration](#configuration)), for example `/etc/n2n-aidesk/config.json` with the instructions and knowledge files next to it. The file holds secrets (the model key, the site secret, the admin token, the bot token): make it readable by the service user only, for example `chown n2n-aidesk /etc/n2n-aidesk/config.json && chmod 600 /etc/n2n-aidesk/config.json`.
-
-4. **Start it** with the system's process manager (for example a systemd service running as the service user):
+3. **Start it** with the system's process manager (for example a systemd service running as the service user):
 
    ```bash
-   node /opt/n2n-aidesk/service/dist/main.js --config /etc/n2n-aidesk/config.json
+   node /opt/n2n-aidesk/node_modules/@n2ns/aidesk-service/dist/main.js --config /etc/n2n-aidesk/config.json
    ```
 
    The schema of the SQLite file is created or upgraded at start. The service logs JSON lines to stdout. Request logs use route templates because the session ID grants access to the conversation. It stops on `SIGTERM` (or `SIGINT`): it stops taking requests, finishes the work in flight, closes the database and the connection to the site. Run one process per site and database file.
 
-5. **Put it behind HTTPS**: a reverse proxy (nginx, Caddy, …) forwards a host name such as `chat.example.com` to `listen`; with exactly one trusted proxy and no direct access, set `trustProxy: 1` so rate limits use the visitor address supplied by that proxy. SSE (`GET /chat/:sessionId/events`) needs response buffering off for that path. Omit raw request URLs from proxy logs for chat and admin routes to keep session IDs private.
+4. **Put it behind HTTPS**: a reverse proxy (nginx, Caddy, …) forwards a host name such as `chat.example.com` to `listen`; with exactly one trusted proxy and no direct access, set `trustProxy: 1` so rate limits use the visitor address supplied by that proxy. SSE (`GET /chat/:sessionId/events`) needs response buffering off for that path. Omit raw request URLs from proxy logs for chat and admin routes to keep session IDs private.
 
-6. **Telegram** (optional): create the bot, add it as an admin of a supergroup with topics enabled, and point the bot's webhook at the service with the configured secret:
+5. **Telegram** (optional): create the bot, add it as an admin of a supergroup with topics enabled, and point the bot's webhook at the service with the configured secret:
 
    ```bash
    curl "https://api.telegram.org/bot<botToken>/setWebhook" -d url=https://chat.example.com/telegram/webhook -d secret_token=<webhookSecret>
    ```
 
-7. **Backups**: `backup` copies the database with SQLite's online backup while the service runs (never copy the live file). For example, a daily cron entry of the service user:
+6. **Backups**: `backup` copies the database with SQLite's online backup while the service runs (never copy the live file). For example, a daily cron entry of the service user:
 
    ```cron
-   15 3 * * * node /opt/n2n-aidesk/service/dist/main.js backup /var/backups/n2n-aidesk/chat-$(date +\%F).db --config /etc/n2n-aidesk/config.json
+   15 3 * * * node /opt/n2n-aidesk/node_modules/@n2ns/aidesk-service/dist/main.js backup /var/backups/n2n-aidesk/chat-$(date +\%F).db --config /etc/n2n-aidesk/config.json
    ```
 
-To upgrade, install the new release next to the old one, switch the link and restart the service.
+To upgrade, install the new version (`npm install --omit=dev --save-exact @n2ns/aidesk-service@<version>` in the install directory) and restart the service.
 
 ## Configuration
 

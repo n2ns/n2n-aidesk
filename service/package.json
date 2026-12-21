@@ -1,9 +1,22 @@
 {
   "name": "@n2ns/aidesk-service",
   "version": "0.1.1",
-  "private": true,
   "description": "The n2n-aidesk service: one process per website, serving the chat window, the chat API and the optional Telegram support group from one configuration file.",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/n2ns/n2n-aidesk.git",
+    "directory": "service"
+  },
+  "homepage": "https://github.com/n2ns/n2n-aidesk/blob/main/docs/deployment.md",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "engines": {
     "node": ">=24"
   },
@@ -11,8 +24,7 @@
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json",
-    "test": "node --test --test-force-exit \"test/*.test.ts\"",
-    "package": "node scripts/package.mjs"
+    "test": "node --test --test-force-exit \"test/*.test.ts\""
   },
   "dependencies": {
     "@fastify/cors": "^11.4.3",

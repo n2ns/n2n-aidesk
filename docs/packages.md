@@ -11,7 +11,7 @@
 | `@n2ns/aidesk-widget` | [`packages/aidesk-widget`](../packages/aidesk-widget) | Framework-agnostic React chat widget (`ChatWidget`) with built-in `en`/`zh` texts and overridable CSS variables (`styles.css`) targeting the `@n2ns/aidesk-web` routes | Peer: `react` (`^19.0.0`), `react-dom` (`^19.0.0`) |
 | `@n2ns/aidesk-embed` | [`packages/aidesk-embed`](../packages/aidesk-embed) | One `<script>` file that mounts the widget in a Shadow DOM on any page, React bundled in | none at runtime |
 
-The service a website runs is the application in [`service/`](../service): [Deployment](./deployment.md) describes how to build the release, deploy it, configure it and add the chat to a site.
+The service a website runs is the application in [`service/`](../service): it is published on npm as `@n2ns/aidesk-service`, with the same version number as the packages. [Deployment](./deployment.md) describes how to install it, configure it and add the chat to a site.
 
 ## Using them in your own server
 

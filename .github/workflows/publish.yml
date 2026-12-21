@@ -29,10 +29,18 @@ jobs:
             echo "::error::$GITHUB_REF_TYPE $GITHUB_REF_NAME is not a tag"
             exit 1
           fi
-          for pkg in aidesk-core aidesk-tools aidesk-web aidesk-telegram aidesk-widget aidesk-embed; do
-            version=$(node -p "require('./packages/$pkg/package.json').version")
+          for dir in packages/aidesk-core packages/aidesk-tools packages/aidesk-web packages/aidesk-telegram packages/aidesk-widget packages/aidesk-embed service; do
+            version=$(node -p "require('./$dir/package.json').version")
             if [ "$GITHUB_REF_NAME" != "v$version" ]; then
-              echo "::error::tag $GITHUB_REF_NAME is not v$version of packages/$pkg"
+              echo "::error::tag $GITHUB_REF_NAME is not v$version of $dir"
+              exit 1
+            fi
+          done
+          # the service installs the packages of the same release from npm
+          for pkg in aidesk-core aidesk-tools aidesk-web aidesk-telegram aidesk-embed; do
+            range=$(node -p "require('./service/package.json').dependencies['@n2ns/$pkg']")
+            if [ "$range" != "^${GITHUB_REF_NAME#v}" ]; then
+              echo "::error::@n2ns/aidesk-service depends on @n2ns/$pkg $range, not ^${GITHUB_REF_NAME#v}"
               exit 1
             fi
           done
@@ -67,11 +75,12 @@ jobs:
       # A rerun after a later package failed skips the versions already on npm.
       - name: Publish packages
         run: |
-          for pkg in aidesk-core aidesk-tools aidesk-web aidesk-telegram aidesk-widget aidesk-embed; do
-            spec=$(node -p "const p = require('./packages/$pkg/package.json'); p.name + '@' + p.version")
+          # the service last: it depends on the packages before it
+          for dir in packages/aidesk-core packages/aidesk-tools packages/aidesk-web packages/aidesk-telegram packages/aidesk-widget packages/aidesk-embed service; do
+            spec=$(node -p "const p = require('./$dir/package.json'); p.name + '@' + p.version")
             if npm view "$spec" version > /dev/null 2>&1; then
               echo "$spec is already published"
               continue
             fi
-            npm publish -w "packages/$pkg" --access public
+            npm publish -w "$dir" --access public
           done

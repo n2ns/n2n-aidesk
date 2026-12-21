@@ -20,7 +20,7 @@ n2n-aidesk provides online AI customer support for websites.
 
 ## How it is built
 
-- **The service** ([`service/`](./service)): one Node.js process per website, started with one configuration file. It serves the chat window and its API, keeps the conversations in one SQLite file on its own disk (no database server or Redis), and reaches the site and the support group over HTTP.
+- **The service** ([`service/`](./service), on npm as `@n2ns/aidesk-service`): one Node.js process per website, installed with npm by version and started with one configuration file. It serves the chat window and its API, keeps the conversations in one SQLite file on its own disk (no database server or Redis), and reaches the site and the support group over HTTP.
 - **The chat window**: one script tag (`/widget.js` of the service) on every page of the site, whatever its framework; React sites may use the React component instead.
 - **The packages** (`@n2ns/aidesk-core`, `-tools`, `-web`, `-telegram`, `-widget`, `-embed`) the service is built from, also published on npm for those who write their own server.
 
