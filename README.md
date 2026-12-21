@@ -18,11 +18,14 @@ n2n-aidesk provides online AI customer support for websites.
 - **Human handoff**: with a Telegram support group, a conversation goes to staff in a forum topic when the visitor asks for a person or the AI cannot help; staff answer there and give it back to the AI. Optionally, visitors can also chat with the Telegram bot privately.
 - **Records and events**: the site's admin pages can read the conversations, and the site can receive events when a conversation starts and when a handoff starts or ends.
 
-## How it is built
+## Two ways to use it
 
-- **The service** ([`service/`](./service), on npm as `@n2ns/aidesk-service`): one Node.js process per website, installed with npm by version and started with one configuration file. It serves the chat window and its API, keeps the conversations in one SQLite file on its own disk (no database server or Redis), and reaches the site and the support group over HTTP.
-- **The chat window**: one script tag (`/widget.js` of the service) on every page of the site, whatever its framework; React sites may use the React component instead.
-- **The packages** (`@n2ns/aidesk-core`, `-tools`, `-web`, `-telegram`, `-widget`, `-embed`) the service is built from, also published on npm for those who write their own server.
+- **Run the service** (what a website normally does): `@n2ns/aidesk-service` on npm ([`service/`](./service)), one Node.js process per website, installed with npm by version and started with one configuration file. It serves the chat window and its API, keeps the conversations in one SQLite file on its own disk (no database server or Redis), and reaches the site and the support group over HTTP. See [Deployment](./docs/deployment.md).
+- **Build your own Node.js server from the packages** the service is made of: `@n2ns/aidesk-core`, `-tools`, `-web`, `-telegram`, `-widget`, `-embed` on npm, for those who need to assemble the parts themselves. See [Using the packages directly](./docs/packages.md).
+
+The service and the packages are released together under one version number.
+
+The chat window goes on the site's pages in one of two ways: one script tag loading `/widget.js` from the service, whatever the site's framework, or, on React sites, the `ChatWidget` component of `@n2ns/aidesk-widget` pointed at the service.
 
 ## Which sites it fits
 
@@ -30,7 +33,7 @@ Any website that wants AI customer support with an optional handoff to staff: it
 
 ## Documentation
 
-- [Deployment](./docs/deployment.md): building the release, installing, the configuration, starting, HTTPS, Telegram, adding the chat window to a site.
+- [Deployment](./docs/deployment.md): installing the service from npm, the configuration, starting, HTTPS, Telegram, backups, adding the chat window to a site.
 - [Site integration](./docs/integration.md): the site's tools over MCP or OpenAPI (with Next.js and Laravel), site settings, site knowledge, turn tools, events, the records API.
 - [Using the packages directly](./docs/packages.md): the packages and how to assemble a server from them.
 - [Development](./docs/development.md): building, testing and releasing.
