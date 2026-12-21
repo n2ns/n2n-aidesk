@@ -1,6 +1,6 @@
 # n2n-aidesk
 
-Version `0.1.0`. Licensed under [Apache-2.0](./LICENSE).
+Version `0.1.1`. Licensed under [Apache-2.0](./LICENSE).
 
 ## Goal
 

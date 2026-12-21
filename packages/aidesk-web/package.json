@@ -1,6 +1,6 @@
 {
   "name": "@n2ns/aidesk-web",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "The web customer channel of n2n-aidesk: chat HTTP routes, the SSE stream and web presence for Fastify.",
   "license": "Apache-2.0",
   "repository": {
@@ -36,7 +36,7 @@
     "test": "node --test --test-force-exit \"test/*.test.ts\""
   },
   "dependencies": {
-    "@n2ns/aidesk-core": "^0.1.0"
+    "@n2ns/aidesk-core": "^0.1.1"
   },
   "peerDependencies": {
     "fastify": "^5.0.0"

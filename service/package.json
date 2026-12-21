@@ -1,6 +1,6 @@
 {
   "name": "@n2ns/aidesk-service",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "The n2n-aidesk service: one process per website, serving the chat window, the chat API and the optional Telegram support group from one configuration file.",
   "license": "Apache-2.0",
@@ -17,11 +17,11 @@
   "dependencies": {
     "@fastify/cors": "^11.4.3",
     "@fastify/rate-limit": "^11.3.0",
-    "@n2ns/aidesk-core": "^0.1.0",
-    "@n2ns/aidesk-embed": "^0.1.0",
-    "@n2ns/aidesk-telegram": "^0.1.0",
-    "@n2ns/aidesk-tools": "^0.1.0",
-    "@n2ns/aidesk-web": "^0.1.0",
+    "@n2ns/aidesk-core": "^0.1.1",
+    "@n2ns/aidesk-embed": "^0.1.1",
+    "@n2ns/aidesk-telegram": "^0.1.1",
+    "@n2ns/aidesk-tools": "^0.1.1",
+    "@n2ns/aidesk-web": "^0.1.1",
     "fastify": "^5.12.8"
   },
   "devDependencies": {
