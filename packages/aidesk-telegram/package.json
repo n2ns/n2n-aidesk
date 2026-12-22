@@ -1,6 +1,6 @@
 {
   "name": "@n2ns/aidesk-telegram",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Telegram staff-desk (forum topics), customer bot, shared webhook, and alert channels for n2n-aidesk.",
   "license": "Apache-2.0",
   "repository": {
@@ -59,13 +59,13 @@
     "test": "node --test --test-force-exit \"test/*.test.ts\""
   },
   "dependencies": {
-    "@n2ns/aidesk-core": "^0.1.1"
+    "@n2ns/aidesk-core": "^0.1.2"
   },
   "peerDependencies": {
     "fastify": "^5.0.0"
   },
   "devDependencies": {
-    "@n2ns/aidesk-web": "^0.1.1",
+    "@n2ns/aidesk-web": "^0.1.2",
     "@types/node": "^26.6.12",
     "fastify": "5.12.10",
     "typescript": "^7.0.2"

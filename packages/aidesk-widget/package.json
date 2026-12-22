@@ -1,6 +1,6 @@
 {
   "name": "@n2ns/aidesk-widget",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Framework-agnostic React chat widget for n2n-aidesk with built-in en/zh presets and CSS custom properties.",
   "license": "Apache-2.0",
   "repository": {

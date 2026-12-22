@@ -1,6 +1,6 @@
 {
   "name": "@n2ns/aidesk-tools",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Site business-logic tool providers for n2n-aidesk: MCP (Streamable HTTP) client and OpenAPI HTTP tool adapter.",
   "license": "Apache-2.0",
   "repository": {
@@ -37,7 +37,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",
-    "@n2ns/aidesk-core": "^0.1.1",
+    "@n2ns/aidesk-core": "^0.1.2",
     "ajv": "^8.20.0"
   },
   "devDependencies": {
