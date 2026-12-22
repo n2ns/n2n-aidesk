@@ -252,6 +252,7 @@ export function createWebPresence(ctx: ChatContext, channelId: string) {
 
   // Retries away/back posts that failed and away_notice writes that failed after their post.
   async function retryPendingOnce(runGen: number) {
+    if (!ctx.agent) return;
     const { staff } = ctx.handoff;
     for (const sessionId of [...pendingWrite.keys()]) {
       if (runGen !== generation) break;

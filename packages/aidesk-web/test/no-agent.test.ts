@@ -109,3 +109,23 @@ test("a chat without an agent channel never asks for contact or leaves a pending
     database.remove();
   }
 });
+
+test("the presence sweep of a chat without an agent channel logs no error", async (t) => {
+  const database = tempDatabase();
+  const errors: unknown[] = [];
+  const chat = createChat({
+    databasePath: database.path, llm, turn: turnPlugin(), customers: [webChannel()],
+    logger: { error: (e) => { errors.push(e); }, warn: () => {} },
+  });
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  try {
+    await chat.start();
+    t.mock.timers.tick(60_000);
+    for (let i = 0; i < 30; i++) await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(errors, []);
+  } finally {
+    await chat.stop();
+    t.mock.timers.reset();
+    database.remove();
+  }
+});
