@@ -163,6 +163,17 @@ test("createScriptLanguageDetector preserves ja or zh on Han-only text when both
   assert.equal(regional("电话号码", "zh-CN"), "zh-CN");
 });
 
+test("createScriptLanguageDetector reads English prose that cites a foreign name as English", () => {
+  const detect = createScriptLanguageDetector(["en", "zh", "km"]);
+  assert.equal(detect("Can I get internet at Morgan EnMaison (摩根天御)?", "en"), "en");
+  assert.equal(detect("Can I get internet at Morgan EnMaison (摩根天御)?", "zh"), "en");
+  assert.equal(detect("How much is the internet at 摩根天御?", "en"), "en");
+  assert.equal(detect("摩根天御（Morgan EnMaison）能装吗？", "en"), "zh");
+  assert.equal(detect("free google and facebook acceleration service 是什么意思？", "zh"), "zh");
+  assert.equal(detect("ABA（可以用吗）", "en"), "zh");
+  assert.equal(createScriptLanguageDetector(["zh", "km"])("Is it at 摩根天御?", "km"), "zh");
+});
+
 test("inLanguage verifies prose script while ignoring URLs, quotes, and embedded names", () => {
   assert.equal(inLanguage("We are open from 9am to 6pm. See https://example.com/zh", "en"), true);
   assert.equal(inLanguage("Our office near 东京塔 is open today.", "en"), true);

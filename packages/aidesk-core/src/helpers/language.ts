@@ -58,6 +58,8 @@ const ENGLISH_STOP_WORDS =
 
 export const URLS_AND_EMAILS = /https?:\/\/[^\s。！？។]+|[\w.+-]+@[\w.-]+\.[a-z]+/gi;
 
+const BRACKETED_AND_QUOTED = /\([^()]*\)|（[^（）]*）|“[^”]*”|"[^"]*"|«[^»]*»|「[^」]*」|‘[^’]*’/g;
+
 function baseTag(locale: string): string {
   return locale.toLowerCase().split(/[-_]/)[0];
 }
@@ -69,6 +71,16 @@ function scriptRegexFor(locale: string, customScripts?: Record<string, RegExp>):
 function testRegex(regex: RegExp, input: string): boolean {
   regex.lastIndex = 0;
   return regex.test(input);
+}
+
+// English prose that cites a name in another script: "How much is the internet at 摩根天御?". A name in brackets or
+// quotes never counts; one inside the prose does not either, unless the conversation is in that script already, where
+// the English words may be the quoted part.
+function isEnglishCitingName(text: string, fallbackScript: RegExp | undefined): boolean {
+  const prose = text.replace(BRACKETED_AND_QUOTED, " ");
+  const names = prose.match(ANY_NON_LATIN) ?? [];
+  if (names.length > 1 || (names[0] && fallbackScript && testRegex(fallbackScript, names[0]))) return false;
+  return (prose.match(/\b[a-z]{2,}\b/g) ?? []).length >= 2 && ENGLISH_STOP_WORDS.test(prose);
 }
 
 // Creates a Unicode-script language detector constrained strictly to the site's configured locales.
@@ -90,11 +102,13 @@ export function createScriptLanguageDetector(
       return 0;
     });
   const latinLocales = locales.filter((locale) => scriptRegexFor(locale, customScripts) === undefined);
+  const english = latinLocales.find((locale) => baseTag(locale) === "en");
 
   return (text: string, fallbackLocale: string): string => {
     const safeFallback = locales.includes(fallbackLocale) ? fallbackLocale : locales[0];
     const matchedNonLatin = orderedNonLatin.filter((locale) => testRegex(scriptRegexFor(locale, customScripts)!, text));
     if (matchedNonLatin.length > 0) {
+      if (english && isEnglishCitingName(text, scriptRegexFor(safeFallback, customScripts))) return english;
       // Distinctive kana overrides a Chinese fallback, while shared scripts (e.g. ru/uk, ar/fa) keep fallbackLocale.
       const hasDistinctKana = matchedNonLatin.some((locale) => baseTag(locale) === "ja");
       if (hasDistinctKana && baseTag(safeFallback) === "zh") {
@@ -130,7 +144,7 @@ export function inLanguage(
   const targetBase = baseTag(locale);
   const prose = text
     .replace(URLS_AND_EMAILS, " ")
-    .replace(/\([^()]*\)|（[^（）]*）|“[^”]*”|"[^"]*"|«[^»]*»|「[^」]*」|‘[^’]*’/g, " ");
+    .replace(BRACKETED_AND_QUOTED, " ");
   const hasLetters = /[a-z]/i.test(prose) || testRegex(ANY_NON_LATIN, prose);
   const body = hasLetters ? prose : text;
 
