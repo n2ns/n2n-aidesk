@@ -171,6 +171,11 @@ test("createScriptLanguageDetector reads English prose that cites a foreign name
   assert.equal(detect("摩根天御（Morgan EnMaison）能装吗？", "en"), "zh");
   assert.equal(detect("free google and facebook acceleration service 是什么意思？", "zh"), "zh");
   assert.equal(detect("ABA（可以用吗）", "en"), "zh");
+  assert.equal(detect("请看 https://example.com/the-best-plan-in-town", "en"), "zh");
+  assert.equal(detect("我的邮箱 is.in.the@example.com", "en"), "zh");
+  assert.equal(detect("wifi is not working 怎么办？", "en"), "zh");
+  assert.equal(detect("free google and facebook acceleration service 是什么意思？", "en"), "zh");
+  assert.equal(createScriptLanguageDetector(["en", "zh", "ja"])("please send the 資料", "ja"), "ja");
   assert.equal(createScriptLanguageDetector(["zh", "km"])("Is it at 摩根天御?", "km"), "zh");
 });
 
