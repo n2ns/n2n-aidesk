@@ -71,6 +71,9 @@ test("the configuration is checked and its file paths are read relative to the f
     assert.throws(() => parseConfig({ ...base, origins: ["https://www.example.com/path"] }, dir), /must be an origin/);
     assert.throws(() => parseConfig({ ...base, site: { mcpUrl: "https://a/mcp", openApiUrl: "https://a/o.json", secret: "s" } }, dir), /not both/);
     assert.throws(() => parseConfig({ ...base, telegram: { botToken: "t" } }, dir), /telegram.supportChatId is required/);
+    for (const name of ["book now", "预约"]) {
+      assert.throws(() => parseConfig({ ...base, actions: [{ name, label: {}, message: {} }] }, dir), /actions\[0\]\.name must be/);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

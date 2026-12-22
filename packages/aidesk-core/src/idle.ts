@@ -48,7 +48,8 @@ export function createIdleHandback(ctx: ChatContext) {
     const { idleMinutes } = await ctx.turn.settings();
     const rows = ctx.db.transaction(() => {
       const changed = ctx.db.all<{ id: string; thread: string | null; channel: string; minutes: number | null }>(
-        `UPDATE chat_sessions SET mode = 'ai', human_since = NULL, away_notice = NULL, pending_handoff = NULL
+        `UPDATE chat_sessions SET mode = 'ai', shared_location = NULL, pending_action = NULL, pending_handoff = NULL,
+           human_since = NULL, away_notice = NULL
          WHERE mode = 'human' AND max(last_message_at, COALESCE(human_since, last_message_at)) <= ? - COALESCE(idle_minutes, ?) * 60000
            AND id NOT IN (SELECT value FROM json_each(?))
          RETURNING id, handoff_thread AS thread, channel, idle_minutes AS minutes`,

@@ -61,6 +61,8 @@ export type ModelRequest = {
   forceTool?: string;
   // name of the tool that means "hand the conversation to a person"
   handoffTool?: string;
+  // a reply cut at the token limit is an error instead of being kept as far as it goes
+  requireComplete?: boolean;
 };
 
 export type JsonRequest = {

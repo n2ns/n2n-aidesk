@@ -1391,3 +1391,51 @@ test("a turn beforeTurn answers is reported as the server's, and beforeTurn or a
   assert.throws(() => createBasicTurnPlugin({ system: "Support", finalize, beforeTurn: async () => undefined }), /beforeTurn.*finalize/);
   assert.throws(() => createBasicTurnPlugin({ system: "Support", finalize, afterTurn: async () => undefined }), /afterTurn.*finalize/);
 });
+
+test("a reply mostly in the customer's language is kept when a foreign line survives translation", async () => {
+  const reply = "请在终端运行以下命令安装：\nnpm install express\n安装完成后重启服务即可。";
+  const run = async (text: string, translation: string | Error, languageOf?: (text: string, fallback: string) => string) => {
+    const plugin = createBasicTurnPlugin({ system: "s", locales: ["zh", "en"], ...(languageOf ? { languageOf } : {}) });
+    const turn = {
+      language: "zh", messages: [], signal: new AbortController().signal, log: { error() {} }, session: { id: "s" },
+      llm: { model: "m", stream: async () => {
+        if (translation instanceof Error) throw translation;
+        return (async function* () { yield { type: "text", text: translation }; })();
+      } },
+    } as any;
+    return plugin.finalize(turn, null, { text, handoff: false, calls: [] }, 1);
+  };
+  const byScript = (text: string, fallback: string) => /\p{Script=Han}/u.test(text) ? "zh" : /[a-z]/i.test(text) ? "en" : fallback;
+  for (const languageOf of [undefined, byScript]) {
+    assert.deepEqual(await run(reply, reply, languageOf), { text: reply, status: "complete", handoff: false });
+    assert.equal((await run(reply, new Error("down"), languageOf)).text, reply);
+    for (const long of [
+      "请在终端运行以下命令安装：\nnpm install @n2ns/aidesk-service --save\n安装完成后重启服务即可。",
+      "请先登录您的账户，然后运行：\nnpm install express\n文档 https://docs.example.com/en/guides/getting-started/install/linux/server/setup/index.html",
+    ]) assert.equal((await run(long, long, languageOf)).text, long);
+    const english = await run("We are happy to help you today.", "We are happy to help you today.", languageOf);
+    assert.equal(english.handoff, true);
+  }
+});
+
+test("a tool whose parameter schema does not compile is a tool error, not a failed turn", async () => {
+  let toolText = "";
+  const plugin = createBasicTurnPlugin({
+    system: "s",
+    toolProvider: {
+      list: async () => [{ name: "bad", description: "", parameters: { type: "object", properties: { n: { type: "integer", minimum: 0, exclusiveMinimum: true } } } }],
+      call: async () => assert.fail("must not be called"),
+    },
+  });
+  const turn = {
+    language: "en", messages: [], signal: new AbortController().signal, log: { error() {} }, session: { id: "s" },
+    llm: { model: "m", stream: async (request: any) => {
+      toolText = request.messages.at(-1).content;
+      return (async function* () { yield { type: "text", text: "Sorry, I cannot look that up." }; })();
+    } },
+  } as any;
+  await plugin.modelRequest(turn, null);
+  const final = await plugin.finalize(turn, null, { text: "", handoff: false, calls: [{ id: "1", name: "bad", args: '{"n":1}' }] }, 1);
+  assert.equal(final.text, "Sorry, I cannot look that up.");
+  assert.match(toolText, /invalid parameter schema/);
+});

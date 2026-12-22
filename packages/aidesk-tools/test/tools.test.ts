@@ -1342,3 +1342,31 @@ test("MCP repeated list and call reuse compiled validators and rebuild Ajv when 
     await provider.close();
   }
 });
+
+test("OpenAPI ignores recursive response schemas and still rejects recursive request schemas", async () => {
+  const category = { type: "object", properties: { children: { type: "array", items: { $ref: "#/components/schemas/Category" } } } };
+  const json = { content: { "application/json": { schema: { $ref: "#/components/schemas/Category" } } } };
+  const make = (operation: object) => createOpenApiToolProvider({
+    baseUrl: "https://example.org", secret: "s",
+    document: { paths: { "/c": { $ref: "#/items/c" } }, items: { c: { get: operation } }, components: { schemas: { Category: category } } },
+  });
+  const [tool] = await make({ operationId: "tree", responses: { 200: json } }).list(AbortSignal.timeout(1000));
+  assert.equal(tool.name, "tree");
+  assert.throws(() => make({ requestBody: json }), /Circular/);
+});
+
+test("OpenAPI 3.0 boolean exclusive bounds and typeless nullable are enforced as JSON Schema", async () => {
+  const provider = createOpenApiToolProvider({
+    baseUrl: "https://example.org", secret: "s", fetch: async () => new Response("ok"),
+    document: { paths: { "/n": { post: { operationId: "n", requestBody: { content: { "application/json": { schema: { type: "object", properties: {
+      low: { type: "integer", minimum: 0, exclusiveMinimum: true },
+      high: { type: "integer", maximum: 9, exclusiveMaximum: false },
+      note: { nullable: true, allOf: [{ type: "string" }] },
+    } } } } } } } } },
+  });
+  const call = (args: object) => provider.call("n", args, TEST_CTX, AbortSignal.timeout(1000));
+  assert.equal((await call({ low: 1, high: 9, note: null })).text, "ok");
+  await assert.rejects(call({ low: 0 }), /must be > 0/);
+  await assert.rejects(call({ high: 10 }), /must be <= 9/);
+  await assert.rejects(call({ note: 5 }), /Invalid arguments/);
+});

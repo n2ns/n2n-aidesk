@@ -23,7 +23,7 @@ import type {
   TurnResult,
 } from "../types.js";
 import { announcesHandoff, stripHandoffAnnouncement, type HandoffPhrases } from "./handoff.js";
-import { createScriptLanguageDetector, inLanguage, translateReply } from "./language.js";
+import { createScriptLanguageDetector, inLanguage, mostlyInLanguage, proseWords, translateReply, URLS_AND_EMAILS } from "./language.js";
 import { formatStoredLocation, stripStoredLocation, type AccuracyFormats } from "./location.js";
 
 export const TRANSFER_TO_HUMAN_TOOL: ToolSpec = {
@@ -270,7 +270,7 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
       return inLanguage(text, targetLocale);
     }
     const prose = text
-      .replace(/https?:\/\/[^\s。！？។]+|[\w.+-]+@[\w.-]+\.[a-z]+/gi, " ")
+      .replace(URLS_AND_EMAILS, " ")
       .replace(/\([^()]*\)|（[^（）]*）|“[^”]*”|"[^"]*"|«[^»]*»|「[^」]*」|‘[^’]*’/g, " ");
     const body = /\p{L}/u.test(prose) ? prose : text;
     let matchedTarget = false;
@@ -285,6 +285,20 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
       }
     }
     return matchedTarget || options.languageOf(body, LANGUAGE_UNKNOWN_SENTINEL) === targetLocale;
+  };
+  // The looser check that decides whether a reply may be sent at all, once translating it did not help.
+  const isReplyMostlyInLanguage = (text: string, targetLocale: string): boolean => {
+    if (!options.languageOf) return mostlyInLanguage(text, targetLocale);
+    let target = 0;
+    let foreign = 0;
+    for (const sentence of text.replace(URLS_AND_EMAILS, " ").split(/[.!?。！？។\n]+/)) {
+      const words = proseWords(sentence).length;
+      if (!words) continue;
+      const detected = options.languageOf(sentence.trim(), LANGUAGE_UNKNOWN_SENTINEL);
+      if (detected === targetLocale) target += words;
+      else if (detected !== LANGUAGE_UNKNOWN_SENTINEL) foreign += words;
+    }
+    return target > foreign;
   };
   const connecting = buildLocaleMap(locales, "connecting", options.text?.connecting);
   const askContact = buildLocaleMap(locales, "askContact", options.text?.askContact);
@@ -380,7 +394,13 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
       return { text: truncateToolError(`Error: invalid arguments for tool "${call.name}": expected a JSON object`) };
     }
 
-    const validationError = validateArgsAgainstSchema(spec.parameters, parsedArgs);
+    let validationError: string | null;
+    try {
+      validationError = validateArgsAgainstSchema(spec.parameters, parsedArgs);
+    } catch (err) {
+      const detail = logTruncatedError(turn.log, err);
+      return { text: truncateToolError(`Error: tool "${call.name}" has an invalid parameter schema: ${detail}`) };
+    }
     if (validationError) {
       return { text: truncateToolError(`Error: invalid arguments for tool "${call.name}": ${validationError}`) };
     }
@@ -633,8 +653,10 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
               extraCompletion += translated.usage.completion;
             }
             const translatedText = translated.text.trim();
-            if (translatedText && isReplyInLanguage(translatedText, turn.language)) {
+            if (translatedText && (isReplyInLanguage(translatedText, turn.language) || isReplyMostlyInLanguage(translatedText, turn.language))) {
               finalText = translatedText;
+            } else if (isReplyMostlyInLanguage(finalText, turn.language)) {
+              // the reply itself is good enough: keep it
             } else if (handoffTool) {
               translationFallbackHandoff = true;
               finalText = fallbackConnecting;
@@ -645,7 +667,7 @@ export function createBasicTurnPlugin(options: BasicTurnPluginOptions): TurnPlug
           } catch (err) {
             if (turn.signal?.aborted) throw err;
             logTruncatedError(turn.log, err);
-            if (handoffTool) {
+            if (handoffTool && !isReplyMostlyInLanguage(finalText, turn.language)) {
               translationFallbackHandoff = true;
               finalText = fallbackConnecting;
               mergedAction = undefined;

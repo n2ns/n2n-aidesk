@@ -13,7 +13,7 @@ export const MAX_STAFF_NOTE_CHARS = 2000;
 export const MAX_HANDOFF_LABEL_CHARS = 128;
 export const MAX_CONNECTING_CHARS = 2000;
 
-const ACTION_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+export const ACTION_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 const SINGLE_LINE_CTRL_RE = /[\x00-\x1f\x7f]/;
 const MULTILINE_CTRL_RE = /[\x00-\x08\x0b-\x1f\x7f]/;
 

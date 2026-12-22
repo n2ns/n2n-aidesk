@@ -54,7 +54,7 @@ This document lists the decided design. The goal is stated in the [README](../RE
 ## Languages and contact details
 
 - The site's languages are configured. For each language the configuration may add the phrases that announce a handoff, so a reply that says it is connecting a person without calling the handoff tool still hands over.
-- When a reply comes back in another language than the conversation's, the service asks the model to translate it before sending.
+- When a reply comes back in another language than the conversation's, the service asks the model to translate it before sending. When that does not help, a reply that is mostly in the right language (for example with a command on its own line) is sent as it is; any other is replaced by a handoff where one is possible.
 - Phone-number recognition is configured: country calling code, the local trunk prefix, and extra digit sets to read as 0-9 (for example Khmer digits).
 
 ## Locations
@@ -65,7 +65,7 @@ This document lists the decided design. The goal is stated in the [README](../RE
 ## Conversation records and events
 
 - The service offers a read-only records API (list with filters, one conversation with its messages and token totals), authenticated with an admin token from the configuration, so the site's own admin pages can show conversations.
-- The service can send events (conversation started, handoff started, handoff closed) to a configured site URL, signed with the shared secret, so the site can link conversations to its own records and notify its staff.
+- The service can send events (conversation started, handoff started, handoff thread changed, handoff closed) to a configured site URL, signed with the shared secret, so the site can link conversations to its own records and notify its staff.
 
 ## Configuration
 
@@ -73,4 +73,4 @@ This document lists the decided design. The goal is stated in the [README](../RE
 
 ## Packaging
 
-- Releases are shipped as a ready-to-run package: compiled code with its dependencies, started with `node`, without `npm install` or a build step on the server.
+- Releases are published on npm as `@n2ns/aidesk-service`: compiled code, installed by version with `npm install` and started with `node`, without a build step on the server.

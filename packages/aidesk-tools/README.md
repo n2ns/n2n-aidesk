@@ -11,7 +11,7 @@ MCP tool and resource listings fail if a server repeats a pagination cursor. Bot
 
 ## OpenAPI JSON bodies
 
-Local `$ref` fragments support percent encoding and array indices. Operation headers override path headers case-insensitively. JSON bodies use the declared content type, preferring `application/json`, then case or parameter variants, then concrete `application/` subtypes ending in `+json`.
+Local `$ref` fragments support percent encoding and array indices; circular ones are rejected in parameters and request bodies, and response schemas are not read. The OpenAPI 3.0 forms `exclusiveMinimum: true`, `exclusiveMaximum: true` and `nullable` without `type` are converted to JSON Schema. Operation headers override path headers case-insensitively. JSON bodies use the declared content type, preferring `application/json`, then case or parameter variants, then concrete `application/` subtypes ending in `+json`.
 
 For an object schema with `properties` whose names do not overlap path, query or header parameters, pass its fields as top-level tool arguments. Omit all body fields to skip an optional request body. Supplying any body field activates its `required` list. Set `additionalProperties` to `true` or a schema to allow dynamic fields. Names reserved for path, query and header parameters stay outside the JSON payload. For other body schemas, pass the JSON value in `body`. In that case a parameter named `body` would be ambiguous and the document is rejected.
 
@@ -19,7 +19,7 @@ For an object schema with `properties` whose names do not overlap path, query or
 
 - Every outbound request carries `Authorization: Bearer <secret>`. Sites should verify it with constant-time comparison (`timingSafeEqual` / `hash_equals`).
 - Endpoints must use `https:`; `http:` is allowed only for loopback addresses (`localhost`, `127.0.0.0/8`, `::1`).
-- Requests are pinned to the configured `url` / `baseUrl` origin (`protocol + host + port`). Cross-origin OpenAPI servers during discovery, absolute URLs in paths, external `$ref` pointers, and cross-origin redirects are rejected.
+- Requests are pinned to the configured `url` / `baseUrl` origin (`protocol + host + port`). Cross-origin OpenAPI servers during discovery, absolute URLs in paths, external `$ref` pointers in parameters and request bodies, and cross-origin redirects are rejected.
 - Every request enforces a timeout (`timeoutMs`, default 15 s) and a streaming response byte cap (`maxResponseBytes`, default 1 MiB).
 - Non-2xx OpenAPI responses fail with the HTTP status only, without including the upstream response body in the error message.
 

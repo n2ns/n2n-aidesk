@@ -998,3 +998,22 @@ test("dynamic turn settings supply the idle timeout for each handoff", async () 
     await chat.stop();
   }
 });
+
+test("idle handback forgets the shared location and pending action, as a staff close does", async () => {
+  const chat = createChat({
+    databasePath: ":memory:", llm, agent: () => memoryAgent([]), handoff: handoffPlugin, turn: turnPlugin(),
+    customers: [() => ({ id: "web", capabilities: { presence: false, asksContactBeforeHandoff: false }, deliver: async () => {} })],
+  });
+  try {
+    const input = message("hi");
+    await chat.requestHandoff(input);
+    const ctx = chatContext(chat);
+    ctx.db.run(`UPDATE chat_sessions SET human_since = 1, last_message_at = 1,
+      shared_location = '{"latitude":1,"longitude":2,"timestamp":1}', pending_action = '{"version":1}'`);
+    await ctx.idle.returnIdle();
+    assert.deepEqual({ ...ctx.db.get<object>("SELECT mode, shared_location, pending_action FROM chat_sessions") },
+      { mode: "ai", shared_location: null, pending_action: null });
+  } finally {
+    await chat.stop();
+  }
+});

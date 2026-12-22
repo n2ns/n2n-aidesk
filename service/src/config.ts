@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { ACTION_NAME_RE } from "@n2ns/aidesk-tools";
 
 // The configuration file of one service instance (JSON). Relative file paths are read relative to the file.
 export type ServiceConfig = {
@@ -304,8 +305,12 @@ export function parseConfig(raw: unknown, baseDir: string): ServiceConfig {
   const actions = actionsRaw.map((entry, i) => {
     if (!isObject(entry)) throw new ConfigError(`actions[${i}] must be an object`);
     knownKeys(entry, ["name", "label", "message"], `actions[${i}].`);
+    const name = str(entry, "name", `actions[${i}].`);
+    if (!ACTION_NAME_RE.test(name)) {
+      throw new ConfigError(`actions[${i}].name must be 1 to 64 letters (a-z), digits, "-" or "_", starting with a letter or digit`);
+    }
     return {
-      name: str(entry, "name", `actions[${i}].`),
+      name,
       label: textMap(entry.label, `actions[${i}].label`, locales),
       message: textMap(entry.message, `actions[${i}].message`, locales),
     };

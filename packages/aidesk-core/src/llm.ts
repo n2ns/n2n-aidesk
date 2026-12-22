@@ -65,6 +65,7 @@ export function createOpenAiClient(options: OpenAiClientOptions): LlmClient {
           model: options.model,
           messages: [{ role: "system", content: request.system }, ...request.messages.map(toOpenAiMessage)],
           stream: true,
+          stream_options: { include_usage: true },
           temperature: 0,
           max_tokens: options.maxTokens,
           ...(request.tools?.length ? { tools: request.tools.map(toOpenAiTool) } : {}),
@@ -75,7 +76,7 @@ export function createOpenAiClient(options: OpenAiClientOptions): LlmClient {
       });
       if (!res.ok) options.onHttpError?.(res.status);
       if (!res.ok || !res.body) throw Object.assign(new Error(`LLM returned HTTP ${res.status}`), { status: res.status });
-      const events = streamEvents(res.body, request.handoffTool);
+      const events = streamEvents(res.body, request.handoffTool, request.requireComplete);
       const first = await events.next();
       if (first.done) throw new Error("LLM returned nothing");
       let firstPending = true;
@@ -146,10 +147,13 @@ export function createOpenAiClient(options: OpenAiClientOptions): LlmClient {
 }
 
 // Turns OpenAI-compatible SSE chunks into text, handoff, tool batches and usage events.
-async function* streamEvents(body: ReadableStream<Uint8Array>, handoffTool?: string): AsyncGenerator<StreamEvent> {
+async function* streamEvents(body: ReadableStream<Uint8Array>, handoffTool?: string, requireComplete = false): AsyncGenerator<StreamEvent> {
   const decoder = new TextDecoder();
   let buf = "";
   let finished = false;
+  let hasText = false;
+  let hasOutput = false;
+  let usage: StreamEvent | undefined;
   let handoff = false;
   const calls = new Map<number | undefined, ToolCall>();
   // Some OpenAI-compatible servers finish a tool call with "stop" or no finish reason at all,
@@ -175,17 +179,23 @@ async function* streamEvents(body: ReadableStream<Uint8Array>, handoffTool?: str
       if (data === "[DONE]") {
         if (!finished && calls.size === 0) throw new Error("LLM omitted the finish reason");
         yield* flushCalls();
+        // usage alone is no reply: the stream then ends empty, which callers treat as a failed request
+        if (usage && hasOutput) yield usage;
         return;
       }
       const json = JSON.parse(data);
       if (json.error) throw new Error("LLM stream failed");
       const choice = json.choices?.[0];
       if (choice?.finish_reason) {
-        if (!["stop", "tool_calls"].includes(choice.finish_reason)) throw new Error("LLM reply was incomplete");
+        if (!["stop", "tool_calls", "length"].includes(choice.finish_reason)) throw new Error("LLM reply was incomplete");
         finished = true;
       }
       const delta = choice?.delta;
-      if (delta?.content) yield { type: "text", text: delta.content };
+      if (delta?.content) {
+        hasOutput = true;
+        if (delta.content.trim()) hasText = true;
+        yield { type: "text", text: delta.content };
+      }
       const fragments = (delta?.tool_calls ?? []) as ToolCallFragment[];
       for (const fragment of fragments) {
         const call = calls.get(fragment.index) ?? { name: "", args: "" };
@@ -193,9 +203,13 @@ async function* streamEvents(body: ReadableStream<Uint8Array>, handoffTool?: str
         call.name += fragment.function?.name ?? "";
         call.args += fragment.function?.arguments ?? "";
         calls.set(fragment.index, call);
+        hasOutput = true;
       }
+      // A reply cut at max_tokens is kept as far as it goes; a cut tool call or an empty reply is not usable.
+      if (choice?.finish_reason === "length" && (requireComplete || !hasText || calls.size > 0)) throw new Error("LLM reply was incomplete");
       if (choice?.finish_reason) yield* flushCalls();
-      if (json.usage) yield { type: "usage", prompt: json.usage.prompt_tokens, completion: json.usage.completion_tokens };
+      // Some servers repeat the running total in every chunk: only the last one counts.
+      if (json.usage) usage = { type: "usage", prompt: json.usage.prompt_tokens, completion: json.usage.completion_tokens };
     }
   }
   throw new Error("LLM stream ended unexpectedly");

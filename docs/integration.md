@@ -24,7 +24,7 @@ Expose a Streamable HTTP MCP server from your site and give its URL:
 
 ### 2. OpenAPI 3.x (Fallback)
 
-If your site does not run an MCP server, expose authenticated HTTP JSON routes described by an OpenAPI 3.x document and give the document's URL. The service fetches it at startup with the same Bearer secret. It resolves the first `servers` URL relative to the document URL and uses it for operations. Startup fails if that server has a different origin (scheme, host or port). Without a server URL, operations use the document’s origin. External `$ref` values are rejected.
+If your site does not run an MCP server, expose authenticated HTTP JSON routes described by an OpenAPI 3.x document and give the document's URL. The service fetches it at startup with the same Bearer secret. It resolves the first `servers` URL relative to the document URL and uses it for operations. Startup fails if that server has a different origin (scheme, host or port). Without a server URL, operations use the document’s origin. Only parameters and request bodies are read: external or circular `$ref` values there are rejected; response schemas are ignored.
 
 ```json
 "site": { "openApiUrl": "https://shop.example.com/n2n-aidesk/openapi.json", "secret": "…" }

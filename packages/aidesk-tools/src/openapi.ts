@@ -120,7 +120,36 @@ function dereference(root: Record<string, unknown>, value: unknown, seen = new S
   for (const [k, v] of Object.entries(value)) {
     out[k] = dereference(root, v, seen);
   }
-  return out;
+  return fromOpenApi30(out);
+}
+
+// OpenAPI 3.0 schema forms that JSON Schema validators refuse: boolean exclusive bounds, and nullable without a type.
+function fromOpenApi30(schema: Record<string, unknown>): Record<string, unknown> {
+  for (const [exclusive, bound] of [["exclusiveMinimum", "minimum"], ["exclusiveMaximum", "maximum"]] as const) {
+    if (typeof schema[exclusive] !== "boolean") continue;
+    const strict = schema[exclusive] && typeof schema[bound] === "number";
+    delete schema[exclusive];
+    if (strict) {
+      schema[exclusive] = schema[bound];
+      delete schema[bound];
+    }
+  }
+  if (typeof schema.nullable === "boolean" && schema.type === undefined) {
+    const { nullable, ...rest } = schema;
+    return nullable ? { anyOf: [rest, { type: "null" }] } : rest;
+  }
+  return schema;
+}
+
+// Follows the $ref of one object without expanding what is inside it.
+function resolveRef(root: Record<string, unknown>, value: unknown): unknown {
+  const seen = new Set<string>();
+  while (isRecord(value) && typeof value.$ref === "string") {
+    if (seen.has(value.$ref)) throw new Error(`Circular OpenAPI $ref "${value.$ref}" is not supported`);
+    seen.add(value.$ref);
+    value = resolvePointer(root, value.$ref);
+  }
+  return value;
 }
 
 function normalizePathTemplate(pathKey: string): string {
@@ -189,11 +218,12 @@ function compileDocument(doc: Record<string, unknown>): Map<string, CompiledOper
 
   for (const [rawPath, rawPathItem] of Object.entries(paths)) {
     const pathTemplate = normalizePathTemplate(rawPath);
-    const pathItem = dereference(doc, rawPathItem);
+    // only parameters and request bodies are expanded: responses are not used and may be recursive
+    const pathItem = resolveRef(doc, rawPathItem);
     if (!isRecord(pathItem)) continue;
 
     for (const method of HTTP_METHODS) {
-      const rawOp = pathItem[method];
+      const rawOp = resolveRef(doc, pathItem[method]);
       if (!isRecord(rawOp)) continue;
 
       const name =
