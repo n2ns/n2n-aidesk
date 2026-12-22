@@ -39,3 +39,7 @@ Any website that wants AI customer support with an optional handoff to staff: it
 ## License
 
 Licensed under the [Apache-2.0 License](./LICENSE). Each package ships the same `LICENSE` file.
+
+---
+
+Built by [N2NS Lab](https://n2ns.com).

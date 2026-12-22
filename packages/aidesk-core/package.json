@@ -3,6 +3,7 @@
   "version": "0.1.2",
   "description": "Site-agnostic AI customer support chat core with human handoff, SQLite storage, rate limits, and channel interfaces.",
   "license": "Apache-2.0",
+  "author": "N2NS Lab (https://n2ns.com)",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/n2ns/n2n-aidesk.git",
