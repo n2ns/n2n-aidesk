@@ -70,6 +70,10 @@ Changing `storageKey` or `apiUrl` remounts the chat and clears the draft. The wi
 - **Mobile floating button (`max-width: 640px`)**: adjusts `.chat-fab` edge spacing to `16px`.
 - Styling: override any `--chat-*` CSS custom property in host CSS (`--chat-accent`, `--chat-accent-hover`, `--chat-bg`, `--chat-border`, `--chat-head-bg`, `--chat-log-bg`, `--chat-header-height`, `--chat-panel-bottom`, `--chat-edge`, etc.).
 
+### Links
+
+Messages are shown as plain text; `http://` and `https://` addresses in them become links that open in a new tab. An address ends at the first space or non-ASCII character, so text in Chinese or Japanese may follow it directly. Markdown and HTML are not rendered.
+
 ### Message Delivery
 
 Every typed message carries a new `clientMessageId` in `POST /chat`. When a send fails before the server accepts it (network error, non-2xx response or the `chat_rate_limit` notice), the text goes back into the input; sending that same text again in the same session reuses the `clientMessageId`, so a message `@n2ns/aidesk-core` already forwarded to staff is not forwarded twice. Editing the text, a location share or an action button sends a new message with a new ID. When the server answers with the `chat_delivery_unknown` code (staff may already have received the message), the text still goes back into the input but the next send uses a new ID, so the customer is never stuck on a message the server will not forward again. The retry ID is kept in memory only (a page reload starts fresh).
@@ -83,7 +87,7 @@ npm run build -w packages/aidesk-widget
 npm test -w packages/aidesk-widget
 ```
 
-`test/render.test.ts` checks server-side rendering, built-in `en`/`zh` presets, `enableHandoff`, `hidden`, and contact URL sanitization; `test/interaction.test.ts` mounts the built widget in a `happy-dom` document with a fake `fetch` and `EventSource` and covers sending, retries with `clientMessageId`, SSE mode and agent messages, the human button, `409 chat_handoff_unavailable`, `hidden` / `enableHandoff` behavior, and cross-tab updates.
+`test/render.test.ts` checks server-side rendering, built-in `en`/`zh` presets, `enableHandoff`, `hidden`, and contact URL sanitization; `test/interaction.test.ts` mounts the built widget in a `happy-dom` document with a fake `fetch` and `EventSource` and covers sending, retries with `clientMessageId`, SSE mode and agent messages, links in messages, the human button, `409 chat_handoff_unavailable`, `hidden` / `enableHandoff` behavior, and cross-tab updates.
 
 ## License
 

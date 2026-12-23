@@ -284,6 +284,43 @@ test("server-sent events switch the mode and add each agent reply once", async (
   assert.equal(container.querySelector(".chat-head small")?.textContent, "Always ready");
 });
 
+test("web addresses in messages are links that open in a new tab, without the text around them", async () => {
+  const answer = [
+    "Apply at https://shop.example/zh/inquiry。",
+    "请打开https://shop.example/zh/visa?type=a&x=1#top提交",
+    "[Prices](https://shop.example/prices), **https://shop.example/bold**.",
+    "See https://en.example/wiki/Visa_(document) (or HTTP://shop.example/faq).",
+    "javascript:alert(1) http:// www.shop.example <a href=\"https://shop.example/tag\">",
+  ].join("\n");
+  reply("POST", "/chat", () => text(answer));
+  await mount();
+  await openChat();
+  await submit("Is it https://shop.example/mine?");
+  const events = FakeEventSource.instances.at(-1);
+  assert.ok(events);
+  await act(async () => events.emit("message", { content: "Try https://shop.example/staff" }, "7"));
+  await settle();
+
+  const links = (role: string) => [...container.querySelectorAll<HTMLAnchorElement>(`.chat-msg.${role} a`)];
+  assert.deepEqual(links("bot").map((a) => a.getAttribute("href")), [
+    "https://shop.example/zh/inquiry",
+    "https://shop.example/zh/visa?type=a&x=1#top",
+    "https://shop.example/prices",
+    "https://shop.example/bold",
+    "https://en.example/wiki/Visa_(document)",
+    "HTTP://shop.example/faq",
+    "https://shop.example/tag",
+  ]);
+  assert.deepEqual(links("me").map((a) => a.getAttribute("href")), ["https://shop.example/mine"]);
+  assert.deepEqual(links("agent").map((a) => a.getAttribute("href")), ["https://shop.example/staff"]);
+  for (const a of container.querySelectorAll<HTMLAnchorElement>(".chat-msg a")) {
+    assert.equal(a.textContent, a.getAttribute("href"));
+    assert.equal(a.target, "_blank");
+    assert.equal(a.rel, "noopener");
+  }
+  assert.ok(shown().includes(answer), "the message text itself is unchanged");
+});
+
 test("the human button shows the contact prompt, then switches to a person", async () => {
   reply("POST", "/chat/handoff", () => json({ mode: "ai", prompt: "Could you share a phone number?" }));
   reply("POST", "/chat/handoff", () => json({ mode: "human" }));

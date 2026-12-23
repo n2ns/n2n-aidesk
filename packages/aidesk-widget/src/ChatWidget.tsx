@@ -95,6 +95,29 @@ function newId(): string {
   return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
 }
 
+// Only the ASCII characters of a URL: Chinese or Japanese text and punctuation often follow one without a space. Square
+// brackets are left out so that a Markdown link ends where its address does.
+const WEB_ADDRESS = /(https?:\/\/[a-z0-9][a-z0-9\-._~:/?#@!$&'()*+,;=%]*)/i;
+
+// The message text with its web addresses as links. Punctuation that ends the sentence stays outside the link, as does a
+// closing parenthesis the address did not open.
+function withLinks(text: string): ReactNode {
+  const parts = text.split(WEB_ADDRESS);
+  if (parts.length === 1) return text;
+  return parts.flatMap((part, i): ReactNode[] => {
+    if (i % 2 === 0) return [part];
+    let end = part.length;
+    let unopened = part.split(")").length - part.split("(").length;
+    for (; end > 0; end--) {
+      const last = part[end - 1];
+      if (last === ")" && unopened > 0) unopened--;
+      else if (!".,;:!?'*_~".includes(last)) break;
+    }
+    const href = part.slice(0, end);
+    return [<a key={i} href={href} target="_blank" rel="noopener">{href}</a>, part.slice(end)];
+  });
+}
+
 function isJson(response: Response) {
   return response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase() === "application/json";
 }
@@ -1158,16 +1181,16 @@ function ChatSession({
           </button>
         </header>
         <div className="chat-log" ref={logRef} aria-live="polite">
-          <p className="chat-msg bot">{strings.greeting}</p>
+          <p className="chat-msg bot">{withLinks(strings.greeting)}</p>
           {msgs.map((m, i) =>
             m.role === "notice" ? (
-              <p key={i} className="chat-msg sys">{m.content}</p>
+              <p key={i} className="chat-msg sys">{withLinks(m.content)}</p>
             ) : m.role === "agent" ? (
-              <p key={i} className="chat-msg agent"><small className="who">{strings.agent}</small>{m.content}</p>
+              <p key={i} className="chat-msg agent"><small className="who">{strings.agent}</small>{withLinks(m.content)}</p>
             ) : (
               <p key={i} className={`chat-msg ${m.role === "user" ? "me" : "bot"}`}>
-                {m.isLocation ? <span className="chat-position">{pinIcon}{m.content}</span>
-                  : m.content || <span className="chat-dots" role="img" aria-label={strings.typing}><i /><i /><i /></span>}
+                {m.isLocation ? <span className="chat-position">{pinIcon}<span>{withLinks(m.content)}</span></span>
+                  : m.content ? withLinks(m.content) : <span className="chat-dots" role="img" aria-label={strings.typing}><i /><i /><i /></span>}
               </p>
             ),
           )}
@@ -1183,9 +1206,9 @@ function ChatSession({
           )}
           {failed && (
             <p className="chat-msg err" role="alert">
-              {phonePosition < 0 ? failed : (
+              {phonePosition < 0 ? withLinks(failed) : (
                 <>
-                  {failed.slice(0, phonePosition)}
+                  {withLinks(failed.slice(0, phonePosition))}
                   <a
                     href={resolveContactHref(fallbackPhone, contact?.telHref)}
                     onClick={() => onEvent?.("call_click", { place: "chat" })}
@@ -1193,7 +1216,7 @@ function ChatSession({
                   >
                     {fallbackPhone}
                   </a>
-                  {failed.slice(phonePosition + fallbackPhone.length)}
+                  {withLinks(failed.slice(phonePosition + fallbackPhone.length))}
                 </>
               )}
             </p>
