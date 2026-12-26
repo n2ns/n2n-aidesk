@@ -1,15 +1,39 @@
 # n2n-aidesk
 
-Version `0.1.5`. Licensed under [Apache-2.0](./LICENSE).
+Add an AI support chat to your website. When a visitor needs a person, your team can reply from a Telegram support group while the visitor stays in the same chat window.
+
+[![npm](https://img.shields.io/npm/v/@n2ns/aidesk-service?style=flat&label=npm&color=007ec6)](https://www.npmjs.com/package/@n2ns/aidesk-service)
+[![Monthly downloads](https://img.shields.io/npm/dm/@n2ns/aidesk-service?style=flat&label=Monthly%20downloads&color=2ea44f)](https://www.npmjs.com/package/@n2ns/aidesk-service)
+[![CI](https://img.shields.io/github/actions/workflow/status/n2ns/n2n-aidesk/ci.yml?branch=main&style=flat&label=CI)](https://github.com/n2ns/n2n-aidesk/actions/workflows/ci.yml)
+[![License](https://img.shields.io/github/license/n2ns/n2n-aidesk?style=flat&label=License&color=64748b)](https://github.com/n2ns/n2n-aidesk/blob/main/LICENSE)
+[![Stars](https://img.shields.io/github/stars/n2ns/n2n-aidesk?style=flat&label=Stars&color=e3b341&logo=github&cacheSeconds=300)](#-star-history)
+
+[Try the local demo](#try-the-local-demo) · [Deploy the service](./docs/deployment.md) · [Connect your website](./docs/integration.md)
+
+<p align="center">
+  <img src="docs/images/local-chat.png" width="42%" alt="The local chat widget replies using the example model">
+  <img src="docs/images/staff-reply.png" width="42%" alt="The same widget switches to human support and displays an agent reply">
+</p>
+
+*Left: the local demo. Right: a separate handoff test using a simulated Telegram Bot API and an incoming staff message.*
+
+## Try the local demo
+
+With Node.js 24+ and npm, run these commands from the repository root in a Unix shell. The demo uses a simulated model and a local SQLite file. It needs no API keys and leaves Telegram handoff disabled.
+
+```bash
+npm ci
+npm run build
+DATABASE_PATH=/tmp/n2n_aidesk_demo.db node examples/server.ts
+```
+
+Open <http://127.0.0.1:3000>, click the chat button at the bottom right and send `Hello`. You should see a demo reply quoting your message. Stop the server with Ctrl+C. The [example guide](./examples/README.md) includes cleanup instructions.
+
+⭐ If this demo helped you try AI support chat on your own machine, [star n2n-aidesk on GitHub](https://github.com/n2ns/n2n-aidesk).
 
 ## Goal
 
-n2n-aidesk provides online AI customer support for websites.
-
-- A visitor chats with an AI assistant on the website; the assistant answers from the site's own knowledge.
-- When the assistant cannot help, or the visitor asks for a person, the conversation is handed to the site's staff, who reply from their support group; the visitor keeps chatting in the same window.
-- Any website can add it quickly, whatever its framework, backend language or database. The site's own database is left untouched.
-- Each site's business logic and business data stay with the site; n2n-aidesk provides what every site needs in the same way.
+Run one support service per website. Embed the chat with a script tag and keep conversations in the service's own SQLite database. Your application keeps its existing backend and decides which business operations to expose.
 
 ## What it does
 
@@ -23,10 +47,6 @@ n2n-aidesk provides online AI customer support for websites.
 - **Run the service** (`@n2ns/aidesk-service`): what a website normally does; the site keeps its own backend and adds the chat to its pages. See [Deployment](./docs/deployment.md).
 - **Build your own server from the packages** (`@n2ns/aidesk-*`): for those who need to assemble the parts themselves. See [Using the packages directly](./docs/packages.md).
 
-## Which sites it fits
-
-Any website that wants AI customer support with an optional handoff to staff: its backend can be any framework or language (Laravel and Next.js examples are included), and its database stays untouched. The site's business logic stays on the site, behind an MCP server or HTTP endpoints. Each site runs its own service instance.
-
 ## Documentation
 
 - [Deployment](./docs/deployment.md): installing the service from npm, the configuration, starting, HTTPS, Telegram, backups, adding the chat window to a site.
@@ -35,6 +55,19 @@ Any website that wants AI customer support with an optional handoff to staff: it
 - [Development](./docs/development.md): building, testing and releasing.
 - [Architecture](./docs/architecture.md) and the [chat protocol](./docs/protocol.md).
 - [Examples](./examples): a local demo and a Laravel integration.
+
+## More from N2NS Lab
+
+- [Laravel Site Stats](https://github.com/n2ns/laravel-site-stats) — Track visits and events for one or more sites in your own Laravel database.
+
+## ⭐ Star History
+
+<a href="https://www.star-history.com/#n2ns/n2n-aidesk&amp;Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=n2ns/n2n-aidesk&amp;type=Date&amp;theme=dark">
+    <img src="https://api.star-history.com/svg?repos=n2ns/n2n-aidesk&amp;type=Date" alt="n2n-aidesk Star History" width="100%">
+  </picture>
+</a>
 
 ## License
 
